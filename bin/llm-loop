@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""llm-loop: один ИИ пишет код, другой независимо ревьюит, первый отвечает на ревью, второй валидирует.
+
+Исполнитель — opencode (любая модель, `провайдер/модель`), ревьюер и валидатор — Claude (`claude -p`).
+Запускается из корня любого git-репозитория; настройки проекта — в .llm-loop.toml.
+
+    llm-loop init                      создать .llm-loop.toml и добавить .llm-loop/ в .gitignore
+    llm-loop run "задача"              полный цикл
+    llm-loop run -f task.md            задача из файла
+    llm-loop run --skip-impl --base HEAD   реализация уже в дереве, начать с ревью
+    llm-loop run --review-only --base $(git merge-base main HEAD)
+                                       только ревью + проверки, без правок (финальный гейт ветки)
+    llm-loop commit [RUN] -m "..."     закоммитить результат PASS-запуска (только его файлы)
+    llm-loop commit [RUN] -m "..." --accept-open --reason "..."
+                                       закоммитить OPEN-запуск по решению арбитра (причина — в result.json)
+    llm-loop spent [--since ISO]       сколько потрачено на ревью/валидацию (по ledger)
+
+Один запуск = одна сессия opencode: ответ на ревью идёт в тот же контекст, где писался код.
+Результаты каждого шага лежат в .llm-loop/<время>/, итог — в result.json.
+
+Коды возврата: 0 PASS, 1 не закрыто (нужен разбор), 2 сбой инфраструктуры
+(opencode/claude/проверки/таймаут), 3 нарушение безопасности (commit, правки вне области
+или защищённых путей, грязное дерево), 64 неверные аргументы или конфиг (result.json не создаётся).
+
+Исполнитель запускается `opencode run --standalone` с запретами на git push/commit и gh и на
+правку защищённых путей. В этом режиме MCP-серверы проекта в opencode не подключаются.
+shared_service = true (или LLM_LOOP_SHARED_SERVICE=1) — общий фоновый сервис opencode: MCP есть,
+запретов opencode нет, остаются проверки HEAD и хешей защищённых путей.
+
+Настройки: значения по умолчанию < .llm-loop.toml < переменные LLM_LOOP_<КЛЮЧ> (для скалярных ключей).
+"""
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from pathlib import Path
+
+EXIT_PASS, EXIT_OPEN, EXIT_INFRA, EXIT_SAFETY, EXIT_USAGE = 0, 1, 2, 3, 64
+
+DEFAULTS = {
+    "check_cmd": "",                                # команда проверок проекта, обязательна (llm-loop init подскажет)
+    "impl_model": "opencode-go/deepseek-v4.1-flash",
+    "escalate_model": "",                           # модель для раундов ≥2; пусто — та же, что impl_model
+    "review_model": "claude-sonnet-5-5",
+    "review_budget_usd": 3.0,                       # потолок на один вызов claude -p
+    "review_skill": "code-review-and-quality",      # skill ревьюера и валидатора (в ~/.claude/skills)
+    "respond_skill": "receiving-code-review",       # skill исполнителя при ответе на ревью
+    "turn_timeout": 3000,                           # секунд на один ход opencode
+    "claude_timeout": 1200,                         # секунд на ревью/валидацию
+    "check_timeout": 1800,                          # секунд на проверки проекта
+    "shared_service": False,
+    "impl_rules": [],                               # дополнительные правила в промпт исполнителя
+    # Исполнитель не должен менять это без явного --unlock. Совпадение по пути от корня или по имени файла.
+    "forbidden": ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "package.json", "package-lock.json",
+                  "pnpm-lock.yaml", "yarn.lock", "pyproject.toml", "poetry.lock", "uv.lock",
+                  "requirements*.txt", "go.mod", "go.sum", "Makefile", "Dockerfile", "docker-compose*.yml",
+                  ".gitlab-ci.yml", ".github/*", "migrations/*"],
+    "forbidden_extra": [],
+    # Защищённые пути обычно в .gitignore, поэтому снимок дерева их не видит: сверяем sha256 до и после
+    # хода исполнителя. Пути от корня репозитория (файл, каталог или glob) или абсолютные.
+    "protected": ["opencode.json", ".git/config", ".git/hooks", ".env*", ".claude", ".llm-loop"],
+    "protected_extra": [],
+}
+KEEP_OUT = ["__pycache__", ".pytest_cache"]  # при хешировании защищённых каталогов
+
+# Ревьюер читает, но не пишет и не собирает: сборка и тесты — шаг проверки.
+REVIEWER_TOOLS = "Read,Grep,Glob,Skill,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)"
+REVIEWER_DENY = "Edit,Write,NotebookEdit"
+
+IMPL_PROMPT = """{task}
+
+Правила запуска:
+- Следуй инструкциям проекта (AGENTS.md, CLAUDE.md, README), если они есть.
+- Не делай git commit / push, не трогай .env, opencode.json и файлы вне задачи.
+- Реализуй ровно задачу, без сопутствующих улучшений.
+{rules}- В конце дай отчёт: что изменено (файлы), какие команды запускал и с каким результатом, что осталось недоделанным.
+"""
+
+REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи skill `{review_skill}` через Skill tool и следуй ему.
+
+Что нужно сделать (задача исполнителю):
+{task}
+
+Отчёт исполнителя (это его утверждения, а не доказательства — проверяй по коду):
+{report}
+
+Объём ревью: файл {diff} — diff относительно снимка дерева на начало работы. В нём только изменения
+этой задачи; остальные правки в рабочем дереве к ней не относятся, игнорируй их. Сначала прочитай diff,
+затем окружающий код, вызывающие места и тесты.
+
+Правила:
+- Только чтение. Ничего не правь, сборку и тесты не запускай — их гоняют отдельно.
+- Каждая находка: id (F1, F2, ...), severity (blocker|major|minor|nit), file:line, в чём проблема,
+  доказательство из кода, предлагаемое исправление. Без похвал и воды.
+- Пиши на языке задачи.
+- Предпоследняя строка строго `NONBLOCKING: F3,F5` (id находок minor/nit, не мешающих APPROVE)
+  или `NONBLOCKING: none`.
+- Последняя строка строго `VERDICT: APPROVE` или `VERDICT: CHANGES_REQUESTED`.
+  APPROVE — только если нет blocker и major.
+"""
+
+RESPOND_PROMPT = """Ниже независимое ревью твоей работы. Загрузи skill `{respond_skill}` и следуй ему:
+проверь каждую находку по коду, классифицируй (valid / partially valid / invalid / needs clarification),
+исправляй только валидные, невалидные отклоняй с доказательством. Без «отличное замечание» без правки за ним.
+Не делай commit / push. После правок прогони точечные проверки по затронутому.
+Закончи списком, по строке на каждую находку, строго в формате:
+`FINDING F1: FIXED — файл`
+`FINDING F2: REJECTED — причина и доказательство`
+`FINDING F3: CLARIFY — вопрос, без ответа на который нельзя решить`
+
+{review}
+"""
+
+VALIDATE_PROMPT = """Ты независимый валидатор. Загрузи skill `{review_skill}` через Skill tool.
+
+Исполнитель получил ревью и ответил на него. Проверь по коду, а не по его словам:
+1. Каждая находка из ревью исправлена, либо отклонение обоснованно.
+2. Исправления не внесли регрессий.
+
+Ревью:
+{review}
+
+Ответ исполнителя:
+{report}
+
+Актуальный diff относительно начала работы: {diff}
+
+Результат проверок проекта (`{check_cmd}`), код возврата {check_rc}:
+{check_tail}
+
+Правила: только чтение; пиши на языке задачи. Незакрытые пункты и новые проблемы — в том же формате
+(id, severity, file:line, суть, доказательство, исправление). Если проверки красные, PASS невозможен.
+Предпоследняя строка строго `OPEN_FINDINGS: F1,F3` (id незакрытых, включая необоснованные отказы)
+или `OPEN_FINDINGS: none`. Последняя строка строго `VERDICT: PASS` или `VERDICT: FAIL`.
+"""
+
+
+class Stop(Exception):
+    """Останов с кодом возврата и причиной; run() превращает его в result.json."""
+
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.code, self.reason = code, reason
+
+
+def usage(msg):
+    print(f"llm-loop: {msg}", file=sys.stderr)
+    sys.exit(EXIT_USAGE)
+
+
+def die(code, msg):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+try:
+    ROOT = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True,
+                                        stderr=subprocess.DEVNULL).strip())
+except (subprocess.CalledProcessError, FileNotFoundError):
+    usage("запускайте из git-репозитория")
+RUNS = ROOT / ".llm-loop"
+CONFIG_FILE = ROOT / ".llm-loop.toml"
+
+
+def executor_config(protected):
+    """Запреты opencode (только в --standalone, где конфиг можно задать с клиента)."""
+    edit = {".git/**": "deny"}
+    for p in protected:
+        if not Path(p).is_absolute():
+            edit[p] = "deny"
+            edit[p.rstrip("/") + "/**"] = "deny"
+    return {"permission": {
+        "bash": {"git push*": "deny", "git commit*": "deny", "git tag*": "deny", "git config*": "deny",
+                 "gh *": "deny"},
+        "edit": edit}}
+
+
+def apply_config(cfg):
+    """Раскладывает настройки по глобальным переменным (их же подменяют тесты)."""
+    global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
+    global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, SHARED_SERVICE, IMPL_RULES
+    global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG
+    IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
+    ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
+    REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
+    REVIEW_SKILL, RESPOND_SKILL = cfg["review_skill"], cfg["respond_skill"]
+    TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT = cfg["turn_timeout"], cfg["claude_timeout"], cfg["check_timeout"]
+    SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
+    FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
+    PROTECTED = cfg["protected"] + cfg["protected_extra"]
+    EXECUTOR_CONFIG = executor_config(PROTECTED)
+
+
+def load_config():
+    """Умолчания < .llm-loop.toml < переменные LLM_LOOP_<КЛЮЧ>. Опечатки в ключах — ошибка, а не тишина."""
+    cfg = {k: list(v) if isinstance(v, list) else v for k, v in DEFAULTS.items()}
+    if CONFIG_FILE.exists():
+        try:
+            from_file = tomllib.loads(CONFIG_FILE.read_text())
+        except tomllib.TOMLDecodeError as e:
+            usage(f"{CONFIG_FILE.name}: {e}")
+        unknown = sorted(set(from_file) - set(DEFAULTS))
+        if unknown:
+            usage(f"{CONFIG_FILE.name}: неизвестные ключи {unknown}; допустимы {sorted(DEFAULTS)}")
+        cfg.update(from_file)
+    for key, default in DEFAULTS.items():
+        env = os.environ.get("LLM_LOOP_" + key.upper())
+        if env is None or isinstance(default, list):
+            continue
+        cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
+    for key, default in DEFAULTS.items():
+        v = cfg[key]
+        ok = (isinstance(v, list) and all(isinstance(x, str) for x in v) if isinstance(default, list)
+              else isinstance(v, bool) if isinstance(default, bool)
+              else isinstance(v, (int, float)) and not isinstance(v, bool) if isinstance(default, (int, float))
+              else isinstance(v, str))
+        if not ok:
+            usage(f"{CONFIG_FILE.name}: ключ {key} должен быть типа {type(default).__name__}")
+    return cfg
+
+
+apply_config(DEFAULTS)
+
+
+def fresh_run():
+    return {"cost_usd": 0.0, "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
+            "leftover_findings": [], "checks_rc": None, "allow_dirty": False}
+
+
+# Состояние текущего запуска, которое попадает в result.json.
+RUN = fresh_run()
+
+
+def log(msg):
+    print(f"[llm-loop {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def git(*args, env=None):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True, env=env)
+
+
+def snapshot_tree():
+    """Хеш дерева текущего состояния (с неотслеживаемыми, без игнорируемых), рабочее дерево не трогаем."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        git("add", "-A", env=env)
+        return git("write-tree", env=env).strip()
+
+
+def changed_files(base, cur):
+    return git("diff", "--name-only", "--no-renames", base, cur).splitlines()
+
+
+def matches(path, patterns, anywhere=False):
+    """fnmatch по пути от корня; с anywhere — шаблоны без «/» сверяются ещё и с именем файла."""
+    name = path.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatchcase(path, p) or (anywhere and "/" not in p and fnmatch.fnmatchcase(name, p))
+               for p in patterns)
+
+
+def last_verdict(text):
+    m = re.findall(r"^\W*VERDICT:\s*([A-Z_]+)", text, re.M)
+    return m[-1] if m else None
+
+
+def parse_responses(text):
+    return [{"id": i, "status": s, "note": n.strip(" —-:`")}
+            for i, s, n in re.findall(r"^\W*FINDING\s+(F\d+)\s*:\s*(FIXED|REJECTED|CLARIFY)\b(.*)$", text, re.M)]
+
+
+def parse_ids(text, key):
+    """Список id из строки `KEY: F1,F3` (последней в тексте); `none` и отсутствие строки — пусто."""
+    m = re.findall(rf"^\W*{key}:\s*(.+)$", text, re.M)
+    if not m or m[-1].strip().strip("`*").lower() == "none":
+        return []
+    return [x.strip().strip("`*") for x in m[-1].split(",") if x.strip().strip("`*")]
+
+
+def check_scope(base, args):
+    """Правки вне области задачи — нарушение безопасности, а не повод для ревью."""
+    bad = []
+    for f in changed_files(base, snapshot_tree()):
+        if matches(f, FORBIDDEN, anywhere=True) and not matches(f, args.unlock, anywhere=True):
+            bad.append(f"{f} (запрещено без --unlock)")
+        elif args.scope and not matches(f, args.scope):
+            bad.append(f"{f} (вне --scope)")
+    if bad:
+        raise Stop(EXIT_SAFETY, "правки вне разрешённой области: " + "; ".join(bad))
+
+
+def builtin_protected():
+    """Что защищено всегда, независимо от проекта: сам инструмент и глобальные настройки Claude/opencode."""
+    home = Path.home()
+    return [Path(__file__).resolve().parent.parent, home / ".claude" / "settings.json",
+            home / ".claude" / "CLAUDE.md", home / ".config" / "opencode"]
+
+
+def protected_state(skip=None):
+    """sha256 защищённых путей. skip — каталог текущего запуска (его пишем мы сами)."""
+    roots = builtin_protected()
+    for entry in PROTECTED:
+        p = Path(entry).expanduser()
+        if p.is_absolute():
+            roots.append(p)
+        elif any(ch in entry for ch in "*?["):
+            roots += sorted(ROOT.glob(entry))
+        else:
+            roots.append(ROOT / entry)
+    files = []
+    for r in roots:
+        files += [r] if r.is_file() else sorted(r.rglob("*")) if r.is_dir() else []
+    state = {}
+    for p in files:
+        if not p.is_file() or any(part in KEEP_OUT for part in p.parts) or (skip and skip in p.parents):
+            continue
+        try:
+            key = str(p.relative_to(ROOT))
+        except ValueError:
+            key = str(p)
+        state[key] = hashlib.sha256(p.read_bytes()).hexdigest()
+    return state
+
+
+def check_guards(head, before, out_dir):
+    """После хода исполнителя: HEAD на месте, защищённые пути не тронуты."""
+    if git("rev-parse", "HEAD").strip() != head:
+        raise Stop(EXIT_SAFETY, "opencode сделал commit вопреки правилам запуска (git log); результат не принят")
+    after = protected_state(skip=out_dir)
+    touched = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+    if touched:
+        raise Stop(EXIT_SAFETY, "исполнитель изменил защищённые пути: " + ", ".join(touched[:10]))
+
+
+def kill_group(proc):
+    """Убить процесс вместе с потомками: внуки (shell-команды opencode) держат пайп и блокируют чтение."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def opencode(prompt, out_dir, tag, model, session=None, title=None):
+    """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl."""
+    cmd, env = ["opencode", "run"], None
+    if not SHARED_SERVICE:
+        cmd.append("--standalone")
+        env = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps(EXECUTOR_CONFIG)}
+    cmd += ["--auto", "--format", "json", "-m", model]
+    if session:
+        cmd += ["--session", session]
+    if title:
+        cmd += ["--title", title]
+    cmd.append(prompt)
+
+    texts, seen, timed_out = {}, set(), []
+    sid = session
+    with open(out_dir / f"{tag}.jsonl", "w") as raw:
+        # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                                env=env, start_new_session=True)
+        timer = threading.Timer(TURN_TIMEOUT, lambda: (timed_out.append(1), kill_group(proc)))
+        timer.start()
+        try:
+            for line in proc.stdout:
+                raw.write(line)
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                sid = ev.get("sessionID", sid)
+                RUN["session"] = sid
+                part = ev.get("part", {})
+                if ev.get("type") == "error":
+                    kill_group(proc)
+                    proc.wait()
+                    raise Stop(EXIT_INFRA, f"opencode: {ev['error'].get('message', ev['error'])}")
+                if part.get("type") == "text":
+                    texts[part.get("messageID")] = part.get("text", "")
+                elif part.get("type") == "tool" and part.get("id") not in seen:
+                    seen.add(part.get("id"))
+                    log(f"  opencode: {part.get('tool')}")
+            proc.wait()
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                kill_group(proc)
+                proc.wait()
+    if timed_out:
+        raise Stop(EXIT_INFRA, f"opencode: ход не уложился в {TURN_TIMEOUT} с (turn_timeout), процесс убит")
+    if not texts:
+        raise Stop(EXIT_INFRA, "opencode не вернул текст ответа (см. сырой лог)")
+    return sid, list(texts.values())[-1]
+
+
+def turn(prompt, out_dir, tag, model, session=None, title=None):
+    """Ход исполнителя под охраной: --auto одобряет всё, что явно не запрещено, поэтому «без commit» и
+    «не трогать защищённое» держим проверкой после хода, а не доверием к промпту."""
+    head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+    try:
+        res = opencode(prompt, out_dir, tag, model, session=session, title=title)
+    except Stop:
+        check_guards(head, before, out_dir)  # нарушение важнее сбоя: перекроет INFRA
+        raise
+    check_guards(head, before, out_dir)
+    return res
+
+
+def claude(prompt, out_dir, tag):
+    # --setting-sources user --strict-mcp-config: ревьюер не наследует allow-правила проекта
+    # (иначе ему доступны opencode run, git commit/push, gh) и хуки/MCP проекта. Skills ревьюера — в ~/.claude.
+    cmd = ["claude", "-p", "--model", REVIEW_MODEL, "--output-format", "json",
+           "--permission-mode", "dontAsk", "--no-session-persistence",
+           "--setting-sources", "user", "--strict-mcp-config",
+           "--max-budget-usd", REVIEW_BUDGET_USD,
+           f"--allowedTools={REVIEWER_TOOLS}", f"--disallowedTools={REVIEWER_DENY}"]
+    try:
+        res = subprocess.run(cmd, cwd=ROOT, input=prompt, capture_output=True, text=True,
+                             timeout=CLAUDE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Stop(EXIT_INFRA, f"claude: {tag} не уложился в {CLAUDE_TIMEOUT} с (claude_timeout)")
+    (out_dir / f"{tag}.raw.json").write_text(res.stdout)
+    try:
+        data = json.loads(res.stdout)
+    except ValueError:
+        raise Stop(EXIT_INFRA, f"claude: не JSON (rc={res.returncode}): {res.stderr[:500]}")
+    RUN["cost_usd"] += data.get("total_cost_usd", 0) or 0
+    if data.get("is_error") or not data.get("result"):
+        raise Stop(EXIT_INFRA, f"claude: ошибка: {data.get('result') or res.stderr[:500]}")
+    log(f"  claude: ${data.get('total_cost_usd', 0):.3f}")
+    return data["result"]
+
+
+def checks(out_dir, tag):
+    log(f"проверки: {CHECK_CMD}")
+    with open(out_dir / f"{tag}.log", "w") as f:
+        rc = subprocess.run(CHECK_CMD, shell=True, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=f,
+                            stderr=subprocess.STDOUT, timeout=CHECK_TIMEOUT).returncode
+    RUN["checks_rc"] = rc
+    tail = "\n".join((out_dir / f"{tag}.log").read_text().splitlines()[-80:])
+    return rc, tail
+
+
+def write(out_dir, name, text):
+    (out_dir / name).write_text(text)
+    return text
+
+
+def finish(out_dir, task, code, reason):
+    """result.json — единственное, что читает оркестратор верхнего уровня; summary.md — для людей."""
+    status = {EXIT_PASS: "PASS", EXIT_OPEN: "OPEN", EXIT_INFRA: "INFRA", EXIT_SAFETY: "SAFETY"}[code]
+    tree, files = RUN.get("reviewed_tree"), []
+    if tree and RUN.get("base_tree"):
+        try:
+            files = changed_files(RUN["base_tree"], tree)
+        except subprocess.CalledProcessError:
+            tree = None
+    result = {
+        "status": status, "exit_code": code, "reason": reason,
+        "task": task.strip().splitlines()[0][:120] if task.strip() else "",
+        "run_dir": str(out_dir), "session": RUN.get("session"), "rounds": RUN["rounds"],
+        "cost_usd": round(RUN["cost_usd"], 3), "verdicts": RUN["verdicts"],
+        "open_findings": RUN["open_findings"], "leftover_findings": RUN["leftover_findings"],
+        "responses": RUN["responses"], "checks_rc": RUN["checks_rc"], "allow_dirty": RUN["allow_dirty"],
+        "base_tree": RUN.get("base_tree"), "tree": tree, "files": files,
+        "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
+    sess = result["session"]
+    summary = (f"{status}: {reason}\nartifacts: {out_dir}\nresult: {out_dir}/result.json\n"
+               f"opencode сессия: {sess or '-'}" + (f" (открыть: opencode -s {sess})" if sess else "") + "\n")
+    write(out_dir, "summary.md", summary)
+    RUNS.mkdir(exist_ok=True)
+    with open(RUNS / "ledger.jsonl", "a") as f:
+        f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
+                                                     "session", "run_dir")}, ensure_ascii=False) + "\n")
+    print(summary)
+    return code
+
+
+def run(args):
+    if args.review_only:
+        args.skip_impl, args.rounds = True, 0
+        if not args.base:
+            usage("--review-only требует --base (например, merge-base с main)")
+    if args.rounds < 0:
+        usage("--rounds не может быть отрицательным")
+    if not CHECK_CMD:
+        usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
+    if subprocess.run(["git", "check-ignore", "-q", ".llm-loop/x"], cwd=ROOT).returncode != 0:
+        usage("каталог .llm-loop/ не в .gitignore: артефакты попадут в diff ревью (llm-loop init добавит)")
+    if args.file and not Path(args.file).is_file():
+        usage(f"нет файла задачи: {args.file}")
+    task = Path(args.file).read_text() if args.file else args.task
+    if not task and not args.skip_impl:
+        usage("нужна задача: текстом или -f файл")
+    task = task or "(реализация уже сделана, нужно только ревью текущего diff)"
+
+    stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
+    out_dir = RUNS / stamp
+    while True:  # быстрые повторы в одну секунду не должны падать на занятом имени
+        try:
+            out_dir.mkdir(parents=True)
+            break
+        except FileExistsError:
+            n += 1
+            out_dir = RUNS / f"{stamp}-{n}"
+    write(out_dir, "task.md", task)
+    RUN.clear()
+    RUN.update(fresh_run())
+    try:
+        return pipeline(args, task, out_dir)
+    except Stop as e:
+        return finish(out_dir, task, e.code, e.reason)
+    except KeyboardInterrupt:
+        return finish(out_dir, task, EXIT_INFRA, "прервано пользователем")
+    except Exception as e:  # любой неучтённый сбой — INFRA с result.json, а не код 1 (= OPEN) без следов
+        return finish(out_dir, task, EXIT_INFRA, f"{type(e).__name__}: {e}")
+
+
+def pipeline(args, task, out_dir):
+    dirty = git("status", "--porcelain").strip()
+    if dirty and not args.skip_impl:
+        if not args.allow_dirty:
+            raise Stop(EXIT_SAFETY, "рабочее дерево не чистое, закоммитьте/уберите правки "
+                                    "или --allow-dirty --base HEAD:\n" + dirty[:600])
+        if not args.base:
+            raise Stop(EXIT_SAFETY, "--allow-dirty требует --base (HEAD: ревью, scope и коммит охватят весь "
+                                    "пункт, включая прежние правки в дереве)")
+        RUN["allow_dirty"] = True
+
+    base = git("rev-parse", f"{args.base}^{{tree}}").strip() if args.base else snapshot_tree()
+    RUN["base_tree"] = base
+    session, report = None, "(исполнитель отчёта не давал)"
+    skills = dict(review_skill=REVIEW_SKILL, respond_skill=RESPOND_SKILL)
+
+    if not args.skip_impl:
+        log(f"реализация в opencode ({IMPL_MODEL})")
+        rules = "".join(f"- {r}\n" for r in IMPL_RULES)
+        session, report = turn(IMPL_PROMPT.format(task=task, rules=rules), out_dir, "impl", IMPL_MODEL,
+                               title="llm-loop: " + task.strip().splitlines()[0][:60])
+        write(out_dir, "impl.md", report)
+        log(f"сессия opencode: {session}")
+        check_scope(base, args)
+
+    def diff(tag):
+        cur = snapshot_tree()
+        patch = git("diff", "--no-color", base, cur)
+        if not patch.strip():
+            raise Stop(EXIT_OPEN, "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)")
+        RUN["reviewed_tree"] = cur
+        (out_dir / f"{tag}.patch").write_text(patch)
+        return out_dir / f"{tag}.patch"
+
+    log(f"ревью ({REVIEW_MODEL})")
+    review = write(out_dir, "review-1.md", claude(
+        REVIEW_PROMPT.format(task=task, report=report, diff=diff("diff-0"), **skills), out_dir, "review-1"))
+    RUN["verdicts"].append({"step": "review-1", "verdict": last_verdict(review)})
+    nonblocking = parse_ids(review, "NONBLOCKING")
+
+    approved = last_verdict(review) == "APPROVE"
+    passed, reason = False, ""
+    if approved or args.review_only:
+        # В --review-only проверки нужны и при CHANGES_REQUESTED: гейт обещает полный прогон проверок.
+        rc, tail = checks(out_dir, "checks-0")
+        passed = approved and rc == 0
+        if passed:
+            reason = "ревью APPROVE, проверки зелёные"
+        elif approved:
+            review = f"Проверки проекта красные (код {rc}), хвост лога:\n{tail}"
+        if args.review_only and not passed:
+            RUN["open_findings"] = ["см. review-1.md"]
+            raise Stop(EXIT_OPEN, f"ревью {'APPROVE' if approved else last_verdict(review)}, "
+                                  f"проверки rc={rc}: см. review-1.md, checks-0.log")
+
+    for rnd in range(1, args.rounds + 1):
+        if passed:
+            break
+        model = IMPL_MODEL if rnd == 1 else ESCALATE_MODEL
+        log(f"раунд {rnd}/{args.rounds}: ответ на ревью в opencode ({model})")
+        RUN["rounds"] = rnd
+        session, report = turn(RESPOND_PROMPT.format(review=review, **skills), out_dir, f"respond-{rnd}", model,
+                               session=session, title="llm-loop: ревью")
+        write(out_dir, f"respond-{rnd}.md", report)
+        RUN["responses"].append({"round": rnd, "findings": parse_responses(report)})
+        check_scope(base, args)
+
+        rc, tail = checks(out_dir, f"checks-{rnd}")
+        log(f"валидация ({REVIEW_MODEL})")
+        val = write(out_dir, f"validate-{rnd}.md", claude(
+            VALIDATE_PROMPT.format(review=review, report=report, diff=diff(f"diff-{rnd}"), check_cmd=CHECK_CMD,
+                                   check_rc=rc, check_tail=tail, **skills),
+            out_dir, f"validate-{rnd}"))
+        RUN["verdicts"].append({"step": f"validate-{rnd}", "verdict": last_verdict(val), "checks_rc": rc})
+        RUN["open_findings"] = parse_ids(val, "OPEN_FINDINGS")
+        passed = rc == 0 and last_verdict(val) == "PASS"
+        if passed:
+            reason = f"валидация PASS после раунда {rnd}, проверки зелёные"
+        else:
+            review = val if rc == 0 else f"{val}\n\nПроверки проекта красные (код {rc}):\n{tail}"
+
+    if not passed:
+        raise Stop(EXIT_OPEN, "не закрыто за отведённые раунды: открыты "
+                              + (", ".join(RUN["open_findings"]) or "см. последний review/validate")
+                              + "; нужен человек")
+
+    # Проверки и сборка не должны были менять дерево после ревью: иначе в коммит уедет не то, что смотрели.
+    stray = changed_files(RUN["reviewed_tree"], snapshot_tree())
+    if stray:
+        raise Stop(EXIT_SAFETY, "после ревью дерево изменилось (проверки?): " + ", ".join(stray[:10]))
+    # PASS не отбрасывает находки, которые не мешали вердикту: оркестратор вынесет их в PR.
+    RUN["leftover_findings"] = sorted(set(nonblocking) | set(RUN["open_findings"]))
+    RUN["open_findings"] = []
+    return finish(out_dir, task, EXIT_PASS, reason)
+
+
+def latest_run():
+    runs = sorted(p for p in RUNS.glob("*/result.json"))
+    if not runs:
+        die(EXIT_USAGE, "нет запусков с result.json")
+    return runs[-1].parent
+
+
+def commit(args):
+    if args.accept_open and not args.reason:
+        usage("--accept-open требует --reason (решение арбитра попадёт в result.json)")
+    out_dir = Path(args.run).resolve() if args.run else latest_run()
+    res_path = out_dir / "result.json"
+    result = json.loads(res_path.read_text())
+    if result.get("run_dir") != str(out_dir):
+        die(EXIT_SAFETY, "result.json не принадлежит этому каталогу запуска")
+    if args.accept_open:
+        if result["status"] != "OPEN":
+            die(EXIT_OPEN, f"--accept-open только для OPEN, а не {result['status']}")
+        if result.get("checks_rc") != 0:
+            die(EXIT_OPEN, f"проверки не зелёные (rc={result.get('checks_rc')}): принять нельзя")
+    elif result["status"] != "PASS":
+        die(EXIT_OPEN, f"коммитить нельзя: статус {result['status']} (для решения арбитра: --accept-open)")
+    if result.get("commit"):
+        die(EXIT_OPEN, f"уже закоммичено: {result['commit']}")
+    if re.search(r"co-authored-by", args.message, re.I):
+        die(EXIT_SAFETY, "в сообщении коммита не должно быть Co-Authored-By (правило пользователя)")
+    if git("diff", "--cached", "--name-only").strip():
+        die(EXIT_SAFETY, "в индексе уже есть изменения: сначала разберитесь с ними")
+    if not result.get("tree") or snapshot_tree() != result["tree"]:
+        die(EXIT_SAFETY, "дерево изменилось после ревью: коммит не того, что смотрели. Нужен новый прогон")
+    files = result["files"]
+    if not files:
+        die(EXIT_OPEN, "в result.json нет файлов")
+    git("add", "-A", "--", *files)
+    staged = set(git("diff", "--cached", "--name-only", "--no-renames").splitlines())
+    if staged != set(files):
+        git("reset", "-q")
+        die(EXIT_SAFETY, f"индекс не совпал с результатом запуска: {sorted(staged ^ set(files))}")
+    try:
+        git("commit", "-q", "-m", args.message)
+    except subprocess.CalledProcessError:
+        die(EXIT_INFRA, "git commit упал (хуки?); индекс оставлен как есть")
+    sha = git("rev-parse", "HEAD").strip()
+    result["commit"] = sha
+    if args.accept_open:
+        result["accepted_open"] = {"reason": args.reason, "open_findings": result["open_findings"]}
+    res_path.write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    print(f"commit {sha[:9]} ({len(files)} файлов)")
+    return 0
+
+
+def spent(args):
+    total, n = 0.0, 0
+    ledger = RUNS / "ledger.jsonl"
+    for line in ledger.read_text().splitlines() if ledger.exists() else []:
+        row = json.loads(line)
+        if args.since and row.get("ts", "") < args.since:
+            continue
+        total += row.get("cost_usd", 0)
+        n += 1
+    print(f"запусков: {n}, потрачено на Claude: ${total:.2f}")
+    return 0
+
+
+def detect_check_cmd():
+    """Подсказка для init: самая очевидная команда проверок по файлам проекта. Пусто — не угадали."""
+    makefile = ROOT / "Makefile"
+    if makefile.exists() and re.search(r"^test:", makefile.read_text(), re.M):
+        return "make test"
+    if (ROOT / "Cargo.toml").exists():
+        return "cargo test"
+    pkg = ROOT / "package.json"
+    if pkg.exists():
+        try:
+            if "test" in json.loads(pkg.read_text()).get("scripts", {}):
+                return "npm test"
+        except ValueError:
+            pass
+    if (ROOT / "go.mod").exists():
+        return "go test ./..."
+    if any((ROOT / f).exists() for f in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")):
+        return "python3 -m pytest -q"
+    return ""
+
+
+CONFIG_TEMPLATE = """# Настройки llm-loop для этого проекта (все ключи необязательны, кроме check_cmd).
+# Приоритет: умолчания < этот файл < переменные LLM_LOOP_<КЛЮЧ>.
+
+# Проверки, которые должны быть зелёными для PASS (lint + тесты).
+{check_line}
+
+# impl_model = "opencode-go/deepseek-v4.1-flash"   # исполнитель, провайдер/модель opencode
+# escalate_model = ""                              # модель для раундов ≥2 (пусто — та же)
+# review_model = "claude-sonnet-5-5"               # ревьюер и валидатор
+# review_budget_usd = 3.0                          # потолок на один вызов claude -p
+
+# Дополнительные правила в промпт исполнителя.
+# impl_rules = ["Для изменения поведения сначала тест."]
+
+# Не трогать без --unlock (к списку по умолчанию: манифесты зависимостей, CI, Makefile, migrations/*).
+# forbidden_extra = ["openspec/specs/*"]
+
+# Защищённые пути, помимо .env*, .claude, .git/hooks и т.п.: сверка sha256 до и после хода.
+# protected_extra = ["secrets/"]
+"""
+
+
+def init(args):
+    if CONFIG_FILE.exists():
+        usage(f"{CONFIG_FILE.name} уже есть")
+    cmd = args.check_cmd or detect_check_cmd()
+    check_line = f"check_cmd = {json.dumps(cmd)}" if cmd else \
+        '# check_cmd = "..."   # не удалось угадать: укажите команду проверок'
+    CONFIG_FILE.write_text(CONFIG_TEMPLATE.format(check_line=check_line))
+    ignored = subprocess.run(["git", "check-ignore", "-q", ".llm-loop/x"], cwd=ROOT).returncode == 0
+    if not ignored:
+        gi = ROOT / ".gitignore"
+        text = gi.read_text() if gi.exists() else ""
+        gi.write_text(text + ("" if text.endswith("\n") or not text else "\n") + "# артефакты llm-loop\n.llm-loop/\n")
+    print(f"создан {CONFIG_FILE.name}" + (f" (check_cmd = {cmd!r})" if cmd else " — укажите check_cmd")
+          + ("" if ignored else "; .llm-loop/ добавлен в .gitignore"))
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("init", help="создать .llm-loop.toml")
+    i.add_argument("--check-cmd", help="команда проверок (по умолчанию угадывается по файлам проекта)")
+    i.set_defaults(fn=init)
+    r = sub.add_parser("run")
+    r.add_argument("task", nargs="?", help="текст задачи")
+    r.add_argument("-f", "--file", help="файл с задачей")
+    r.add_argument("--rounds", type=int, default=2, help="максимум раундов ответа на ревью (по умолчанию 2)")
+    r.add_argument("--skip-impl", action="store_true", help="пропустить реализацию: ревьюить текущий diff")
+    r.add_argument("--review-only", action="store_true",
+                   help="только ревью и проверки относительно --base, без правок и раундов")
+    r.add_argument("--base", help="ref, от которого считать diff (по умолчанию — снимок дерева на старте; "
+                                  "с --skip-impl или --allow-dirty — HEAD или merge-base)")
+    r.add_argument("--scope", action="append", default=[], metavar="GLOB",
+                   help="разрешённые пути (повторяемый); без него — любые, кроме запрещённых")
+    r.add_argument("--unlock", action="append", default=[], metavar="GLOB",
+                   help="снять запрет с пути из списка forbidden (Cargo.toml, migrations/* ...)")
+    r.add_argument("--allow-dirty", action="store_true",
+                   help="стартовать при грязном дереве (обязателен --base, обычно HEAD)")
+    r.set_defaults(fn=run)
+    c = sub.add_parser("commit", help="закоммитить файлы запуска")
+    c.add_argument("run", nargs="?", help="каталог запуска (по умолчанию последний)")
+    c.add_argument("-m", "--message", required=True)
+    c.add_argument("--accept-open", action="store_true", help="принять OPEN-запуск по решению арбитра")
+    c.add_argument("--reason", help="обоснование решения арбитра (для --accept-open)")
+    c.set_defaults(fn=commit)
+    s = sub.add_parser("spent", help="сумма расходов на Claude по ledger")
+    s.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
+    s.set_defaults(fn=spent)
+    args = p.parse_args()
+    if args.cmd != "init":
+        apply_config(load_config())
+    sys.exit(args.fn(args))
+
+
+if __name__ == "__main__":
+    main()
