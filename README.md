@@ -69,7 +69,7 @@ llm-loop commit -m "Сообщение"      # если PASS
 | `turn_timeout`, `claude_timeout`, `check_timeout` | 3000, 1200, 1800 с | Дедлайны; превышение — INFRA |
 | `impl_rules` | `[]` | Доп. правила в промпт исполнителя |
 | `forbidden`, `forbidden_extra` | манифесты зависимостей, lock-файлы, Makefile, Dockerfile, CI, `migrations/*` | Нельзя менять без `--unlock` |
-| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `result.json`/`ledger.jsonl`/`epic.md` в `.llm-loop` | Сверка sha256 до/после хода исполнителя |
+| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `result.json`/`ledger.jsonl` в `.llm-loop` | Сверка sha256 до/после хода исполнителя |
 | `executor_deny` | `execute`, `opencode_worktree_*`, `opencode_session_*` | Инструменты opencode, запрещённые исполнителю |
 | `executor_mcp_allow` | `[]` | MCP-серверы из `opencode.json`, которые исполнителю всё же можно (по умолчанию запрещены все) |
 | `shared_service` | `false` | Общий фоновый сервис opencode вместо `--standalone` (запретов opencode нет) |
@@ -87,7 +87,7 @@ forbidden_extra = ["openspec/specs/*"]
 | Код | Статус | Что делать |
 |---|---|---|
 | 0 | PASS | Коммитить |
-| 1 | OPEN | Разобрать находки; `commit --accept-open --reason` или доп. запуск `--allow-dirty --base HEAD` |
+| 1 | OPEN | Разобрать находки; `commit --accept-open --reason` или доп. запуск `--allow-dirty --base HEAD`. Сюда же — ревьюер просмотрел diff не целиком (`COVERAGE: partial`): делите задачу или диапазон гейта |
 | 2 | INFRA | Сбой opencode/claude/проверок, таймаут: один повтор |
 | 3 | SAFETY | Нарушение: исполнитель сделал commit, тронул защищённое/запрещённое, грязное дерево. Нужен человек |
 | 64 | — | Неверные аргументы или конфиг; `result.json` не создаётся |
@@ -138,11 +138,13 @@ forbidden_extra = ["openspec/specs/*"]
 `.llm-loop/<время>/`: `task.md`, `impl.jsonl` (сырой поток opencode), `impl.md`, `diff-N.patch`, `review-1.md`,
 `respond-N.md`, `checks-N.log`, `validate-N.md`, `result.json`, `summary.md`; `.llm-loop/ledger.jsonl` — журнал
 запусков (для `llm-loop spent`). Сессию opencode можно открыть и продолжить руками: `opencode -s <id>`.
+В stderr запуска видно, чем занят исполнитель (`opencode: edit src/x.rs`, `opencode: shell make test`); после
+5 минут без событий пишется `нет событий N с` — процесс жив, модель думает или идёт долгая команда.
 
 ## Разработка
 
 ```sh
-make test      # 58 тестов без моделей: opencode и claude подменены заглушками
+make test      # 78 тестов без моделей: opencode и claude подменены заглушками
 ```
 
 Скрипт один файл (`bin/llm-loop`), только stdlib. Логика безопасности — чистые функции и защитные проверки;

@@ -22,7 +22,9 @@ description: Отправить одну задачу в opencode, прогна�
    `llm-loop run -f <файл> [--rounds 2] [--scope GLOB] [--unlock GLOB]`.
    Продолжение после OPEN (правки остались в дереве): `--allow-dirty --base HEAD`.
    Реализация уже в дереве — `--skip-impl --base HEAD`. Только ревью и проверки ветки —
-   `--review-only --base $(git merge-base main HEAD)`.
+   `--review-only --base <коммит>` (merge-base с main или начало серии; ревьюер получит
+   список коммитов и `--stat`). Если ревьюер просмотрел diff не целиком (`COVERAGE: partial` или строки
+   нет), итог — OPEN: задача или ветка слишком велики для одного ревью, решает пользователь.
    Логи запуска пиши вне репозитория (в scratchpad), иначе они попадут в diff ревью.
 3. Не поллить. По завершении прочитай `result.json` из `.llm-loop/<время>/` (статус, причина, открытые
    находки, ответы исполнителя, `leftover_findings`) и при необходимости `review-*.md` / `validate-*.md`.

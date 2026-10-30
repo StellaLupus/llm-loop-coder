@@ -80,8 +80,8 @@ def edit_a(repo, text="b\n"):
     return lambda tag: (repo / "a.txt").write_text(text)
 
 
-APPROVE = "ок\nNONBLOCKING: F3\nVERDICT: APPROVE"
-CHANGES = "F1 major\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED"
+APPROVE = "ок\nCOVERAGE: full\nNONBLOCKING: F3\nVERDICT: APPROVE"
+CHANGES = "F1 major\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED"
 VAL_PASS = "всё закрыто\nOPEN_FINDINGS: none\nVERDICT: PASS"
 VAL_FAIL = "F1 не закрыт\nOPEN_FINDINGS: F1\nVERDICT: FAIL"
 
@@ -159,6 +159,12 @@ def test_guard_detects_protected_changes(dl, repo, mutate):
 
 def test_guard_ignores_current_run_dir_and_clean_state(dl, repo):
     guard(dl, repo, lambda: (dl.RUNS / "current" / "impl.jsonl").write_text("поток"))
+
+
+def test_guard_ignores_orchestrator_note(dl, repo):
+    (dl.RUNS).mkdir(exist_ok=True)
+    (dl.RUNS / "epic.md").write_text("1. 5.12")
+    guard(dl, repo, lambda: (dl.RUNS / "epic.md").write_text("1. 5.12 — готово, abc"))  # оркестратор во время хода
 
 
 def test_guard_detects_head_move(dl, repo):
@@ -578,7 +584,7 @@ def test_leftover_excludes_findings_fixed_in_round(dl, repo, monkeypatch):
                        "FINDING F3: REJECTED — не согласен")
 
     def fake_claude(prompt, out_dir, tag):
-        return "NONBLOCKING: F2,F3\nVERDICT: CHANGES_REQUESTED" if tag == "review-1" else VAL_PASS
+        return "COVERAGE: full\nNONBLOCKING: F2,F3\nVERDICT: CHANGES_REQUESTED" if tag == "review-1" else VAL_PASS
 
     monkeypatch.setattr(dl, "opencode", fake_opencode)
     monkeypatch.setattr(dl, "claude", fake_claude)
@@ -674,3 +680,103 @@ def test_mcp_server_names_unparseable_config_is_usage_error(dl, repo):
     with pytest.raises(SystemExit) as e:
         dl.mcp_server_names()
     assert e.value.code == 64
+
+
+# ---------- прогон на tasklerq: неполное ревью гейта, контекст ветки, наблюдаемость ----------
+
+PARTIAL = "смотрел только 5.11\nCOVERAGE: partial — 5.1–5.10 не смотрел\nNONBLOCKING: none\nVERDICT: APPROVE"
+
+
+def test_parse_coverage_gap(dl):
+    for full in ("COVERAGE: full\nVERDICT: APPROVE", "**COVERAGE: full**", "COVERAGE: **full**", "`COVERAGE: full`"):
+        assert dl.coverage_gap(full) is None, full
+    assert dl.coverage_gap("**COVERAGE: partial — src/a.rs**") == "src/a.rs"
+    assert dl.coverage_gap("COVERAGE: partial") == "без пояснения"
+    # Всё, что не однозначно full, — непросмотренное: разметка и вольности ревьюера не превращают partial в PASS.
+    for partial in ("COVERAGE: **partial** — x", "**COVERAGE:** partial — x", "COVERAGE: partially checked",
+                    "COVERAGE : partial", "COVERAGE: fullish"):
+        assert dl.coverage_gap(partial), partial
+    assert "нет строки COVERAGE" in dl.coverage_gap("без строки покрытия\nVERDICT: APPROVE")
+    assert dl.coverage_gap("COVERAGE: partial\nпотом исправился\nCOVERAGE: full") is None  # последняя строка
+
+
+def test_partial_review_is_open_even_when_approved(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: PARTIAL)
+    assert dl.run(ns()) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert "не целиком" in r["reason"] and "5.1–5.10" in r["reason"] and r["rounds"] == 0
+    assert r["verdicts"][0]["coverage"] == "partial"
+
+
+def test_missing_coverage_line_is_open(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: "ок\nNONBLOCKING: none\nVERDICT: APPROVE")
+    assert dl.run(ns()) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert "нет строки COVERAGE" in r["reason"] and r["verdicts"][0]["coverage"] == "partial"
+
+
+def test_partial_with_changes_requested_says_so(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: PARTIAL.replace("VERDICT: APPROVE", "VERDICT: CHANGES_REQUESTED"))
+    assert dl.run(ns()) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert "CHANGES_REQUESTED" in r["reason"] and r["rounds"] == 0
+
+
+def test_tool_line_survives_odd_events(dl):
+    assert dl.tool_line({"tool": "x", "state": "строка"}) == "  opencode: x"
+    assert dl.tool_line({"tool": "x", "state": {"input": "строка"}}) == "  opencode: x"
+
+
+def test_review_only_partial_still_runs_checks(dl, repo, monkeypatch):
+    (repo / "a.txt").write_text("b\n")
+    stub(dl, monkeypatch, None, lambda tag: PARTIAL)
+    assert dl.run(ns(review_only=True, base="HEAD", task=None)) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert r["checks_rc"] == 0 and "не целиком" in r["reason"]
+
+
+def test_review_only_prompt_lists_branch_commits_and_stat(dl, repo, monkeypatch):
+    first = sh(repo, "git", "rev-parse", "HEAD").strip()
+    (repo / "b.txt").write_text("b\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "Пункт 5.11")
+    seen = {}
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: seen.update(prompt=prompt) or APPROVE)
+    assert dl.run(ns(review_only=True, base=first, task=None)) == dl.EXIT_PASS
+    assert "Пункт 5.11" in seen["prompt"] and "b.txt" in seen["prompt"] and "COVERAGE" in seen["prompt"]
+    assert "снимка дерева" not in seen["prompt"]
+    assert result_of(dl)["task"].startswith("Финальный гейт")
+
+
+def test_task_review_prompt_has_stat(dl, repo, monkeypatch):
+    seen = {}
+    stub(dl, monkeypatch, edit_a(repo), None)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: seen.update(prompt=prompt) or APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert "a.txt | 2 +-" in seen["prompt"] and "снимка дерева на начало работы" in seen["prompt"]
+
+
+def test_opencode_log_shows_tool_argument(dl, repo, tmp_path, monkeypatch, capsys):
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+echo '{{"type":"tool_use","sessionID":"s","part":{{"type":"tool","id":"t1","tool":"edit","state":{{"status":"completed","input":{{"path":"{repo}/src/x.rs"}}}}}}}}'
+echo '{{"type":"tool_use","sessionID":"s","part":{{"type":"tool","id":"t2","tool":"shell","state":{{"status":"error","input":{{"command":"make lint &&\\n make test"}}}}}}}}'
+echo '{{"sessionID":"s","part":{{"type":"text","messageID":"m","text":"ок"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("x", run_dir, "impl", "p/m")
+    err = capsys.readouterr().err
+    assert "opencode: edit src/x.rs\n" in err
+    assert "opencode: shell make lint && make test (ошибка)" in err
+
+
+def test_opencode_logs_silence(dl, repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "SILENCE_LOG", 0.3)
+    fake_opencode_bin(tmp_path, monkeypatch, '''
+sleep 1
+echo '{"sessionID":"s","part":{"type":"text","messageID":"m","text":"ок"}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("x", run_dir, "impl", "p/m")
+    assert "нет событий" in capsys.readouterr().err

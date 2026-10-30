@@ -71,7 +71,8 @@ DEFAULTS = {
     # хода исполнителя. Пути от корня репозитория (файл, каталог или glob) или абсолютные.
     "protected": ["opencode.json", "opencode.jsonc", ".opencode", ".llm-loop.toml", ".git/config", ".git/hooks",
                   ".git/info", ".env*", ".claude",
-                  ".llm-loop/ledger.jsonl", ".llm-loop/epic.md", ".llm-loop/*/result.json"],
+                  # epic.md — записка оркестратора: он правит её и во время запуска, ложный SAFETY не нужен.
+                  ".llm-loop/ledger.jsonl", ".llm-loop/*/result.json"],
     "protected_extra": [],
     # Инструменты opencode, запрещённые исполнителю (имя или шаблон, как в permission). execute — Code Mode:
     # из него вызываются любые MCP; opencode_worktree_*/opencode_session_* — управление worktree и сессиями.
@@ -80,6 +81,7 @@ DEFAULTS = {
     "executor_mcp_allow": [],
 }
 KEEP_OUT = ["__pycache__", ".pytest_cache"]  # при хешировании защищённых каталогов
+SILENCE_LOG = 300  # секунд без событий opencode, после которых лог отмечает тишину
 
 # Ревьюер читает, но не пишет и не собирает: сборка и тесты — шаг проверки.
 REVIEWER_TOOLS = "Read,Grep,Glob,Skill,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)"
@@ -102,15 +104,21 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 Отчёт исполнителя (это его утверждения, а не доказательства — проверяй по коду):
 {report}
 
-Объём ревью: файл {diff} — diff относительно снимка дерева на начало работы. В нём только изменения
-этой задачи; остальные правки в рабочем дереве к ней не относятся, игнорируй их. Сначала прочитай diff,
-затем окружающий код, вызывающие места и тесты.
+Объём ревью: файл {diff} — {scope}
+Сначала прочитай diff, затем окружающий код, вызывающие места и тесты.
+
+Сводка изменений (git diff --stat):
+{stat}
 
 Правила:
 - Только чтение. Ничего не правь, сборку и тесты не запускай — их гоняют отдельно.
+- Если задача ссылается на спеку, сценарии или документацию, сверь поведение с ними.
 - Каждая находка: id (F1, F2, ...), severity (blocker|major|minor|nit), file:line, в чём проблема,
   доказательство из кода, предлагаемое исправление. Без похвал и воды.
 - Пиши на языке задачи.
+- Третья с конца строка строго `COVERAGE: full` (просмотрен весь diff) или
+  `COVERAGE: partial — <что не просмотрено>`. Не успел просмотреть часть diff — пиши partial:
+  вердикт по просмотренной части за весь diff не выдавай.
 - Предпоследняя строка строго `NONBLOCKING: F3,F5` (id находок minor/nit, не мешающих APPROVE)
   или `NONBLOCKING: none`.
 - Последняя строка строго `VERDICT: APPROVE` или `VERDICT: CHANGES_REQUESTED`.
@@ -128,6 +136,14 @@ RESPOND_PROMPT = """Ниже независимое ревью твоей раб
 
 {review}
 """
+
+TASK_SCOPE = """diff относительно снимка дерева на начало работы. В нём только изменения
+этой задачи; остальные правки в рабочем дереве к ней не относятся, игнорируй их."""
+
+BRANCH_SCOPE = """diff ветки относительно {base}. Коммиты ниже могли проходить своё ревью по отдельности:
+просмотри diff целиком и отдельно проверь то, что видно только в сумме — стыки пунктов, противоречия
+между ними, дублирование. Коммиты:
+{log}"""
 
 VALIDATE_PROMPT = """Ты независимый валидатор. Загрузи skill `{review_skill}` через Skill tool.
 
@@ -321,6 +337,18 @@ def last_verdict(text):
     return m[-1] if m else None
 
 
+def coverage_gap(text):
+    """Что ревьюер не просмотрел; None — только при однозначном `COVERAGE: full` в последней такой строке.
+    Нет строки, разметка внутри, «partially» — непросмотренное: ошибка формата не должна давать PASS."""
+    m = re.findall(r"^[\W_]*COVERAGE[\s*`_]*:(.*)$", text, re.M | re.I)
+    if not m:
+        return "нет строки COVERAGE в ответе ревьюера"
+    value = re.sub(r"[*`]", "", m[-1]).strip()
+    if re.match(r"full\b", value, re.I):
+        return None
+    return re.sub(r"^partial\w*", "", value, flags=re.I).strip(" —-:") or "без пояснения"
+
+
 def parse_responses(text):
     return [{"id": i, "status": s, "note": n.strip(" —-:`")}
             for i, s, n in re.findall(r"^\W*FINDING\s+(F\d+)\s*:\s*(FIXED|REJECTED|CLARIFY)\b(.*)$", text, re.M)]
@@ -397,6 +425,18 @@ def kill_group(proc):
         pass
 
 
+def tool_line(part):
+    """Строка лога об инструменте opencode: имя и главный аргумент — по логу видно, чем занят исполнитель."""
+    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+    arg = " ".join(str(inp.get("command") or inp.get("path") or inp.get("filePath") or inp.get("pattern")
+                       or inp.get("id") or "").split())
+    arg = arg.replace(f"{ROOT}/", "")
+    if len(arg) > 100:
+        arg = arg[:99] + "…"
+    return f"  opencode: {part.get('tool')} {arg}".rstrip() + (" (ошибка)" if state.get("status") == "error" else "")
+
+
 def opencode(prompt, out_dir, tag, model, session=None, title=None):
     """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl."""
     cmd, env = ["opencode", "run"], None
@@ -418,8 +458,22 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                                 env=env, start_new_session=True)
         timer = threading.Timer(TURN_TIMEOUT, lambda: (timed_out.append(1), kill_group(proc)))
         timer.start()
+        last, done = [time.monotonic()], threading.Event()
+
+        def heartbeat():  # модель может думать минутами без событий: лог не должен выглядеть зависшим
+            wait = SILENCE_LOG
+            while not done.wait(wait):
+                quiet = time.monotonic() - last[0]
+                if quiet >= SILENCE_LOG:
+                    log(f"  opencode: нет событий {quiet:.0f} с (модель думает или идёт долгая команда)")
+                    wait = SILENCE_LOG
+                else:  # событие было недавно: следующая проверка — ровно через SILENCE_LOG после него
+                    wait = SILENCE_LOG - quiet
+
         try:
+            threading.Thread(target=heartbeat, daemon=True).start()
             for line in proc.stdout:
+                last[0] = time.monotonic()
                 raw.write(line)
                 try:
                     ev = json.loads(line)
@@ -439,10 +493,11 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                     texts[part.get("messageID")] = part.get("text", "")
                 elif part.get("type") == "tool" and part.get("id") not in seen:
                     seen.add(part.get("id"))
-                    log(f"  opencode: {part.get('tool')}")
+                    log(tool_line(part))
             proc.wait()
         finally:
             timer.cancel()
+            done.set()
             if proc.poll() is None:
                 kill_group(proc)
                 proc.wait()
@@ -564,7 +619,9 @@ def run(args):
     task = Path(args.file).read_text() if args.file else args.task
     if not task and not args.skip_impl:
         usage("нужна задача: текстом или -f файл")
-    task = task or "(реализация уже сделана, нужно только ревью текущего diff)"
+    if not task:
+        task = (f"Финальный гейт: ревью ветки относительно {args.base}" if args.review_only
+                else "(реализация уже сделана, нужно только ревью текущего diff)")
 
     stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
     out_dir = RUNS / stamp
@@ -623,12 +680,24 @@ def pipeline(args, task, out_dir):
         return out_dir / f"{tag}.patch"
 
     log(f"ревью ({REVIEW_MODEL})")
+    patch = diff("diff-0")
+    stat = git("diff", "--stat=120", base, RUN["reviewed_tree"]).rstrip()
+    scope = (BRANCH_SCOPE.format(base=args.base, log=git("log", "--oneline", f"{args.base}..HEAD").rstrip()
+                                 or "(нет коммитов, только рабочее дерево)")
+             if args.review_only else TASK_SCOPE)
     review = write(out_dir, "review-1.md", claude(
-        REVIEW_PROMPT.format(task=task, report=report, diff=diff("diff-0"), **skills), out_dir, "review-1"))
-    RUN["verdicts"].append({"step": "review-1", "verdict": last_verdict(review)})
+        REVIEW_PROMPT.format(task=task, report=report, diff=patch, scope=scope, stat=stat, **skills),
+        out_dir, "review-1"))
+    gap = coverage_gap(review)
+    RUN["verdicts"].append({"step": "review-1", "verdict": last_verdict(review),
+                            "coverage": "partial" if gap else "full"})
     nonblocking = parse_ids(review, "NONBLOCKING")
+    # APPROVE по части diff — не APPROVE: непросмотренное ушло бы в коммит и PR как проверенное.
+    # Раунды ответа тоже не идут: валидатор смотрит исправления, а не непросмотренную часть.
+    not_covered = (f"ревьюер просмотрел diff не целиком ({gap}), вердикт по просмотренному — "
+                   f"{last_verdict(review)}: см. review-1.md; нужен человек")
 
-    approved = last_verdict(review) == "APPROVE"
+    approved = last_verdict(review) == "APPROVE" and not gap
     passed, reason = False, ""
     if approved or args.review_only:
         # В --review-only проверки нужны и при CHANGES_REQUESTED: гейт обещает полный прогон проверок.
@@ -640,8 +709,12 @@ def pipeline(args, task, out_dir):
             review = f"Проверки проекта красные (код {rc}), хвост лога:\n{tail}"
         if args.review_only and not passed:
             RUN["open_findings"] = ["см. review-1.md"]
-            raise Stop(EXIT_OPEN, f"ревью {'APPROVE' if approved else last_verdict(review)}, "
-                                  f"проверки rc={rc}: см. review-1.md, checks-0.log")
+            raise Stop(EXIT_OPEN, f"{not_covered}; проверки rc={rc}" if gap else
+                       f"ревью {'APPROVE' if approved else last_verdict(review)}, "
+                       f"проверки rc={rc}: см. review-1.md, checks-0.log")
+    if gap:
+        RUN["open_findings"] = ["см. review-1.md"]
+        raise Stop(EXIT_OPEN, not_covered)
 
     for rnd in range(1, args.rounds + 1):
         if passed:
