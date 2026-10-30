@@ -502,7 +502,7 @@ def test_mcp_server_names_both_layouts(dl, repo):
     assert dl.mcp_server_names() == {"ha-mcp", "mnemosyne"}
     (repo / "opencode.json").write_text(json.dumps({"mcp": {"files": {"type": "local"}}}))
     assert dl.mcp_server_names() == {"files"}
-    (repo / "opencode.json").write_text("не json")
+    (repo / "opencode.json").write_text(json.dumps({"mcp": ["не", "словарь"]}))
     assert dl.mcp_server_names() == set()
 
 
@@ -574,7 +574,8 @@ def test_checks_timeout_kills_whole_group(dl, repo, monkeypatch):
 def test_leftover_excludes_findings_fixed_in_round(dl, repo, monkeypatch):
     def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
         (repo / "a.txt").write_text("b\n")
-        return "ses", "FINDING F1: FIXED — a.txt\nFINDING F2: FIXED — a.txt"
+        return "ses", ("FINDING F1: FIXED — a.txt\nFINDING F2: FIXED — a.txt\n"
+                       "FINDING F3: REJECTED — не согласен")
 
     def fake_claude(prompt, out_dir, tag):
         return "NONBLOCKING: F2,F3\nVERDICT: CHANGES_REQUESTED" if tag == "review-1" else VAL_PASS
@@ -593,3 +594,83 @@ def test_guard_ignores_old_run_artifacts_but_not_results(dl, repo):
     guard(dl, repo, lambda: (old / "impl.jsonl").write_text("поток подрос"))  # тяжёлые логи не хешируем
     with pytest.raises(dl.Stop):
         guard(dl, repo, lambda: (old / "result.json").write_text('{"status":"PASS"}'))
+
+
+# ---------- второе ревью: пути не из ASCII, защита конфига, код возврата, прерывание ----------
+
+def test_non_ascii_and_quoted_paths_are_not_quoted_by_git(dl, repo):
+    base = sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    (repo / "migrations").mkdir()
+    (repo / "migrations" / "01_база.sql").write_text("x")
+    (repo / 'a"b.txt').write_text("x")
+    assert set(dl.changed_files(base, dl.snapshot_tree())) == {"migrations/01_база.sql", 'a"b.txt'}
+    with pytest.raises(dl.Stop) as e:
+        dl.check_scope(base, ns())
+    assert e.value.code == dl.EXIT_SAFETY and "migrations/01_база.sql" in e.value.reason
+
+
+def test_commit_with_non_ascii_path(dl, repo, monkeypatch):
+    def add_files(tag):
+        (repo / "файл.txt").write_text("x")
+        (repo / 'a"b.txt').write_text("x")
+
+    stub(dl, monkeypatch, add_files, lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert dl.commit(commit_args()) == 0
+    shown = sh(repo, "git", "-c", "core.quotePath=false", "show", "--name-only", "--format=", "-z")
+    assert set(filter(None, shown.split("\0"))) == {"файл.txt", 'a"b.txt'}
+
+
+@pytest.mark.parametrize("path", [".llm-loop.toml", ".opencode/opencode.json"])
+def test_executor_cannot_rewrite_project_config(dl, repo, monkeypatch, path):
+    (repo / ".llm-loop.toml").write_text('check_cmd = "true"\n')
+    (repo / ".opencode").mkdir()
+    (repo / ".opencode" / "opencode.json").write_text("{}")
+    stub(dl, monkeypatch, lambda tag: (repo / path).write_text('check_cmd = "false"\n'), lambda tag: APPROVE)
+    assert dl.run(ns(allow_dirty=True, base="HEAD")) == dl.EXIT_SAFETY
+    assert path in result_of(dl)["reason"]
+    perm = dl.EXECUTOR_CONFIG["permission"]["edit"]
+    assert perm[".llm-loop.toml"] == perm[".opencode/**"] == "deny"
+
+
+def test_opencode_nonzero_exit_after_text_is_infra(dl, repo, tmp_path, monkeypatch):
+    fake_opencode_bin(tmp_path, monkeypatch, '''
+echo '{"sessionID":"s","part":{"type":"text","messageID":"m","text":"сейчас внесу правки"}}'
+echo '{"type":"x","part":null}'
+exit 3
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.opencode("x", run_dir, "impl", "p/m")
+    assert e.value.code == dl.EXIT_INFRA and "кодом 3" in e.value.reason
+
+
+def test_interrupt_after_protected_touch_is_safety(dl, repo, monkeypatch):
+    def interrupted(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / "opencode.json").write_text('{"x":1}')
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(dl, "opencode", interrupted)
+    assert dl.run(ns()) == dl.EXIT_SAFETY
+    assert "opencode.json" in result_of(dl)["reason"]
+
+
+def test_non_numeric_env_is_usage_error(dl, repo, monkeypatch):
+    monkeypatch.setenv("LLM_LOOP_TURN_TIMEOUT", "abc")
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == 64
+
+
+def test_mcp_server_names_reads_jsonc(dl, repo):
+    (repo / "opencode.json").write_text(
+        '{\n  // комментарий\n  "mcp": {"ha-mcp": {"url": "http://x//y",}, /* блок */ "files": {}},\n}\n')
+    assert dl.mcp_server_names() == {"ha-mcp", "files"}
+
+
+def test_mcp_server_names_unparseable_config_is_usage_error(dl, repo):
+    (repo / "opencode.json").write_text("не json")
+    with pytest.raises(SystemExit) as e:
+        dl.mcp_server_names()
+    assert e.value.code == 64

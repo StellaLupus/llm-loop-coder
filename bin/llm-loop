@@ -69,7 +69,8 @@ DEFAULTS = {
     "forbidden_extra": [],
     # Защищённые пути обычно в .gitignore, поэтому снимок дерева их не видит: сверяем sha256 до и после
     # хода исполнителя. Пути от корня репозитория (файл, каталог или glob) или абсолютные.
-    "protected": ["opencode.json", ".git/config", ".git/hooks", ".git/info", ".env*", ".claude",
+    "protected": ["opencode.json", "opencode.jsonc", ".opencode", ".llm-loop.toml", ".git/config", ".git/hooks",
+                  ".git/info", ".env*", ".claude",
                   ".llm-loop/ledger.jsonl", ".llm-loop/epic.md", ".llm-loop/*/result.json"],
     "protected_extra": [],
     # Инструменты opencode, запрещённые исполнителю (имя или шаблон, как в permission). execute — Code Mode:
@@ -179,15 +180,29 @@ RUNS = ROOT / ".llm-loop"
 CONFIG_FILE = ROOT / ".llm-loop.toml"
 
 
+def loads_jsonc(text):
+    """JSON с комментариями и висячими запятыми (так opencode читает свои конфиги); строки не трогаем."""
+    string = r'("(?:\\.|[^"\\])*")'
+    text = re.sub(string + r"|//[^\n]*|/\*.*?\*/", lambda m: m.group(1) or "", text, flags=re.S)
+    return json.loads(re.sub(string + r"|,(?=\s*[}\]])", lambda m: m.group(1) or "", text))
+
+
 def mcp_server_names():
     """Имена MCP-серверов, которые opencode подхватит в этом проекте (проект, .opencode, глобальный конфиг).
-    Понимает обе раскладки: mcp.<имя> и mcp.servers.<имя>."""
+    Понимает обе раскладки: mcp.<имя> и mcp.servers.<имя>. Конфиг, который не удалось разобрать, — ошибка:
+    молча пропустить его значило бы оставить его серверы исполнителю."""
     names = set()
-    for f in (ROOT / "opencode.json", ROOT / ".opencode" / "opencode.json",
-              Path.home() / ".config" / "opencode" / "opencode.json"):
+    home = Path.home() / ".config" / "opencode"
+    for f in (ROOT / "opencode.json", ROOT / "opencode.jsonc", ROOT / ".opencode" / "opencode.json",
+              ROOT / ".opencode" / "opencode.jsonc", home / "opencode.json", home / "opencode.jsonc"):
+        if not f.is_file():
+            continue
         try:
-            mcp = json.loads(f.read_text()).get("mcp") or {}
-        except (OSError, ValueError, AttributeError):
+            cfg = loads_jsonc(f.read_text())
+        except (OSError, ValueError) as e:
+            usage(f"{f}: не удалось разобрать ({e}); без него не узнать, какие MCP закрыть исполнителю")
+        mcp = cfg.get("mcp") if isinstance(cfg, dict) else None
+        if not isinstance(mcp, dict):
             continue
         if isinstance(mcp.get("servers"), dict):
             names |= set(mcp["servers"])
@@ -212,8 +227,9 @@ def executor_config(protected, mcp=(), deny=()):
     return {"permission": perm}
 
 
-def apply_config(cfg):
-    """Раскладывает настройки по глобальным переменным (их же подменяют тесты)."""
+def apply_config(cfg, discover_mcp=True):
+    """Раскладывает настройки по глобальным переменным (их же подменяют тесты). discover_mcp — читать ли
+    opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, SHARED_SERVICE, IMPL_RULES
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG
@@ -225,8 +241,8 @@ def apply_config(cfg):
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
-    EXECUTOR_CONFIG = executor_config(PROTECTED, mcp_server_names() - set(cfg["executor_mcp_allow"]),
-                                      cfg["executor_deny"])
+    mcp = mcp_server_names() - set(cfg["executor_mcp_allow"]) if discover_mcp else set()
+    EXECUTOR_CONFIG = executor_config(PROTECTED, mcp, cfg["executor_deny"])
 
 
 def load_config():
@@ -245,7 +261,10 @@ def load_config():
         env = os.environ.get("LLM_LOOP_" + key.upper())
         if env is None or isinstance(default, list):
             continue
-        cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
+        try:
+            cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
+        except ValueError:
+            usage(f"LLM_LOOP_{key.upper()}={env!r}: ожидается {type(default).__name__}")
     for key, default in DEFAULTS.items():
         v = cfg[key]
         ok = (isinstance(v, list) and all(isinstance(x, str) for x in v) if isinstance(default, list)
@@ -257,7 +276,7 @@ def load_config():
     return cfg
 
 
-apply_config(DEFAULTS)
+apply_config(DEFAULTS, discover_mcp=False)
 
 
 def fresh_run():
@@ -274,7 +293,7 @@ def log(msg):
 
 
 def git(*args, env=None):
-    return subprocess.check_output(["git", *args], cwd=ROOT, text=True, env=env)
+    return subprocess.check_output(["git", "-c", "core.quotePath=false", *args], cwd=ROOT, text=True, env=env)
 
 
 def snapshot_tree():
@@ -286,7 +305,8 @@ def snapshot_tree():
 
 
 def changed_files(base, cur):
-    return git("diff", "--name-only", "--no-renames", base, cur).splitlines()
+    """Имена без экранирования: -z, потому что и при quotePath=false git квотирует «"» и управляющие символы."""
+    return git("diff", "--name-only", "--no-renames", "-z", base, cur).split("\0")[:-1]
 
 
 def matches(path, patterns, anywhere=False):
@@ -405,9 +425,11 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                     ev = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(ev, dict):
+                    continue
                 sid = ev.get("sessionID", sid)
                 RUN["session"] = sid
-                part = ev.get("part", {})
+                part = ev.get("part") or {}
                 if ev.get("type") == "error":
                     kill_group(proc)
                     proc.wait()
@@ -426,6 +448,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                 proc.wait()
     if timed_out:
         raise Stop(EXIT_INFRA, f"opencode: ход не уложился в {TURN_TIMEOUT} с (turn_timeout), процесс убит")
+    if proc.returncode != 0:  # ранний текст («сейчас внесу правки») — не отчёт, если процесс упал позже
+        raise Stop(EXIT_INFRA, f"opencode завершился с кодом {proc.returncode} (см. {tag}.jsonl)")
     if not texts:
         raise Stop(EXIT_INFRA, "opencode не вернул текст ответа (см. сырой лог)")
     return sid, list(texts.values())[-1]
@@ -436,12 +460,9 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
     «не трогать защищённое» держим проверкой после хода, а не доверием к промпту."""
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
     try:
-        res = opencode(prompt, out_dir, tag, model, session=session, title=title)
-    except Exception:
-        check_guards(head, before, out_dir)  # нарушение важнее любого сбоя: перекроет INFRA
-        raise
-    check_guards(head, before, out_dir)
-    return res
+        return opencode(prompt, out_dir, tag, model, session=session, title=title)
+    finally:
+        check_guards(head, before, out_dir)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
 
 
 def claude(prompt, out_dir, tag):
@@ -659,7 +680,7 @@ def pipeline(args, task, out_dir):
         raise Stop(EXIT_SAFETY, "после ревью дерево изменилось (проверки?): " + ", ".join(stray[:10]))
     # PASS не отбрасывает находки, которые не мешали вердикту: оркестратор вынесет их в PR.
     # Нефатальные id берутся из первого ревью, поэтому вычитаем то, что исполнитель исправил в раунде 1.
-    fixed = {f["id"] for f in RUN["responses"][0]["findings"] if f["status"] == "FIXED"} if RUN["responses"] else set()
+    fixed = {f["id"] for r in RUN["responses"][:1] for f in r["findings"] if f["status"] == "FIXED"}
     RUN["leftover_findings"] = sorted((set(nonblocking) - fixed) | set(RUN["open_findings"]))
     RUN["open_findings"] = []
     return finish(out_dir, task, EXIT_PASS, reason)
@@ -699,7 +720,7 @@ def commit(args):
     if not files:
         die(EXIT_OPEN, "в result.json нет файлов")
     git("add", "-A", "--", *files)
-    staged = set(git("diff", "--cached", "--name-only", "--no-renames").splitlines())
+    staged = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1])
     if staged != set(files):
         git("reset", "-q")
         die(EXIT_SAFETY, f"индекс не совпал с результатом запуска: {sorted(staged ^ set(files))}")
@@ -822,7 +843,7 @@ def main():
     s.set_defaults(fn=spent)
     args = p.parse_args()
     if args.cmd != "init":
-        apply_config(load_config())
+        apply_config(load_config(), discover_mcp=args.cmd == "run")
     sys.exit(args.fn(args))
 
 
