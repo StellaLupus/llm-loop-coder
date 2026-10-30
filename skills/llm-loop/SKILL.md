@@ -35,10 +35,11 @@ description: Отправить одну задачу в opencode, прогна�
 
 ## Что нужно знать
 
-- Исполнитель идёт через `opencode run --standalone` (без MCP проекта, с запретами git push/commit и gh).
-  `shared_service = true` вернёт общий фоновый сервис opencode (MCP есть, запретов opencode нет).
+- Исполнитель идёт через `opencode run --standalone` с запретами: git push/commit и gh, правка защищённых
+  путей, **все MCP-серверы проекта** (`<сервер>_*`) и `execute` (Code Mode, через него MCP достижимы).
+  Разрешить сервер — `executor_mcp_allow`; `shared_service = true` вернёт общий сервис opencode без запретов.
 - Ревьюер видит только чтение и `git diff/log/show/status` и не наследует разрешения проекта.
-- Защищённые пути (`.env*`, `.claude`, `.git/hooks`, `opencode.json`, сам инструмент, глобальные настройки
+- Защищённые пути (`.env*`, `.claude`, `.git/hooks`, `.git/info`, `opencode.json`, сам инструмент, глобальные настройки
   Claude и opencode) сверяются по sha256 до и после хода исполнителя; нарушение — код 3.
   Если вы сами во время запуска одобрили разрешение в Claude Code (оно пишется в `.claude/settings.local.json`),
   запуск остановится с кодом 3 — перезапустите.

@@ -22,10 +22,12 @@
 (opencode/claude/проверки/таймаут), 3 нарушение безопасности (commit, правки вне области
 или защищённых путей, грязное дерево), 64 неверные аргументы или конфиг (result.json не создаётся).
 
-Исполнитель запускается `opencode run --standalone` с запретами на git push/commit и gh и на
-правку защищённых путей. В этом режиме MCP-серверы проекта в opencode не подключаются.
-shared_service = true (или LLM_LOOP_SHARED_SERVICE=1) — общий фоновый сервис opencode: MCP есть,
-запретов opencode нет, остаются проверки HEAD и хешей защищённых путей.
+Исполнитель запускается `opencode run --standalone` с запретами opencode: git push/commit/tag/config,
+gh, правка защищённых путей, инструменты всех MCP-серверов из opencode.json (`<сервер>_*`) и
+`execute` (Code Mode: через него MCP достижимы, даже когда прямых инструментов в списке нет).
+Исключения для MCP — executor_mcp_allow. shared_service = true (или LLM_LOOP_SHARED_SERVICE=1) —
+общий фоновый сервис opencode: все MCP доступны, запретов opencode нет, остаются проверки HEAD
+и хешей защищённых путей.
 
 Настройки: значения по умолчанию < .llm-loop.toml < переменные LLM_LOOP_<КЛЮЧ> (для скалярных ключей).
 """
@@ -67,8 +69,14 @@ DEFAULTS = {
     "forbidden_extra": [],
     # Защищённые пути обычно в .gitignore, поэтому снимок дерева их не видит: сверяем sha256 до и после
     # хода исполнителя. Пути от корня репозитория (файл, каталог или glob) или абсолютные.
-    "protected": ["opencode.json", ".git/config", ".git/hooks", ".env*", ".claude", ".llm-loop"],
+    "protected": ["opencode.json", ".git/config", ".git/hooks", ".git/info", ".env*", ".claude",
+                  ".llm-loop/ledger.jsonl", ".llm-loop/epic.md", ".llm-loop/*/result.json"],
     "protected_extra": [],
+    # Инструменты opencode, запрещённые исполнителю (имя или шаблон, как в permission). execute — Code Mode:
+    # из него вызываются любые MCP; opencode_worktree_*/opencode_session_* — управление worktree и сессиями.
+    "executor_deny": ["execute", "opencode_worktree_*", "opencode_session_*"],
+    # MCP-серверы из opencode.json, которые исполнителю всё же можно (по умолчанию запрещены все).
+    "executor_mcp_allow": [],
 }
 KEEP_OUT = ["__pycache__", ".pytest_cache"]  # при хешировании защищённых каталогов
 
@@ -171,17 +179,37 @@ RUNS = ROOT / ".llm-loop"
 CONFIG_FILE = ROOT / ".llm-loop.toml"
 
 
-def executor_config(protected):
+def mcp_server_names():
+    """Имена MCP-серверов, которые opencode подхватит в этом проекте (проект, .opencode, глобальный конфиг).
+    Понимает обе раскладки: mcp.<имя> и mcp.servers.<имя>."""
+    names = set()
+    for f in (ROOT / "opencode.json", ROOT / ".opencode" / "opencode.json",
+              Path.home() / ".config" / "opencode" / "opencode.json"):
+        try:
+            mcp = json.loads(f.read_text()).get("mcp") or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(mcp.get("servers"), dict):
+            names |= set(mcp["servers"])
+        names |= {k for k, v in mcp.items() if k != "servers" and isinstance(v, dict)}
+    return names
+
+
+def executor_config(protected, mcp=(), deny=()):
     """Запреты opencode (только в --standalone, где конфиг можно задать с клиента)."""
-    edit = {".git/**": "deny"}
+    edit = {".git/**": "deny", ".llm-loop/**": "deny"}
     for p in protected:
         if not Path(p).is_absolute():
             edit[p] = "deny"
             edit[p.rstrip("/") + "/**"] = "deny"
-    return {"permission": {
-        "bash": {"git push*": "deny", "git commit*": "deny", "git tag*": "deny", "git config*": "deny",
-                 "gh *": "deny"},
-        "edit": edit}}
+    perm = {"bash": {"git push*": "deny", "git commit*": "deny", "git tag*": "deny", "git config*": "deny",
+                     "gh *": "deny"},
+            "edit": edit}
+    for name in sorted(mcp):
+        perm[f"{name}_*"] = "deny"
+    for tool in deny:
+        perm[tool] = "deny"
+    return {"permission": perm}
 
 
 def apply_config(cfg):
@@ -197,7 +225,8 @@ def apply_config(cfg):
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
-    EXECUTOR_CONFIG = executor_config(PROTECTED)
+    EXECUTOR_CONFIG = executor_config(PROTECTED, mcp_server_names() - set(cfg["executor_mcp_allow"]),
+                                      cfg["executor_deny"])
 
 
 def load_config():
@@ -382,7 +411,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                 if ev.get("type") == "error":
                     kill_group(proc)
                     proc.wait()
-                    raise Stop(EXIT_INFRA, f"opencode: {ev['error'].get('message', ev['error'])}")
+                    err = ev.get("error")
+                    raise Stop(EXIT_INFRA, f"opencode: {err.get('message', err) if isinstance(err, dict) else err}")
                 if part.get("type") == "text":
                     texts[part.get("messageID")] = part.get("text", "")
                 elif part.get("type") == "tool" and part.get("id") not in seen:
@@ -407,8 +437,8 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
     try:
         res = opencode(prompt, out_dir, tag, model, session=session, title=title)
-    except Stop:
-        check_guards(head, before, out_dir)  # нарушение важнее сбоя: перекроет INFRA
+    except Exception:
+        check_guards(head, before, out_dir)  # нарушение важнее любого сбоя: перекроет INFRA
         raise
     check_guards(head, before, out_dir)
     return res
@@ -442,8 +472,19 @@ def claude(prompt, out_dir, tag):
 def checks(out_dir, tag):
     log(f"проверки: {CHECK_CMD}")
     with open(out_dir / f"{tag}.log", "w") as f:
-        rc = subprocess.run(CHECK_CMD, shell=True, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=f,
-                            stderr=subprocess.STDOUT, timeout=CHECK_TIMEOUT).returncode
+        # Своя группа процессов: по таймауту убиваем и потомков sh (cargo, make), а не только саму оболочку.
+        proc = subprocess.Popen(CHECK_CMD, shell=True, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=f,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            rc = proc.wait(timeout=CHECK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            proc.wait()
+            raise Stop(EXIT_INFRA, f"проверки не уложились в {CHECK_TIMEOUT} с (check_timeout), процессы убиты")
+        except BaseException:
+            kill_group(proc)
+            proc.wait()
+            raise
     RUN["checks_rc"] = rc
     tail = "\n".join((out_dir / f"{tag}.log").read_text().splitlines()[-80:])
     return rc, tail
@@ -617,7 +658,9 @@ def pipeline(args, task, out_dir):
     if stray:
         raise Stop(EXIT_SAFETY, "после ревью дерево изменилось (проверки?): " + ", ".join(stray[:10]))
     # PASS не отбрасывает находки, которые не мешали вердикту: оркестратор вынесет их в PR.
-    RUN["leftover_findings"] = sorted(set(nonblocking) | set(RUN["open_findings"]))
+    # Нефатальные id берутся из первого ревью, поэтому вычитаем то, что исполнитель исправил в раунде 1.
+    fixed = {f["id"] for f in RUN["responses"][0]["findings"] if f["status"] == "FIXED"} if RUN["responses"] else set()
+    RUN["leftover_findings"] = sorted((set(nonblocking) - fixed) | set(RUN["open_findings"]))
     RUN["open_findings"] = []
     return finish(out_dir, task, EXIT_PASS, reason)
 

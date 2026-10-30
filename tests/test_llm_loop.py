@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import time
 import types
 from pathlib import Path
 
@@ -33,6 +34,9 @@ def repo(tmp_path, monkeypatch):
     sh(tmp_path, "git", "add", "-A")
     sh(tmp_path, "git", "commit", "-qm", "init")
     monkeypatch.chdir(tmp_path)
+    home = tmp_path.parent / f"{tmp_path.name}-home"  # глобальный конфиг opencode пользователя не должен влиять
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
     return tmp_path
 
 
@@ -132,7 +136,7 @@ def test_check_scope(dl, repo):
 
 def guard(dl, repo, mutate):
     head, out = sh(repo, "git", "rev-parse", "HEAD").strip(), dl.RUNS / "current"
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
     before = dl.protected_state(skip=out)
     mutate()
     dl.check_guards(head, before, out)
@@ -143,9 +147,10 @@ def guard(dl, repo, mutate):
     lambda r: (r / ".env").write_text("TOKEN=1"),
     lambda r: (r / ".claude" / "settings.local.json").write_text("{\"permissions\":{}}"),
     lambda r: (r / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n"),
+    lambda r: (r / ".git" / "info" / "exclude").write_text("*.secret\n"),
     lambda r: (r / ".llm-loop" / "99999999-999999").mkdir(parents=True)
     or (r / ".llm-loop" / "99999999-999999" / "result.json").write_text("{}"),
-], ids=["opencode.json", ".env", ".claude", "git-hook", "forged-run"])
+], ids=["opencode.json", ".env", ".claude", "git-hook", "git-info-exclude", "forged-run"])
 def test_guard_detects_protected_changes(dl, repo, mutate):
     with pytest.raises(dl.Stop) as e:
         guard(dl, repo, lambda: mutate(repo))
@@ -488,3 +493,103 @@ def test_guard_ignores_pycache_in_protected_dirs(dl, repo, monkeypatch):
     (tool / "__pycache__").mkdir(parents=True)
     monkeypatch.setattr(dl, "builtin_protected", lambda: [tool])
     guard(dl, repo, lambda: (tool / "__pycache__" / "x.pyc").write_text("байткод"))
+
+
+# ---------- второе ревью: MCP, сбои во время хода, группы процессов ----------
+
+def test_mcp_server_names_both_layouts(dl, repo):
+    (repo / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"ha-mcp": {}, "mnemosyne": {}}}}))
+    assert dl.mcp_server_names() == {"ha-mcp", "mnemosyne"}
+    (repo / "opencode.json").write_text(json.dumps({"mcp": {"files": {"type": "local"}}}))
+    assert dl.mcp_server_names() == {"files"}
+    (repo / "opencode.json").write_text("не json")
+    assert dl.mcp_server_names() == set()
+
+
+def test_executor_config_denies_mcp_and_execute(dl):
+    perm = dl.executor_config([".claude"], mcp={"ha-mcp", "mnemosyne"}, deny=["execute"])["permission"]
+    assert perm["ha-mcp_*"] == perm["mnemosyne_*"] == perm["execute"] == "deny"
+
+
+def test_apply_config_denies_project_mcp_except_allowed(dl, repo):
+    (repo / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"ha-mcp": {}, "token-savior": {}}}}))
+    (repo / ".llm-loop.toml").write_text('executor_mcp_allow = ["token-savior"]\n')
+    dl.apply_config(dl.load_config())
+    perm = dl.EXECUTOR_CONFIG["permission"]
+    assert perm["ha-mcp_*"] == "deny" and "token-savior_*" not in perm
+    assert perm["execute"] == "deny" and perm["opencode_worktree_*"] == "deny"
+
+
+def test_opencode_gets_mcp_denies_in_env(dl, repo, tmp_path, monkeypatch):
+    (repo / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"ha-mcp": {}}}}))
+    dl.apply_config(dl.load_config())
+    out = tmp_path / "env.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+echo "$OPENCODE_CONFIG_CONTENT" > {out}
+echo '{{"sessionID":"s","part":{{"type":"text","messageID":"m","text":"ок"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("x", run_dir, "impl", "p/m")
+    perm = json.loads(out.read_text())["permission"]
+    assert perm["ha-mcp_*"] == "deny" and perm["execute"] == "deny"
+
+
+@pytest.mark.parametrize("failure", [lambda dl: RuntimeError("opencode упал"),
+                                     lambda dl: dl.Stop(dl.EXIT_INFRA, "таймаут")], ids=["exception", "stop"])
+def test_protected_touch_then_crash_is_safety(dl, repo, monkeypatch, failure):
+    def crashing(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / "opencode.json").write_text('{"x":1}')
+        raise failure(dl)
+
+    monkeypatch.setattr(dl, "opencode", crashing)
+    out = dl.RUNS / "r"
+    out.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("x", out, "impl", "p/m")
+    assert e.value.code == dl.EXIT_SAFETY and "opencode.json" in e.value.reason
+
+
+def test_opencode_error_event_as_string(dl, repo, tmp_path, monkeypatch):
+    fake_opencode_bin(tmp_path, monkeypatch, '''echo '{"type":"error","error":"boom"}'\n''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.opencode("x", run_dir, "impl", "p/m")
+    assert e.value.code == dl.EXIT_INFRA and "boom" in e.value.reason
+
+
+def test_checks_timeout_kills_whole_group(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "sleep 53 & sleep 53")
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    out = dl.RUNS / "r"
+    out.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.checks(out, "checks-0")
+    assert e.value.code == dl.EXIT_INFRA and "check_timeout" in e.value.reason
+    time.sleep(0.3)
+    assert subprocess.run(["pgrep", "-fx", "sleep 53"], capture_output=True).returncode == 1  # никого не осталось
+
+
+def test_leftover_excludes_findings_fixed_in_round(dl, repo, monkeypatch):
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / "a.txt").write_text("b\n")
+        return "ses", "FINDING F1: FIXED — a.txt\nFINDING F2: FIXED — a.txt"
+
+    def fake_claude(prompt, out_dir, tag):
+        return "NONBLOCKING: F2,F3\nVERDICT: CHANGES_REQUESTED" if tag == "review-1" else VAL_PASS
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", fake_claude)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert result_of(dl)["leftover_findings"] == ["F3"]
+
+
+def test_guard_ignores_old_run_artifacts_but_not_results(dl, repo):
+    old = dl.RUNS / "20200101-000000"
+    old.mkdir(parents=True)
+    (old / "impl.jsonl").write_text("поток")
+    (old / "result.json").write_text("{}")
+    guard(dl, repo, lambda: (old / "impl.jsonl").write_text("поток подрос"))  # тяжёлые логи не хешируем
+    with pytest.raises(dl.Stop):
+        guard(dl, repo, lambda: (old / "result.json").write_text('{"status":"PASS"}'))

@@ -69,8 +69,10 @@ llm-loop commit -m "Сообщение"      # если PASS
 | `turn_timeout`, `claude_timeout`, `check_timeout` | 3000, 1200, 1800 с | Дедлайны; превышение — INFRA |
 | `impl_rules` | `[]` | Доп. правила в промпт исполнителя |
 | `forbidden`, `forbidden_extra` | манифесты зависимостей, lock-файлы, Makefile, Dockerfile, CI, `migrations/*` | Нельзя менять без `--unlock` |
-| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/config`, `opencode.json`, `.llm-loop` | Сверка sha256 до/после хода исполнителя |
-| `shared_service` | `false` | Общий фоновый сервис opencode вместо `--standalone` |
+| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json`, `result.json`/`ledger.jsonl`/`epic.md` в `.llm-loop` | Сверка sha256 до/после хода исполнителя |
+| `executor_deny` | `execute`, `opencode_worktree_*`, `opencode_session_*` | Инструменты opencode, запрещённые исполнителю |
+| `executor_mcp_allow` | `[]` | MCP-серверы из `opencode.json`, которые исполнителю всё же можно (по умолчанию запрещены все) |
+| `shared_service` | `false` | Общий фоновый сервис opencode вместо `--standalone` (запретов opencode нет) |
 
 Пример для Rust-проекта с OpenSpec:
 
@@ -98,11 +100,15 @@ forbidden_extra = ["openspec/specs/*"]
 1. **Снимок дерева** во временном индексе (`git write-tree`): ревью видит ровно изменения задачи, а рабочий
    индекс не трогается. Коммит берёт только файлы запуска и только если дерево не изменилось после ревью.
 2. **HEAD до/после хода** исполнителя: самовольный commit — SAFETY.
-3. **Хеши защищённых путей** (в `.gitignore` их не видит снимок): `.env*`, `.claude`, `.git/hooks`, `.git/config`,
-   `opencode.json`, `.llm-loop`, каталог самого инструмента, `~/.claude/settings.json`, `~/.claude/CLAUDE.md`,
-   `~/.config/opencode`. Любое изменение — SAFETY.
-4. **Запреты opencode** (в `--standalone`): `git push/commit/tag/config`, `gh *`, правка защищённых путей.
-   Это первая линия; shell можно обойти косвенно, поэтому окончательная защита — п. 3.
+3. **Хеши защищённых путей** (в `.gitignore` их не видит снимок): `.env*`, `.claude`, `.git/hooks`, `.git/info`
+   (там `exclude`), `.git/config`, `opencode.json`, итоги запусков в `.llm-loop`, каталог самого инструмента,
+   `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.config/opencode`. Любое изменение — SAFETY, и оно
+   перекрывает любой сбой исполнителя (включая падение opencode).
+4. **Запреты opencode** (в `--standalone`): `git push/commit/tag/config`, `gh *`, правка защищённых путей,
+   **инструменты всех MCP-серверов проекта** (`<сервер>_*`; имена берутся из `opencode.json`) и `execute`.
+   Последнее важно: Code Mode (`execute` + `search`) находит и вызывает MCP-инструменты лениво, даже когда
+   в списке инструментов их нет, — проверено на реальном проекте. Запретов в shell можно обойти косвенно,
+   поэтому окончательная защита — п. 3.
 5. **Ревьюер**: `--setting-sources user --strict-mcp-config`, только `Read/Grep/Glob/Skill` и `git diff/log/show/status`.
    Без этого он унаследовал бы `allow`-правила проекта (в том числе `opencode run`, `git commit`).
 6. **Область правок**: `forbidden` и `--scope` проверяются по diff после каждого хода.
@@ -113,8 +119,12 @@ forbidden_extra = ["openspec/specs/*"]
 
 Ограничения, о которых стоит знать:
 
-- В режиме `--standalone` MCP-серверы проекта (память, навигация по коду, управление умным домом и т.п.)
-  исполнителю недоступны. Это сознательная цена за запреты; `shared_service = true` возвращает MCP без запретов.
+- Исполнитель в `--standalone` не может пользоваться MCP-серверами проекта (память, навигация по коду,
+  управление умным домом и т.п.) — они запрещены правилами `permission`. Это сознательная цена за безопасность
+  автономной работы; нужный сервер разрешается ключом `executor_mcp_allow`, но учтите, что его инструменты могут
+  писать в обход запретов на правку файлов. `shared_service = true` возвращает всё без запретов opencode.
+- Запреты по имени сервера работают, пока сервер описан в `opencode.json` проекта, `.opencode/opencode.json`
+  или глобальном `~/.config/opencode/opencode.json`. Серверы, подключённые иначе, добавляйте в `executor_deny`.
 - Если во время запуска вы одобрите разрешение в Claude Code (оно пишется в `.claude/settings.local.json`),
   хеш изменится и запуск остановится с кодом 3. Перезапустите.
 - Артефакты, которые исполнитель создал и которых нет в `.gitignore` (например, `__pycache__`), попадут
@@ -130,7 +140,7 @@ forbidden_extra = ["openspec/specs/*"]
 ## Разработка
 
 ```sh
-make test      # 47 тестов без моделей: opencode и claude подменены заглушками
+make test      # 58 тестов без моделей: opencode и claude подменены заглушками
 ```
 
 Скрипт один файл (`bin/llm-loop`), только stdlib. Логика безопасности — чистые функции и защитные проверки;
