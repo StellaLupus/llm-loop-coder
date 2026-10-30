@@ -52,7 +52,7 @@ llm-loop commit -m "Сообщение"      # если PASS
 (`claude --model <Opus>`). Он один раз спросит объём и список пунктов, которые нельзя делать автономно,
 и дальше остановится только по правилам из skill (нарушение безопасности, повторный сбой, спорная
 находка, неоднозначная спека, лимит). Ему нужны разрешения `Bash(llm-loop:*)`, `Bash(git commit:*)`,
-`Bash(git push origin <префикс>/*)` и (для PR) `Bash(gh pr create:*)`, `Bash(gh pr edit:*)`.
+`Bash(git push origin <префикс>/*)` и (для PR) `Bash(gh pr create:*)`, `Bash(gh pr edit:*)`, `Bash(gh pr list:*)`.
 
 ## Настройки: `.llm-loop.toml`
 

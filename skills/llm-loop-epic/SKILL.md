@@ -36,7 +36,7 @@ gh, MCP-серверы проекта и `execute`; ревьюер видит т
 - `git status` чист, ветка не основная (`main`/`master`), есть `origin`.
 - В проекте есть `.llm-loop.toml` с `check_cmd` (иначе `llm-loop init`) и `.llm-loop/` в `.gitignore`.
 - Разрешены `Bash(llm-loop:*)`, `Bash(git commit:*)`, `Bash(git push origin <префикс-ветки>/*)` и, если
-  нужен PR через `gh`, `Bash(gh pr create:*)` и `Bash(gh pr edit:*)` (проект: `.claude/settings.local.json`, или глобально
+  нужен PR через `gh`, `Bash(gh pr create:*)`, `Bash(gh pr edit:*)` и `Bash(gh pr list:*)` (проект: `.claude/settings.local.json`, или глобально
   `~/.claude/settings.json`). Сам добавлять их нельзя: классификатор блокирует правку своих разрешений,
   попроси пользователя. Для OpenSpec нужен ещё `Bash(openspec instructions:*)`.
 - Заведи `.llm-loop/epic.md` — свою записку (если он уже есть, это продолжение эпика: прочитай и сверь
