@@ -297,7 +297,7 @@ apply_config(DEFAULTS, discover_mcp=False)
 
 def fresh_run():
     return {"cost_usd": 0.0, "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
-            "leftover_findings": [], "checks_rc": None, "allow_dirty": False}
+            "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -587,6 +587,7 @@ def finish(out_dir, task, code, reason):
         "cost_usd": round(RUN["cost_usd"], 3), "verdicts": RUN["verdicts"],
         "open_findings": RUN["open_findings"], "leftover_findings": RUN["leftover_findings"],
         "responses": RUN["responses"], "checks_rc": RUN["checks_rc"], "allow_dirty": RUN["allow_dirty"],
+        "review_only": RUN["review_only"],
         "base_tree": RUN.get("base_tree"), "tree": tree, "files": files,
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
@@ -634,7 +635,7 @@ def run(args):
             out_dir = RUNS / f"{stamp}-{n}"
     write(out_dir, "task.md", task)
     RUN.clear()
-    RUN.update(fresh_run())
+    RUN.update(fresh_run(), review_only=bool(args.review_only))
     try:
         return pipeline(args, task, out_dir)
     except Stop as e:
@@ -647,6 +648,9 @@ def run(args):
 
 def pipeline(args, task, out_dir):
     dirty = git("status", "--porcelain").strip()
+    if dirty and args.review_only:
+        raise Stop(EXIT_SAFETY, "финальный гейт на незакоммиченном дереве: закоммитьте пункты до гейта, "
+                                "иначе ревью и PR разойдутся:\n" + dirty[:600])
     if dirty and not args.skip_impl:
         if not args.allow_dirty:
             raise Stop(EXIT_SAFETY, "рабочее дерево не чистое, закоммитьте/уберите правки "
@@ -774,6 +778,9 @@ def commit(args):
     result = json.loads(res_path.read_text())
     if result.get("run_dir") != str(out_dir):
         die(EXIT_SAFETY, "result.json не принадлежит этому каталогу запуска")
+    if result.get("review_only"):
+        die(EXIT_USAGE, f"запуск {out_dir.name} — финальный гейт (--review-only), его не коммитят"
+                        + ("" if args.run else "; укажите --run <каталог запуска пункта>"))
     if args.accept_open:
         if result["status"] != "OPEN":
             die(EXIT_OPEN, f"--accept-open только для OPEN, а не {result['status']}")
@@ -785,13 +792,16 @@ def commit(args):
         die(EXIT_OPEN, f"уже закоммичено: {result['commit']}")
     if re.search(r"co-authored-by", args.message, re.I):
         die(EXIT_SAFETY, "в сообщении коммита не должно быть Co-Authored-By (правило пользователя)")
-    if git("diff", "--cached", "--name-only").strip():
-        die(EXIT_SAFETY, "в индексе уже есть изменения: сначала разберитесь с ними")
-    if not result.get("tree") or snapshot_tree() != result["tree"]:
-        die(EXIT_SAFETY, "дерево изменилось после ревью: коммит не того, что смотрели. Нужен новый прогон")
     files = result["files"]
     if not files:
         die(EXIT_OPEN, "в result.json нет файлов")
+    # Файлы запуска в индексе допустимы (исполнитель мог сделать git mv): их содержимое сверяет проверка дерева.
+    foreign = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1]) - set(files)
+    if foreign:
+        die(EXIT_SAFETY, f"в индексе изменения не из запуска: {sorted(foreign)}; сначала разберитесь с ними")
+    if not result.get("tree") or snapshot_tree() != result["tree"]:
+        die(EXIT_SAFETY, "дерево изменилось после ревью: коммит не того, что смотрели. Нужен новый прогон")
+    git("reset", "-q", "--", *files)  # иначе add старого пути после git mv падает: его нет ни в индексе, ни в дереве
     git("add", "-A", "--", *files)
     staged = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1])
     if staged != set(files):

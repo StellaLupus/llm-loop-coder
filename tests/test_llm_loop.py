@@ -76,6 +76,14 @@ def stub(dl, monkeypatch, executor=None, reviewer=None):
     monkeypatch.setattr(dl, "claude", fake_claude)
 
 
+def commit_a(repo):
+    """Закоммиченный пункт для гейта: возвращает базу (коммит до него)."""
+    base = sh(repo, "git", "rev-parse", "HEAD").strip()
+    (repo / "a.txt").write_text("b\n")
+    sh(repo, "git", "commit", "-qam", "Пункт")
+    return base
+
+
 def edit_a(repo, text="b\n"):
     return lambda tag: (repo / "a.txt").write_text(text)
 
@@ -252,10 +260,10 @@ def test_usage_errors_exit_64_without_run(dl):
 
 
 def test_review_only_runs_checks_even_when_changes_requested(dl, repo, monkeypatch):
-    (repo / "a.txt").write_text("b\n")
+    base = commit_a(repo)
     monkeypatch.setattr(dl, "CHECK_CMD", "false")
     stub(dl, monkeypatch, None, lambda tag: CHANGES)
-    assert dl.run(ns(review_only=True, base="HEAD")) == dl.EXIT_OPEN
+    assert dl.run(ns(review_only=True, base=base)) == dl.EXIT_OPEN
     r = result_of(dl)
     assert r["checks_rc"] == 1 and r["rounds"] == 0 and (Path(r["run_dir"]) / "checks-0.log").exists()
 
@@ -356,6 +364,33 @@ def test_commit_refuses_foreign_staged(dl, repo, monkeypatch):
     with pytest.raises(SystemExit) as e:
         dl.commit(commit_args())
     assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_commit_accepts_executor_rename_in_index(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: sh(repo, "git", "mv", "a.txt", "c.txt"), lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert dl.commit(commit_args()) == 0
+    assert sh(repo, "git", "show", "--name-status", "--format=", "HEAD").split() == ["R100", "a.txt", "c.txt"]
+
+
+def test_review_only_refuses_dirty_tree(dl, repo, monkeypatch):
+    base = commit_a(repo)
+    (repo / "b.txt").write_text("не закоммичено")
+    stub(dl, monkeypatch, None, lambda tag: APPROVE)
+    assert dl.run(ns(review_only=True, base=base, task=None)) == dl.EXIT_SAFETY
+    assert "незакоммиченном" in result_of(dl)["reason"]
+
+
+def test_commit_refuses_gate_run(dl, repo, monkeypatch):
+    pass_run(dl, repo, monkeypatch)
+    assert dl.commit(commit_args()) == 0
+    assert dl.run(ns(review_only=True, base="HEAD~1", task=None)) == dl.EXIT_PASS
+    gate = result_of(dl)
+    assert gate["review_only"]
+    for kw in ({}, {"run": gate["run_dir"]}):  # без --run «последний запуск» — это гейт
+        with pytest.raises(SystemExit) as e:
+            dl.commit(commit_args(**kw))
+        assert e.value.code == dl.EXIT_USAGE
 
 
 def test_commit_refuses_forged_result(dl, repo, monkeypatch):
@@ -728,9 +763,9 @@ def test_tool_line_survives_odd_events(dl):
 
 
 def test_review_only_partial_still_runs_checks(dl, repo, monkeypatch):
-    (repo / "a.txt").write_text("b\n")
+    base = commit_a(repo)
     stub(dl, monkeypatch, None, lambda tag: PARTIAL)
-    assert dl.run(ns(review_only=True, base="HEAD", task=None)) == dl.EXIT_OPEN
+    assert dl.run(ns(review_only=True, base=base, task=None)) == dl.EXIT_OPEN
     r = result_of(dl)
     assert r["checks_rc"] == 0 and "не целиком" in r["reason"]
 
