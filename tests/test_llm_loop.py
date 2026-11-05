@@ -188,7 +188,7 @@ def test_pipeline_pass_on_first_review(dl, repo, monkeypatch):
     assert dl.run(ns()) == dl.EXIT_PASS
     r = result_of(dl)
     assert r["status"] == "PASS" and r["files"] == ["a.txt"] and r["leftover_findings"] == ["F3"]
-    assert r["cost_usd"] == 0.5 and r["checks_rc"] == 0 and r["tree"]
+    assert r["cost_usd"] == 0.5 and r["checks_rc"] == 0 and r["tree"] and r["background_turns"] == []
     assert (dl.RUNS / "ledger.jsonl").read_text().count("\n") == 1
 
 
@@ -519,7 +519,13 @@ def test_executor_config_denies_protected_paths(dl):
 
 
 def test_tool_itself_is_protected_by_default(dl, repo, monkeypatch):
-    assert dl.real_builtin_protected()[0] == SCRIPT.parent.parent  # каталог самого инструмента
+    tool_dir = SCRIPT.parent.parent
+    got = dl.real_builtin_protected()
+    assert got[:2] == [tool_dir / "bin", tool_dir / "skills"]  # исполняемое инструмента
+    # то, что git в репозитории инструмента выполнит сам (fsmonitor, hooksPath, хуки), и skill ревьюера
+    assert {tool_dir / ".git" / x for x in ("config", "hooks", "info")} <= set(got)
+    assert Path.home() / ".claude" / "skills" / dl.REVIEW_SKILL in got
+    assert tool_dir not in got and tool_dir / ".git" not in got  # индекс и объекты — нет
     tool = repo.parent / "fake-tool"
     tool.mkdir(exist_ok=True)
     (tool / "llm-loop").write_text("v1")
@@ -815,3 +821,199 @@ echo '{"sessionID":"s","part":{"type":"text","messageID":"m","text":"ок"}}'
     run_dir.mkdir(parents=True)
     dl.opencode("x", run_dir, "impl", "p/m")
     assert "нет событий" in capsys.readouterr().err
+
+
+# ---------- прогоны на tasklerq: запреты заранее, фоновые команды, сигналы, шаблоны ----------
+
+def test_executor_config_forbidden_unlock_and_templates_order(dl):
+    edit = dl.executor_config([".env*", ".claude"], forbidden=["Makefile", ".github/*"],
+                              unlock=["Makefile"])["permission"]["edit"]
+    keys = list(edit)
+    # В opencode побеждает последнее совпавшее правило: снятое --unlock — после запрета, шаблон — после .env*.
+    assert edit["Makefile"] == edit["*/Makefile"] == "allow" and keys.index("Makefile") > keys.index(".github/*")
+    assert edit[".github/*"] == "deny" and "*/.github/*" not in edit
+    assert edit[".env*"] == "deny" and edit[".env*.example"] == "allow"
+    assert keys.index(".env*.example") > keys.index(".env*")
+    assert keys[-2:] == [".git/**", ".llm-loop/**"]  # служебное запрещено последним словом
+    explicit = list(dl.executor_config([".env*", ".env.example"])["permission"]["edit"])
+    assert explicit.index(".env.example") > explicit.index(".env*.example")  # явный запрет главнее примера
+
+
+def test_unlock_and_limits_reach_executor(dl, repo, monkeypatch):
+    seen = {}
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        seen[tag] = prompt
+        seen["config"] = dl.EXECUTOR_CONFIG
+        (repo / "a.txt").write_text("b\n")
+        return "ses", "отчёт"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+    monkeypatch.setattr(dl, "CHECK_CMD", "make lint && make test")
+    monkeypatch.setattr(dl, "check_scope", lambda base, args: None)
+    monkeypatch.setattr(dl, "checks", lambda out_dir, tag: (0, ""))
+    assert dl.run(ns(unlock=["Makefile"], scope=["src/**", "Makefile"])) == dl.EXIT_PASS
+    prompt, edit = seen["impl"], seen["config"]["permission"]["edit"]
+    assert "Cargo.toml" in prompt and ".github/*" in prompt and "Разрешено в этом запуске: Makefile" in prompt
+    assert "Без отдельного разрешения не меняй: Cargo.toml" in prompt and ", Makefile," not in prompt
+    assert "Менять можно только пути: src/**, Makefile" in prompt and "`make lint && make test`" in prompt
+    assert "Не трогай защищённое: " in prompt and ".claude" in prompt
+    assert "Permission denied" in prompt and "background" in prompt
+    assert edit["Makefile"] == "allow" and edit["Cargo.toml"] == edit["*/Cargo.toml"] == "deny"
+
+
+def test_limits_subtract_only_exact_unlock(dl):
+    text = dl.limits_text(ns(unlock=["crates/a/Cargo.toml", "Makefile"]))
+    banned = text.split("не меняй: ")[1].split(".\n")[0].split(", ")
+    assert "Cargo.toml" in banned and "Makefile" not in banned  # снят один файл, а не весь шаблон
+    assert "Разрешено в этом запуске: crates/a/Cargo.toml, Makefile" in text
+
+
+def test_tracked_env_template_is_not_protected(dl, repo):
+    (repo / ".env.example").write_text("A=\n")
+    sh(repo, "git", "add", ".env.example")
+    sh(repo, "git", "commit", "-qm", "шаблон")
+    guard(dl, repo, lambda: (repo / ".env.example").write_text("A=\nB=\n"))  # видно в diff, идёт в ревью
+    with pytest.raises(dl.Stop):
+        guard(dl, repo, lambda: (repo / ".env.local").write_text("TOKEN=1"))
+    (repo / ".env.local").unlink()
+    (repo / ".env.production").write_text("TOKEN=0\n")  # отслеживаемый, но не шаблон — держим хешем
+    sh(repo, "git", "add", "-f", ".env.production")
+    sh(repo, "git", "commit", "-qm", "секрет по ошибке")
+    with pytest.raises(dl.Stop):
+        guard(dl, repo, lambda: (repo / ".env.production").write_text("TOKEN=1\n"))
+    sh(repo, "git", "checkout", "--", ".env.production")
+    (repo / ".env.sample").write_text("x")  # не отслеживается: diff его не покажет — держим хешем
+    with pytest.raises(dl.Stop):
+        guard(dl, repo, lambda: (repo / ".env.sample").write_text("TOKEN=1"))
+
+
+def test_background_turn_gets_one_followup_in_same_session(dl, repo, monkeypatch):
+    calls = []
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        calls.append((tag, session))
+        if tag == "impl":
+            dl.RUN["background"].append(tag)
+            return "ses_1", "Запустил make test в фоне, дождусь результата"
+        return "ses_1", "Итог: всё сделано, make test зелёный"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    out = dl.RUNS / "r"
+    out.mkdir(parents=True)
+    assert dl.turn("x", out, "impl", "p/m") == ("ses_1", "Итог: всё сделано, make test зелёный")
+    assert calls == [("impl", None), ("impl-bg", "ses_1")]
+
+
+def test_opencode_marks_background_and_kills_detached_leftovers(dl, repo, tmp_path, monkeypatch):
+    # opencode запускает shell с detached: своя сессия и группа, killpg до неё не достаёт — только метка хода.
+    fake_opencode_bin(tmp_path, monkeypatch, '''
+setsid sleep 54 >/dev/null 2>&1 &
+sleep 0.3
+echo '{"sessionID":"s","part":{"type":"tool","id":"t1","tool":"shell","state":{"status":"completed","input":{"command":"make test","background":true},"output":"Command moved to the background (shell ID: sh_1)."}}}'
+echo '{"sessionID":"s","part":{"type":"text","messageID":"m","text":"дождусь make test"}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("x", run_dir, "impl", "p/m")
+    assert dl.RUN["background"] == ["impl"]
+    time.sleep(0.3)
+    assert subprocess.run(["pgrep", "-fx", "sleep 54"], capture_output=True).returncode == 1  # фон не пережил ход
+
+
+def test_reading_text_about_background_is_not_background(dl, repo, tmp_path, monkeypatch):
+    fake_opencode_bin(tmp_path, monkeypatch, '''
+echo '{"sessionID":"s","part":{"type":"tool","id":"t1","tool":"read","state":{"status":"completed","input":{"path":"README.md"},"output":"1: Command moved to the background (shell ID: x)"}}}'
+echo '{"sessionID":"s","part":{"type":"text","messageID":"m","text":"прочитал"}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("x", run_dir, "impl", "p/m")
+    assert dl.RUN["background"] == []
+
+
+def test_interrupted_turn_session_is_saved_and_deleted(dl, repo, tmp_path, monkeypatch):
+    calls = tmp_path / "calls.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+if [ "$1" = session ]; then echo "$@" >> {calls}; [ "$2" = export ] && echo '{{"info":"сессия"}}'; exit 0; fi
+echo '{{"sessionID":"ses_cut","part":{{"type":"text","messageID":"m","text":"начал"}}}}'
+exit 3
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop):
+        dl.opencode("x", run_dir, "impl", "p/m")
+    # Иначе фоновый сервис opencode при следующем запуске сам доделает её без охраны конвейера.
+    assert calls.read_text().splitlines() == ["session export ses_cut --standalone",
+                                              "session delete ses_cut --standalone"]
+    assert "сессия" in (run_dir / "impl.session.json").read_text()
+
+
+def test_finished_turn_session_is_kept(dl, repo, tmp_path, monkeypatch):
+    calls = tmp_path / "calls.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+if [ "$1" = session ]; then echo "$@" >> {calls}; exit 0; fi
+echo '{{"sessionID":"ses_ok","part":{{"type":"text","messageID":"m","text":"готово"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("x", run_dir, "impl", "p/m")
+    assert not calls.exists()  # законченный ход — сессия нужна для ответа на ревью
+
+
+def test_respond_without_findings_list_gets_format_followup(dl, repo, monkeypatch):
+    tags = []
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        tags.append(tag)
+        (repo / "a.txt").write_text("b\n")
+        return "ses", "FINDING F1: FIXED — a.txt" if tag.endswith("-fmt") else "Дождусь make load, потом раздел 18"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: CHANGES if tag == "review-1" else VAL_PASS)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert tags == ["impl", "respond-1", "respond-1-fmt"]
+    r = result_of(dl)
+    assert r["responses"][0]["findings"][0]["status"] == "FIXED"
+    saved = (Path(r["run_dir"]) / "respond-1.md").read_text()
+    assert "FINDING F1" in saved and "Дождусь make load" in saved  # разбор из первого ответа не потерян
+
+
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+def test_signal_writes_infra_result(dl, repo, monkeypatch, signame):
+    import signal
+    sig = getattr(signal, signame)
+
+    def killed(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / "a.txt").write_text("b\n")
+        os.kill(os.getpid(), sig)  # TaskStop / закрытие сессии оркестратора
+        time.sleep(5)
+
+    monkeypatch.setattr(dl, "opencode", killed)
+    before = signal.getsignal(sig)
+    assert dl.run(ns()) == dl.EXIT_INFRA
+    r = result_of(dl)
+    assert r["status"] == "INFRA" and signame in r["reason"]
+    assert signal.getsignal(sig) is before  # обработчик возвращён
+
+
+def test_second_signal_does_not_skip_guard(dl, repo, monkeypatch):
+    import signal
+    real_state, calls = dl.protected_state, []
+
+    def state(skip=None):
+        calls.append(1)
+        if len(calls) == 2:  # проверка охраны после хода: закрытие сессии шлёт SIGHUP вслед за SIGTERM
+            os.kill(os.getpid(), signal.SIGHUP)
+        return real_state(skip=skip)
+
+    def killed(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / ".env").write_text("TOKEN=1")
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)
+
+    monkeypatch.setattr(dl, "protected_state", state)
+    monkeypatch.setattr(dl, "opencode", killed)
+    assert dl.run(ns()) == dl.EXIT_SAFETY
+    assert ".env" in result_of(dl)["reason"]

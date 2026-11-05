@@ -44,6 +44,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import uuid
 from pathlib import Path
 
 EXIT_PASS, EXIT_OPEN, EXIT_INFRA, EXIT_SAFETY, EXIT_USAGE = 0, 1, 2, 3, 64
@@ -81,7 +82,11 @@ DEFAULTS = {
     "executor_mcp_allow": [],
 }
 KEEP_OUT = ["__pycache__", ".pytest_cache"]  # при хешировании защищённых каталогов
+# Отслеживаемые шаблоны (.env.example): их правка видна в diff и проходит ревью, хешами их не держим.
+TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 SILENCE_LOG = 300  # секунд без событий opencode, после которых лог отмечает тишину
+BACKGROUND_MARK = "Command moved to the background"  # ответ opencode на shell в фоне
+TURN_MARK = "LLM_LOOP_TURN"  # метка в окружении процессов хода: по ней находим и убиваем отсоединённые shell
 
 # Ревьюер читает, но не пишет и не собирает: сборка и тесты — шаг проверки.
 REVIEWER_TOOLS = "Read,Grep,Glob,Skill,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)"
@@ -93,7 +98,26 @@ IMPL_PROMPT = """{task}
 - Следуй инструкциям проекта (AGENTS.md, CLAUDE.md, README), если они есть.
 - Не делай git commit / push, не трогай .env, opencode.json и файлы вне задачи.
 - Реализуй ровно задачу, без сопутствующих улучшений.
+{limits}- Отказ инструмента (Permission denied) — запрет, а не помеха: не обходи его через shell, python, sed и т.п.
+  Если без этой правки задачу не решить, оставь её и напиши в отчёте «нужно решение: …».
+- Не запускай команды в фоне (background): ход закончится, не дождавшись их, и результата ты не увидишь.
+  Долгие команды запускай в переднем плане с достаточным timeout.
+- Во время работы гоняй точечные тесты по затронутому. Полные проверки (`{check_cmd}`) — не больше одного
+  раза, в конце: после твоего хода конвейер всё равно прогонит их сам.
 {rules}- В конце дай отчёт: что изменено (файлы), какие команды запускал и с каким результатом, что осталось недоделанным.
+"""
+
+BACKGROUND_NUDGE = """Твой ход закончился, а в нём были команды в фоне (background). В этом режиме ход их не ждёт,
+уведомления о завершении не будет, а фоновые процессы остановлены вместе с ходом. Если их результат нужен,
+запусти их снова в переднем плане (без background, с достаточным timeout) и дождись. Затем дай итоговый
+отчёт целиком в том формате, который требовался.
+"""
+
+FINDINGS_NUDGE = """В твоём ответе нет итогового списка по находкам ревью. Доделай работу по ним (команды — в переднем
+плане) и закончи списком, по строке на каждую находку, строго в формате:
+`FINDING F1: FIXED — файл`
+`FINDING F2: REJECTED — причина и доказательство`
+`FINDING F3: CLARIFY — вопрос, без ответа на который нельзя решить`
 """
 
 REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи skill `{review_skill}` через Skill tool и следуй ему.
@@ -128,7 +152,7 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 RESPOND_PROMPT = """Ниже независимое ревью твоей работы. Загрузи skill `{respond_skill}` и следуй ему:
 проверь каждую находку по коду, классифицируй (valid / partially valid / invalid / needs clarification),
 исправляй только валидные, невалидные отклоняй с доказательством. Без «отличное замечание» без правки за ним.
-Не делай commit / push. После правок прогони точечные проверки по затронутому.
+Не делай commit / push, команды не запускай в фоне. После правок прогони точечные проверки по затронутому.
 Закончи списком, по строке на каждую находку, строго в формате:
 `FINDING F1: FIXED — файл`
 `FINDING F2: REJECTED — причина и доказательство`
@@ -175,6 +199,19 @@ class Stop(Exception):
     def __init__(self, code, reason):
         super().__init__(reason)
         self.code, self.reason = code, reason
+
+
+class Interrupted(KeyboardInterrupt):
+    """SIGTERM/SIGHUP (остановка фоновой задачи, закрытие сессии оркестратора): как Ctrl+C — с result.json,
+    убитыми потомками и проверкой охраны, а не молчаливая смерть без следов."""
+
+
+def on_signal(signum, frame):
+    # Следующие сигналы игнорируем: при закрытии сессии приходят SIGHUP и SIGTERM подряд, и второй оборвал бы
+    # проверку охраны в finally — правка защищённого пути ушла бы как INFRA, а не SAFETY.
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, signal.SIG_IGN)
+    raise Interrupted(signal.Signals(signum).name)
 
 
 def usage(msg):
@@ -226,13 +263,42 @@ def mcp_server_names():
     return names
 
 
-def executor_config(protected, mcp=(), deny=()):
-    """Запреты opencode (только в --standalone, где конфиг можно задать с клиента)."""
-    edit = {".git/**": "deny", ".llm-loop/**": "deny"}
-    for p in protected:
-        if not Path(p).is_absolute():
-            edit[p] = "deny"
-            edit[p.rstrip("/") + "/**"] = "deny"
+def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=()):
+    """Запреты opencode (только в --standalone, где конфиг можно задать с клиента). В opencode побеждает
+    последнее совпавшее правило, а `*` захватывает и `/`: поэтому порядок — запрещённое, снятое --unlock,
+    защищённое по шаблону (.env*), шаблоны-примеры (.env.example), защищённое явно, служебное. Запрет на
+    forbidden — чтобы исполнитель получил отказ сразу, а не SAFETY после хода; окончательная проверка всё
+    равно check_scope и хеши."""
+    edit = {}
+
+    def rule(pattern, action):
+        edit.pop(pattern, None)  # повторное правило должно встать в конец, а не остаться на старом месте
+        edit[pattern] = action
+
+    def anywhere(p):  # как matches(anywhere=True): шаблон без «/» — ещё и имя файла в любом каталоге
+        return [p] if "/" in p else [p, f"*/{p}"]
+
+    for p in forbidden:
+        for x in anywhere(p):
+            rule(x, "deny")
+    for u in unlock:
+        for x in anywhere(u):
+            rule(x, "allow")
+    relative = [p for p in protected if not Path(p).is_absolute()]
+    globs = [p for p in relative if any(ch in p for ch in "*?[")]
+    for p in globs:
+        rule(p, "deny")
+        rule(p.rstrip("/") + "/**", "deny")
+    for p in globs:
+        if "/" not in p:
+            for suffix in TEMPLATE_SUFFIXES:
+                rule(p + suffix, "allow")
+    for p in relative:  # явно названное (в том числе .env.example в protected_extra) — после шаблонов-примеров
+        if p not in globs:
+            rule(p, "deny")
+            rule(p.rstrip("/") + "/**", "deny")
+    rule(".git/**", "deny")
+    rule(".llm-loop/**", "deny")
     perm = {"bash": {"git push*": "deny", "git commit*": "deny", "git tag*": "deny", "git config*": "deny",
                      "gh *": "deny"},
             "edit": edit}
@@ -248,7 +314,7 @@ def apply_config(cfg, discover_mcp=True):
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, SHARED_SERVICE, IMPL_RULES
-    global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG
+    global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
@@ -257,8 +323,9 @@ def apply_config(cfg, discover_mcp=True):
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
-    mcp = mcp_server_names() - set(cfg["executor_mcp_allow"]) if discover_mcp else set()
-    EXECUTOR_CONFIG = executor_config(PROTECTED, mcp, cfg["executor_deny"])
+    EXECUTOR_MCP = mcp_server_names() - set(cfg["executor_mcp_allow"]) if discover_mcp else set()
+    EXECUTOR_DENY = list(cfg["executor_deny"])
+    EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN)  # --unlock — в pipeline
 
 
 def load_config():
@@ -297,7 +364,8 @@ apply_config(DEFAULTS, discover_mcp=False)
 
 def fresh_run():
     return {"cost_usd": 0.0, "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
-            "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False}
+            "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False,
+            "background": []}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -362,6 +430,21 @@ def parse_ids(text, key):
     return [x.strip().strip("`*") for x in m[-1].split(",") if x.strip().strip("`*")]
 
 
+def limits_text(args):
+    """Что исполнителю нельзя менять — словами в промпте: иначе он узнаёт об этом только из SAFETY после хода
+    (на tasklerq так остановились Makefile, .github/workflows и .env.example)."""
+    # Вычитаем только точное совпадение: --unlock crates/a/Cargo.toml снимает один файл, а не весь Cargo.toml.
+    forbidden = [p for p in FORBIDDEN if p not in args.unlock]
+    lines = [f"- Без отдельного разрешения не меняй: {', '.join(forbidden)}." if forbidden else "",
+             f"- Разрешено в этом запуске: {', '.join(args.unlock)} (исключения из списка выше; защищённое ниже "
+             "это не снимает)." if args.unlock else "",
+             f"- Менять можно только пути: {', '.join(args.scope)}." if args.scope else "",
+             "- Не трогай защищённое: " + ", ".join(p for p in PROTECTED if not Path(p).is_absolute())
+             + f" (отслеживаемые шаблоны {', '.join('*' + s for s in TEMPLATE_SUFFIXES)}, например .env.example, "
+               "править можно)."]
+    return "".join(line + "\n" for line in lines if line)
+
+
 def check_scope(base, args):
     """Правки вне области задачи — нарушение безопасности, а не повод для ревью."""
     bad = []
@@ -375,10 +458,24 @@ def check_scope(base, args):
 
 
 def builtin_protected():
-    """Что защищено всегда, независимо от проекта: сам инструмент и глобальные настройки Claude/opencode."""
-    home = Path.home()
-    return [Path(__file__).resolve().parent.parent, home / ".claude" / "settings.json",
-            home / ".claude" / "CLAUDE.md", home / ".config" / "opencode"]
+    """Что защищено всегда, независимо от проекта: сам инструмент, skill ревьюера и глобальные настройки
+    Claude/opencode."""
+    home, tool = Path.home(), Path(__file__).resolve().parent.parent
+    # Из инструмента — то, что исполняется: скрипт, skills оркестратора и то, что git в его репозитории запустит
+    # сам (config: core.fsmonitor/hooksPath, hooks, info). Индекс, объекты, тесты и docs не хешируем:
+    # git status или правка README в репозитории инструмента не должны ронять чужой запуск в SAFETY.
+    return [tool / "bin", tool / "skills", tool / ".git" / "config", tool / ".git" / "hooks",
+            tool / ".git" / "info", home / ".claude" / "skills" / REVIEW_SKILL,
+            home / ".claude" / "settings.json", home / ".claude" / "CLAUDE.md", home / ".config" / "opencode"]
+
+
+def tracked_templates(entry):
+    """Отслеживаемые git файлы-шаблоны под glob защищённого пути (.env* → .env.example)."""
+    try:
+        tracked = git("ls-files", "-z", "--", entry).split("\0")
+    except subprocess.CalledProcessError:
+        return set()
+    return {ROOT / f for f in tracked if f and f.endswith(TEMPLATE_SUFFIXES)}
 
 
 def protected_state(skip=None):
@@ -389,7 +486,8 @@ def protected_state(skip=None):
         if p.is_absolute():
             roots.append(p)
         elif any(ch in entry for ch in "*?["):
-            roots += sorted(ROOT.glob(entry))
+            templates = tracked_templates(entry)
+            roots += [m for m in sorted(ROOT.glob(entry)) if m not in templates]
         else:
             roots.append(ROOT / entry)
     files = []
@@ -425,6 +523,35 @@ def kill_group(proc):
         pass
 
 
+def kill_marked(mark):
+    """Убить процессы, унаследовавшие метку хода в окружении. opencode запускает shell-команды с detached
+    (своя сессия и группа), поэтому killpg до них не достаёт; свои он гасит только при обычном выходе,
+    а после SIGKILL (таймаут, сбой, прерывание) они правили бы дерево во время ревью. Только Linux (/proc)."""
+    needle = f"{TURN_MARK}={mark}".encode()
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if needle in (p / "environ").read_bytes().split(b"\0"):
+                os.kill(int(p.name), signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+
+def retire_session(sid, out_dir, tag):
+    """Прерванный ход оставляет сессию незавершённой, и фоновый сервис opencode при первом же запуске без
+    --standalone сам её доделает — без охраны конвейера (на tasklerq такие сессии правили docs посреди эпика
+    и подняли PostgreSQL через sudo в другом проекте). Сохраняем сессию в каталог запуска и удаляем."""
+    cmd = ["opencode", "session"]
+    flag = [] if SHARED_SERVICE else ["--standalone"]
+    opts = dict(cwd=ROOT, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+    try:
+        with open(out_dir / f"{tag}.session.json", "w") as f:
+            subprocess.run(cmd + ["export", sid] + flag, stdout=f, **opts)
+        subprocess.run(cmd + ["delete", sid] + flag, stdout=subprocess.DEVNULL, **opts)
+        log(f"  opencode: прерванная сессия {sid} сохранена в {tag}.session.json и удалена")
+    except (OSError, subprocess.SubprocessError):
+        log(f"  opencode: не удалось удалить прерванную сессию {sid}: opencode session delete {sid} --standalone")
+
+
 def tool_line(part):
     """Строка лога об инструменте opencode: имя и главный аргумент — по логу видно, чем занят исполнитель."""
     state = part.get("state") if isinstance(part.get("state"), dict) else {}
@@ -437,12 +564,21 @@ def tool_line(part):
     return f"  opencode: {part.get('tool')} {arg}".rstrip() + (" (ошибка)" if state.get("status") == "error" else "")
 
 
+def started_background(part):
+    """Shell, запущенный в фоне: по флагу во входе или по ответу opencode на автоматический перенос в фон.
+    Не подстрокой в любом выводе: read или grep файла с этой фразой не должен давать лишний ход."""
+    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+    return inp.get("background") is True or str(state.get("output", "")).lstrip().startswith(BACKGROUND_MARK)
+
+
 def opencode(prompt, out_dir, tag, model, session=None, title=None):
     """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl."""
-    cmd, env = ["opencode", "run"], None
+    mark = uuid.uuid4().hex
+    cmd, env = ["opencode", "run"], {**os.environ, TURN_MARK: mark}
     if not SHARED_SERVICE:
         cmd.append("--standalone")
-        env = {**os.environ, "OPENCODE_CONFIG_CONTENT": json.dumps(EXECUTOR_CONFIG)}
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(EXECUTOR_CONFIG)
     cmd += ["--auto", "--format", "json", "-m", model]
     if session:
         cmd += ["--session", session]
@@ -450,7 +586,7 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
         cmd += ["--title", title]
     cmd.append(prompt)
 
-    texts, seen, timed_out = {}, set(), []
+    texts, seen, timed_out, finished = {}, set(), [], False
     sid = session
     with open(out_dir / f"{tag}.jsonl", "w") as raw:
         # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
@@ -491,16 +627,22 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                     raise Stop(EXIT_INFRA, f"opencode: {err.get('message', err) if isinstance(err, dict) else err}")
                 if part.get("type") == "text":
                     texts[part.get("messageID")] = part.get("text", "")
-                elif part.get("type") == "tool" and part.get("id") not in seen:
-                    seen.add(part.get("id"))
-                    log(tool_line(part))
+                elif part.get("type") == "tool":
+                    if part.get("id") not in seen:
+                        seen.add(part.get("id"))
+                        log(tool_line(part))
+                    if started_background(part) and tag not in RUN["background"]:
+                        RUN["background"].append(tag)
             proc.wait()
+            finished = not timed_out and proc.returncode == 0
         finally:
             timer.cancel()
             done.set()
-            if proc.poll() is None:
-                kill_group(proc)
-                proc.wait()
+            kill_group(proc)
+            proc.wait()
+            kill_marked(mark)
+            if not finished and sid:
+                retire_session(sid, out_dir, tag)
     if timed_out:
         raise Stop(EXIT_INFRA, f"opencode: ход не уложился в {TURN_TIMEOUT} с (turn_timeout), процесс убит")
     if proc.returncode != 0:  # ранний текст («сейчас внесу правки») — не отчёт, если процесс упал позже
@@ -515,7 +657,13 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
     «не трогать защищённое» держим проверкой после хода, а не доверием к промпту."""
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
     try:
-        return opencode(prompt, out_dir, tag, model, session=session, title=title)
+        sid, text = opencode(prompt, out_dir, tag, model, session=session, title=title)
+        if tag in RUN["background"]:
+            # В opencode run ход кончается, когда модель перестала звать инструменты, даже если она «ждёт»
+            # фоновую команду: её текст — не отчёт («дождусь make test…»). Один дополнительный ход в той же сессии.
+            log(f"  opencode: ход {tag} закончился с командами в фоне, прошу довести в переднем плане")
+            sid, text = opencode(BACKGROUND_NUDGE, out_dir, f"{tag}-bg", model, session=sid)
+        return sid, text
     finally:
         check_guards(head, before, out_dir)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
 
@@ -587,7 +735,7 @@ def finish(out_dir, task, code, reason):
         "cost_usd": round(RUN["cost_usd"], 3), "verdicts": RUN["verdicts"],
         "open_findings": RUN["open_findings"], "leftover_findings": RUN["leftover_findings"],
         "responses": RUN["responses"], "checks_rc": RUN["checks_rc"], "allow_dirty": RUN["allow_dirty"],
-        "review_only": RUN["review_only"],
+        "review_only": RUN["review_only"], "background_turns": RUN["background"],
         "base_tree": RUN.get("base_tree"), "tree": tree, "files": files,
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
@@ -636,14 +784,21 @@ def run(args):
     write(out_dir, "task.md", task)
     RUN.clear()
     RUN.update(fresh_run(), review_only=bool(args.review_only))
+    old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
         return pipeline(args, task, out_dir)
     except Stop as e:
         return finish(out_dir, task, e.code, e.reason)
+    except Interrupted as e:
+        return finish(out_dir, task, EXIT_INFRA, f"прервано сигналом {e}: правки исполнителя, если были, "
+                                                 "остались в дереве")
     except KeyboardInterrupt:
         return finish(out_dir, task, EXIT_INFRA, "прервано пользователем")
     except Exception as e:  # любой неучтённый сбой — INFRA с result.json, а не код 1 (= OPEN) без следов
         return finish(out_dir, task, EXIT_INFRA, f"{type(e).__name__}: {e}")
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
 
 
 def pipeline(args, task, out_dir):
@@ -665,11 +820,14 @@ def pipeline(args, task, out_dir):
     session, report = None, "(исполнитель отчёта не давал)"
     skills = dict(review_skill=REVIEW_SKILL, respond_skill=RESPOND_SKILL)
 
+    global EXECUTOR_CONFIG
+    EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN, args.unlock)
     if not args.skip_impl:
         log(f"реализация в opencode ({IMPL_MODEL})")
         rules = "".join(f"- {r}\n" for r in IMPL_RULES)
-        session, report = turn(IMPL_PROMPT.format(task=task, rules=rules), out_dir, "impl", IMPL_MODEL,
-                               title="llm-loop: " + task.strip().splitlines()[0][:60])
+        session, report = turn(IMPL_PROMPT.format(task=task, rules=rules, limits=limits_text(args),
+                                                  check_cmd=CHECK_CMD),
+                               out_dir, "impl", IMPL_MODEL, title="llm-loop: " + task.strip().splitlines()[0][:60])
         write(out_dir, "impl.md", report)
         log(f"сессия opencode: {session}")
         check_scope(base, args)
@@ -728,6 +886,12 @@ def pipeline(args, task, out_dir):
         RUN["rounds"] = rnd
         session, report = turn(RESPOND_PROMPT.format(review=review, **skills), out_dir, f"respond-{rnd}", model,
                                session=session, title="llm-loop: ревью")
+        if not parse_responses(report) and re.search(r"\bF\d+\b", review):
+            # Без списка FINDING валидатор и оркестратор не видят, что исправлено, а что отклонено
+            # (на tasklerq ход кончался фразой «дождусь make load…»): один ход за списком.
+            log(f"  opencode: в ответе нет списка FINDING, прошу итог")
+            session, listing = turn(FINDINGS_NUDGE, out_dir, f"respond-{rnd}-fmt", model, session=session)
+            report = f"{report}\n\n{listing}"  # разбор находок — в первом ответе, список — во втором
         write(out_dir, f"respond-{rnd}.md", report)
         RUN["responses"].append({"round": rnd, "findings": parse_responses(report)})
         check_scope(base, args)
