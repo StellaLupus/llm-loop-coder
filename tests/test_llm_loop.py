@@ -1266,6 +1266,8 @@ def test_repeat_gate_reviews_only_changes_after_previous(dl, repo, monkeypatch):
     assert "a.txt" in (run_dir / "diff-0.patch").read_text()    # полный diff ветки — рядом, для стыков
     assert "delta-0.patch" in prompt and "дыра в a.txt" in prompt and "Исправление по гейту" in prompt
     assert "fix.txt" in prompt.split("git diff --stat")[1] and "a.txt" not in prompt.split("git diff --stat")[1]
+    assert second["diff_bytes"] == len(delta.encode()) < first["diff_bytes"] + 10**6  # размер прочитанного
+    assert second["diff_bytes"] != len((run_dir / "diff-0.patch").read_bytes())
 
 
 def test_repeat_gate_refusals(dl, repo, monkeypatch, capsys):
@@ -1283,7 +1285,8 @@ def test_repeat_gate_refusals(dl, repo, monkeypatch, capsys):
     assert "только для --review-only" in capsys.readouterr().err
     time.sleep(1.1)
     assert dl.run(ns(review_only=True, base=base, after=full["run_dir"])) == dl.EXIT_OPEN  # дерево то же
-    assert "не менялось" in result_of(dl)["reason"]
+    r = result_of(dl)
+    assert "не менялось" in r["reason"] and r["checks_rc"] is None  # до проверок: их минуты тут ни к чему
 
 
 def test_result_and_ledger_carry_metrics_and_stats_prints_them(dl, repo, monkeypatch, capsys):
@@ -1328,3 +1331,99 @@ def test_leftovers_prints_text_and_executor_answer(dl, repo, monkeypatch, capsys
     assert "Ответ исполнителя: REJECTED — имя по соглашению проекта" in out
     dl.leftovers(types.SimpleNamespace(runs=[], since="2999-01-01T00:00:00"))
     assert "оставшихся находок нет" in capsys.readouterr().out
+
+
+# ---------- по ревью ветки ----------
+
+@pytest.mark.parametrize("rounds, code, tags", [
+    (0, 1, ["review-1"]),                                   # --rounds 0: дерево никто не правит
+    (1, 0, ["review-1", "respond-1", "validate-1"]),        # красные проверки чинит раунд, после ревью
+])
+def test_skip_impl_red_checks_never_start_blind_fix_session(dl, repo, monkeypatch, rounds, code, tags):
+    (repo / "a.txt").write_text("bad\n")
+    monkeypatch.setattr(dl, "CHECK_CMD", "grep -q ok a.txt")
+    seen, prompts = [], {}
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        seen.append(tag)
+        prompts[tag] = prompt
+        (repo / "a.txt").write_text("ok\n")
+        return "ses_test", "FINDING F1: FIXED — a.txt"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: seen.append(tag) or (APPROVE if tag == "review-1" else VAL_PASS))
+    assert dl.run(ns(skip_impl=True, base="HEAD", rounds=rounds)) == code
+    assert seen == tags
+    if rounds:
+        assert "Проверки проекта красные" in prompts["respond-1"]
+    else:
+        assert (repo / "a.txt").read_text() == "bad\n" and result_of(dl)["checks_rc"] == 1
+
+
+def test_background_in_retried_turn_still_gets_followup(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    calls = []
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        calls.append(tag)
+        if tag == "impl":
+            raise dl.Transient("opencode: обрыв", "ses_x")
+        if tag == "impl-retry":
+            dl.RUN["background"].append(tag)
+        return "ses_x", f"текст {tag}"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert dl.turn("задача", run_dir, "impl", "p/m") == ("ses_x", "текст impl-bg")
+    assert calls == ["impl", "impl-retry", "impl-bg"]
+
+
+def test_background_only_in_failed_attempt_needs_no_followup(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    calls = []
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        calls.append(tag)
+        if tag == "impl":
+            dl.RUN["background"].append(tag)
+            raise dl.Transient("opencode: обрыв", "ses_x")
+        return "ses_x", "готово"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert dl.turn("задача", run_dir, "impl", "p/m") == ("ses_x", "готово") and calls == ["impl", "impl-retry"]
+
+
+def test_orchestrator_lock_stays_out_of_tree_when_claude_dir_is_tracked(dl, repo, monkeypatch):
+    (repo / ".gitignore").write_text("opencode.json\n.env\n.llm-loop/\n")  # .claude не игнорируется
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "claude в git")
+    lock = repo / ".claude" / "scheduled_tasks.lock"
+    monkeypatch.setattr(dl, "CHECK_CMD", f"echo '{{}}' > {lock}")  # таймер оркестратора сработал во время проверок
+    monkeypatch.setattr(dl, "PROTECTED", [])
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: APPROVE)
+    assert dl.run(ns(scope=["a.txt"])) == dl.EXIT_PASS
+    assert result_of(dl)["files"] == ["a.txt"] and lock.exists()
+
+
+@pytest.mark.parametrize("value", ["2.0", "-1", '"2"'])
+def test_check_fix_turns_must_be_non_negative_int(dl, repo, value):
+    (repo / ".llm-loop.toml").write_text(f'check_cmd = "true"\ncheck_fix_turns = {value}\n')
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == dl.EXIT_USAGE
+
+
+def test_unborn_head_is_infra_with_result(dl, tmp_path, monkeypatch):
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    sh(fresh, "git", "init", "-q")
+    (fresh / ".gitignore").write_text(".llm-loop/\n")
+    monkeypatch.chdir(fresh)
+    monkeypatch.setattr(dl, "ROOT", fresh)
+    monkeypatch.setattr(dl, "RUNS", fresh / ".llm-loop")
+    stub(dl, monkeypatch, None, lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_INFRA
+    assert result_of(dl)["status"] == "INFRA"

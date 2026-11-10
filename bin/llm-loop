@@ -416,6 +416,8 @@ def load_config():
               else isinstance(v, str))
         if not ok:
             usage(f"{CONFIG_FILE.name}: ключ {key} должен быть типа {type(default).__name__}")
+    if not isinstance(cfg["check_fix_turns"], int) or cfg["check_fix_turns"] < 0:
+        usage("check_fix_turns: нужно целое число ходов, не меньше 0")
     return cfg
 
 
@@ -462,7 +464,10 @@ def snapshot_tree():
     """Хеш дерева текущего состояния (с неотслеживаемыми, без игнорируемых), рабочее дерево не трогаем."""
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        # Замок сессии оркестратора — не часть дерева проекта, даже если .claude не в .gitignore: иначе он
+        # попадал бы в diff ревью и в «проверки изменили дерево».
         git("add", "-A", env=env)
+        git("rm", "--cached", "-q", "--ignore-unmatch", "--", *ORCHESTRATOR_FILES, env=env)
         return git("write-tree", env=env).strip()
 
 
@@ -655,7 +660,7 @@ def started_background(part):
 
 def opencode(prompt, out_dir, tag, model, session=None, title=None):
     """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl."""
-    mark, started = uuid.uuid4().hex, time.monotonic()
+    mark = uuid.uuid4().hex
     cmd, env = ["opencode", "run"], {**os.environ, TURN_MARK: mark}
     if not SHARED_SERVICE:
         cmd.append("--standalone")
@@ -671,7 +676,7 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
     shells = {}  # id вызова → (команда, секунды): события одного вызова повторяются, берём последнее
     sid = session
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
-    with open(out_dir / f"{tag}.jsonl", "w") as raw:
+    with timed(kind), open(out_dir / f"{tag}.jsonl", "w") as raw:
         # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                                 env=env, start_new_session=True)
@@ -732,7 +737,6 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
             kill_marked(mark)
             if not finished and sid and not kept:
                 retire_session(sid, out_dir, tag)
-            RUN["timings"][kind] = round(RUN["timings"].get(kind, 0) + time.monotonic() - started, 1)
             ex = RUN["executor"]
             for command, sec in shells.values():
                 ex["shell_s"] = round(ex["shell_s"] + sec, 1)
@@ -754,8 +758,9 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
 
     def attempt(prompt, tag, session, title=None):
+        """Ход с одним повтором после сбоя связи. Возвращает (сессия, текст, метка хода, давшего текст)."""
         try:
-            return opencode(prompt, out_dir, tag, model, session=session, title=title)
+            return *opencode(prompt, out_dir, tag, model, session=session, title=title), tag
         except Transient as e:
             # Обрыв потока провайдера («stream ended without finish_reason») — не повод терять ход и контекст:
             # один повтор в той же сессии. Сессии ещё нет (сбой до первого события) — тот же промпт заново.
@@ -764,8 +769,8 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
             RUN["retries"] += 1
             try:
                 time.sleep(RETRY_PAUSE)
-                return opencode(RETRY_NUDGE if again else prompt, out_dir, f"{tag}-retry", model, session=again,
-                                title=None if again else title)
+                return *opencode(RETRY_NUDGE if again else prompt, out_dir, f"{tag}-retry", model, session=again,
+                                 title=None if again else title), f"{tag}-retry"
             except Transient as e2:
                 if e2.sid:
                     retire_session(e2.sid, out_dir, f"{tag}-retry")
@@ -776,12 +781,12 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
                 raise
 
     try:
-        sid, text = attempt(prompt, tag, session, title)
-        if tag in RUN["background"]:
+        sid, text, used = attempt(prompt, tag, session, title)
+        if used in RUN["background"]:  # фон в оборванной попытке не в счёт: его процессы убиты, текст дал повтор
             # В opencode run ход кончается, когда модель перестала звать инструменты, даже если она «ждёт»
             # фоновую команду: её текст — не отчёт («дождусь make test…»). Один дополнительный ход в той же сессии.
             log(f"  opencode: ход {tag} закончился с командами в фоне, прошу довести в переднем плане")
-            sid, text = attempt(BACKGROUND_NUDGE, f"{tag}-bg", sid)
+            sid, text, _ = attempt(BACKGROUND_NUDGE, f"{tag}-bg", sid)
         return sid, text
     finally:
         check_guards(head, before, out_dir)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
@@ -835,12 +840,14 @@ def checks(out_dir, tag):
 
 
 def green_checks(args, base, out_dir, tag, session, model):
-    """Проверки и, пока они красные, ходы исполнителя с их логом в той же сессии — без вызова Claude.
+    """Проверки и, пока они красные, ходы исполнителя с их логом в его сессии (session) — без вызова Claude.
     Идут до ревью: ревьюер смотрит уже зелёное дерево, а исполнителю незачем гонять полные проверки самому
     (на tasklerq это 7 ч из 19 ч его ходов, и конвейер потом повторял их ещё раз).
     Возвращает (rc, хвост лога, сессия, отчёты исполнителя об исправлениях)."""
     notes, name = [], tag
-    for k in range(0 if args.review_only else CHECK_FIX_TURNS, -1, -1):
+    # Без сессии чинить некому: в гейте правок нет вовсе, а при --skip-impl новая сессия не знала бы задачи
+    # и правила бы чужую работу до всякого ревью.
+    for k in range(CHECK_FIX_TURNS if session and not args.review_only else 0, -1, -1):
         before = snapshot_tree()
         rc, tail = checks(out_dir, name)
         if rc == 0:
@@ -952,7 +959,7 @@ def run(args):
             out_dir = RUNS / f"{stamp}-{n}"
     write(out_dir, "task.md", task)
     RUN.clear()
-    RUN.update(fresh_run(), review_only=bool(args.review_only), head=git("rev-parse", "HEAD").strip(),
+    RUN.update(fresh_run(), review_only=bool(args.review_only),
                args={"scope": args.scope, "unlock": args.unlock, "base": args.base, "rounds": args.rounds})
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
@@ -1051,6 +1058,7 @@ def restore_session(prev_dir, prev):
 def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     """prev_dir/prev — прежний запуск: продолжаемый (--continue) или прошлый гейт (--after)."""
     cont = prev if args.cont else None
+    RUN["head"] = git("rev-parse", "HEAD").strip()  # здесь, а не в run(): сбой git должен дать INFRA с result.json
     dirty = git("status", "--porcelain").strip()
     if dirty and args.review_only:
         raise Stop(EXIT_SAFETY, "финальный гейт на незакоммиченном дереве: закоммитьте пункты до гейта, "
@@ -1105,10 +1113,12 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
 
     if not changed_files(base, snapshot_tree()):  # до проверок: пустой diff не стоит их минут
         raise Stop(EXIT_OPEN, "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)")
-    # Проверки — до ревью. Красные исполнитель чинит в той же сессии (в гейте правок нет: там только прогон).
+    if args.after and not changed_files(prev["tree"], snapshot_tree()):
+        raise Stop(EXIT_OPEN, f"после гейта {prev_dir.name} дерево не менялось: повторять нечего")
+    # Проверки — до ревью. Красные исполнитель чинит в своей сессии; в гейте и при --skip-impl её нет.
     rc, tail, session, notes = green_checks(args, base, out_dir, "checks-0", session, IMPL_MODEL)
     report += fixed(notes)
-    if rc != 0 and not args.review_only:
+    if rc != 0 and session:
         RUN["open_findings"] = ["проверки красные"]
         raise Stop(EXIT_OPEN, f"проверки красные (код {rc}) после ходов исправления: {len(notes)}; "
                               f"ревью не запускалось, см. checks-0*.log; нужен человек")
@@ -1120,10 +1130,9 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         # Повторный гейт: прошлое ревью и только то, что изменилось после него. Весь diff ветки заново не читается —
         # на tasklerq пять гейтов подряд по 470–600 КБ каждый раз находили новое в уже просмотренном.
         delta = git("diff", "--no-color", prev["tree"], RUN["reviewed_tree"])
-        if not delta.strip():
-            raise Stop(EXIT_OPEN, f"после гейта {prev_dir.name} дерево не менялось: повторять нечего")
         full, patch, stat_from = patch, out_dir / "delta-0.patch", prev["tree"]
         patch.write_text(delta)
+        RUN["diff_bytes"] = len(delta.encode())  # размер того, что ревьюер читает; полный diff — в diff-0.patch
         RUN["after"] = prev_dir.name
         commits = (git("log", "--oneline", f"{prev['head']}..HEAD").rstrip() if prev.get("head") else "") \
             or "(нет данных)"
@@ -1159,6 +1168,8 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     if gap:
         RUN["open_findings"] = ["см. review-1.md"]
         raise Stop(EXIT_OPEN, not_covered)
+    if rc != 0:  # --skip-impl: красные проверки уходят исполнителю в раунд вместе с ревью
+        review = f"{review}\n\nПроверки проекта красные (код {rc}), хвост лога:\n{tail}"
 
     for rnd in range(1, args.rounds + 1):
         if passed:
