@@ -98,7 +98,7 @@ llm-loop spent [--since ISO]        # расход на Claude
 | `check_fix_turns` | `2` | Сколько ходов исполнитель получает на красные проверки (с их логом, без Claude); `0` — сразу OPEN |
 | `impl_rules` | `[]` | Доп. правила в промпт исполнителя |
 | `forbidden`, `forbidden_extra` | манифесты зависимостей, lock-файлы, Makefile, Dockerfile, CI, `migrations/*` | Нельзя менять без `--unlock` |
-| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `result.json`/`ledger.jsonl` в `.llm-loop` | Сверка sha256 до/после хода исполнителя |
+| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `result.json`/`ledger.jsonl` в `.llm-loop` | Сверка sha256 до/после хода исполнителя; отслеживаемые git шаблоны (`.env.example`, `*.sample`) не защищены — их правка идёт в diff |
 | `executor_deny` | `execute`, `opencode_worktree_*`, `opencode_session_*` | Инструменты opencode, запрещённые исполнителю |
 | `executor_mcp_allow` | `[]` | MCP-серверы из `opencode.json`, которые исполнителю всё же можно (по умолчанию запрещены все) |
 | `shared_service` | `false` | Общий фоновый сервис opencode вместо `--standalone` (запретов opencode нет) |

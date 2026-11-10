@@ -51,6 +51,9 @@ description: Отправить одну задачу в opencode, прогна�
 - Ревьюер видит только чтение и `git diff/log/show/status` и не наследует разрешения проекта.
 - Защищённые пути (`.env*`, `.claude`, `.git/hooks`, `.git/info`, `opencode.json`, `.opencode`, `.llm-loop.toml`, сам инструмент, глобальные настройки
   Claude и opencode) сверяются по sha256 до и после хода исполнителя; нарушение — код 3.
+  Отслеживаемые git шаблоны под этими glob-путями (`.env.example`, `*.sample`, `*.template`, `*.dist`) не защищены:
+  их правка видна в diff и проходит ревью, `--unlock` для них не нужен. Защищены `.env` и не-шаблонные `.env.*`
+  (`.env.local`, `.env.production`), а также шаблон, которого нет в git (перед запуском хватит `git add`).
   Если вы сами во время запуска одобрили разрешение в Claude Code (оно пишется в `.claude/settings.local.json`),
   запуск остановится с кодом 3 — перезапустите. По той же причине во время запуска не ставь таймеры и не
   создавай worktree (`ScheduleWakeup`, cron, `EnterWorktree` пишут в `.claude` и `.git/info`).
