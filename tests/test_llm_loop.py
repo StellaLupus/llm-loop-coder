@@ -53,7 +53,7 @@ def dl(repo, monkeypatch):
 
 def ns(**kw):
     base = dict(task="сделай", file=None, rounds=2, skip_impl=False, review_only=False, base=None,
-                scope=[], unlock=[], allow_dirty=False)
+                scope=[], unlock=[], allow_dirty=False, cont=None, note=None, after=None)
     return types.SimpleNamespace(**{**base, **kw})
 
 
@@ -1017,3 +1017,314 @@ def test_second_signal_does_not_skip_guard(dl, repo, monkeypatch):
     monkeypatch.setattr(dl, "opencode", killed)
     assert dl.run(ns()) == dl.EXIT_SAFETY
     assert ".env" in result_of(dl)["reason"]
+
+
+# ---------- проверки до ревью, повтор хода, продолжение, повторный гейт, метрики ----------
+
+def test_red_checks_go_back_to_executor_before_review(dl, repo, monkeypatch):
+    """Красные проверки чинит исполнитель в той же сессии, без Claude; ревью видит уже зелёное дерево."""
+    monkeypatch.setattr(dl, "CHECK_CMD", "grep -q ok a.txt")
+    seen = []
+
+    def executor(tag):
+        seen.append(tag)
+        (repo / "a.txt").write_text("ok\n" if "-fix" in tag else "bad\n")
+
+    def reviewer(tag):
+        seen.append(tag)
+        return APPROVE
+
+    stub(dl, monkeypatch, executor, reviewer)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert seen == ["impl", "checks-0-fix1", "review-1"]
+    r = result_of(dl)
+    run_dir = Path(r["run_dir"])
+    assert r["check_fixes"] == 1 and r["cost_usd"] == 0.5 and r["checks_rc"] == 0
+    assert (run_dir / "checks-0.log").exists() and (run_dir / "checks-0-fix1.log").exists()
+    assert "отчёт checks-0-fix1" in (run_dir / "checks-0-fix1.md").read_text()
+
+
+def test_red_checks_after_fix_turns_stop_before_review(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "false")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 1)
+    tags = []
+    stub(dl, monkeypatch, lambda tag: (tags.append(tag), edit_a(repo)(tag)), lambda tag: tags.append(tag) or APPROVE)
+    assert dl.run(ns()) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert tags == ["impl", "checks-0-fix1"] and r["cost_usd"] == 0  # ревью красного дерева не оплачиваем
+    assert "проверки красные" in r["reason"] and r["open_findings"] == ["проверки красные"]
+
+
+def test_fix_turn_prompt_carries_log_and_report_reaches_reviewer(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "grep -q ok a.txt || { echo причина-в-логе; false; }")
+    prompts = {}
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        prompts[tag] = (prompt, session)
+        (repo / "a.txt").write_text("ok\n" if "-fix" in tag else "bad\n")
+        return "ses_test", f"отчёт {tag}"
+
+    def fake_claude(prompt, out_dir, tag):
+        prompts[tag] = prompt
+        return APPROVE
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", fake_claude)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    prompt, session = prompts["checks-0-fix1"]
+    assert "причина-в-логе" in prompt and "checks-0.log" in prompt and session == "ses_test"
+    assert "не запускай" in prompts["impl"][0]  # полные проверки — дело конвейера
+    assert "отчёт impl" in prompts["review-1"] and "отчёт checks-0-fix1" in prompts["review-1"]
+
+
+def test_green_checks_that_change_tree_are_safety(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "echo x > generated.txt")
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_SAFETY
+    assert "проверки изменили дерево: generated.txt" in result_of(dl)["reason"]
+
+
+def test_fix_turn_outside_scope_is_safety(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "false")
+
+    def executor(tag):
+        (repo / ("b.txt" if "-fix" in tag else "a.txt")).write_text("x\n")
+
+    stub(dl, monkeypatch, executor, lambda tag: APPROVE)
+    assert dl.run(ns(scope=["a.txt"])) == dl.EXIT_SAFETY
+    assert "b.txt (вне --scope)" in result_of(dl)["reason"]
+
+
+def test_orchestrator_lock_is_not_a_violation(dl, repo):
+    before = dl.protected_state()
+    head = sh(repo, "git", "rev-parse", "HEAD").strip()
+    (repo / ".claude" / "scheduled_tasks.lock").write_text("{}")  # ScheduleWakeup сессии оркестратора
+    dl.check_guards(head, before, None)
+    (repo / ".claude" / "settings.local.json").write_text('{"x":1}')
+    with pytest.raises(dl.Stop) as e:
+        dl.check_guards(head, before, None)
+    assert e.value.code == dl.EXIT_SAFETY and "во время хода" in e.value.reason
+
+
+STREAM_CUT = '''
+if [ "$1" = session ]; then echo "$@" >> {calls}; exit 0; fi
+echo "$@" >> {calls}
+if [ ! -e {flag} ]; then
+  touch {flag}
+  echo '{{"sessionID":"ses_cut","part":{{"type":"text","messageID":"m","text":"начал"}}}}'
+  echo '{{"type":"error","sessionID":"ses_cut","error":{{"message":"stream ended without finish_reason"}}}}'
+  exit 0
+fi
+{second}
+'''
+
+
+def test_stream_error_retries_once_in_same_session(dl, repo, tmp_path, monkeypatch):
+    calls = tmp_path / "calls.txt"
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    fake_opencode_bin(tmp_path, monkeypatch, STREAM_CUT.format(
+        calls=calls, flag=tmp_path / "flag",
+        second='''echo '{"sessionID":"ses_cut","part":{"type":"text","messageID":"m2","text":"доделал"}}' '''))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    sid, text = dl.turn("задача", run_dir, "impl", "p/m", title="t")
+    assert (sid, text) == ("ses_cut", "доделал") and dl.RUN["retries"] == 1
+    first, second = calls.read_text().split("\n", 1)  # промпт повтора многострочный
+    assert "session export" not in first + second  # сессию не удаляли: повтор идёт в ней
+    assert "--session" not in first and "--session ses_cut" in second and "сбоя связи" in second
+    assert (run_dir / "impl-retry.jsonl").exists()
+
+
+def test_second_stream_error_is_infra_and_session_is_retired(dl, repo, tmp_path, monkeypatch):
+    calls = tmp_path / "calls.txt"
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    fake_opencode_bin(tmp_path, monkeypatch, STREAM_CUT.format(
+        calls=calls, flag=tmp_path / "flag",
+        second='''echo '{"type":"error","sessionID":"ses_cut","error":"опять"}' '''))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl", "p/m")
+    assert e.value.code == dl.EXIT_INFRA and "опять" in e.value.reason
+    assert calls.read_text().splitlines()[-2:] == ["session export ses_cut --standalone",
+                                                   "session delete ses_cut --standalone"]
+
+
+def test_executor_shell_metrics(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "make lint && make test")
+
+    def shell(i, command, ms):
+        return json.dumps({"sessionID": "s", "part": {"type": "tool", "id": i, "tool": "shell", "state": {
+            "status": "completed", "input": {"command": command}, "time": {"start": 1000, "end": 1000 + ms}}}})
+
+    events = [shell("1", "make lint && make test 2>&1 | tail -5", 60000), shell("2", "cargo test --test a", 5000),
+              shell("3", "cd /x && make test", 30000), shell("3", "cd /x && make test", 30000),
+              json.dumps({"sessionID": "s", "part": {"type": "text", "messageID": "m", "text": "готово"}})]
+    stream = tmp_path / "stream.jsonl"
+    stream.write_text("\n".join(events) + "\n")
+    fake_opencode_bin(tmp_path, monkeypatch, f"cat {stream}\n")
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("x", run_dir, "impl", "p/m")
+    assert dl.RUN["executor"] == {"shell_s": 95.0, "full_checks": 2, "full_checks_s": 90.0}
+    assert "impl" in dl.RUN["timings"]
+
+
+def test_is_full_check(dl, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "cargo test")
+    assert dl.is_full_check("cargo test") and dl.is_full_check("cd x && cargo test 2>&1 | tail")
+    assert not dl.is_full_check("cargo test --test api") and not dl.is_full_check("cargo test snooze")
+
+
+def interrupted_run(dl, repo, monkeypatch, **kw):
+    """Запуск, оборванный после правок исполнителя: INFRA, правки в дереве."""
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / "a.txt").write_text("половина\n")
+        dl.RUN["session"] = "ses_old"
+        raise dl.Stop(dl.EXIT_INFRA, "opencode: ход не уложился")
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    assert dl.run(ns(**kw)) == dl.EXIT_INFRA
+    return Path(result_of(dl)["run_dir"])
+
+
+def test_continue_reuses_session_base_scope_and_task(dl, repo, monkeypatch):
+    first = interrupted_run(dl, repo, monkeypatch, task="сделай пункт", scope=["a.txt"])
+    seen = {}
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        seen[tag] = (prompt, session)
+        (repo / "a.txt").write_text("целиком\n")
+        (repo / "b.txt").write_text("новый\n")
+        return "ses_old", "отчёт"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: seen.setdefault(tag, prompt) and APPROVE)
+    time.sleep(1.1)  # каталог запуска называется по секундам
+    assert dl.run(ns(task=None, cont=str(first), scope=["b.txt"], note="b.txt разрешил владелец")) == dl.EXIT_PASS
+    r = result_of(dl)
+    prompt, session = seen["impl"]
+    assert session == "ses_old" and "продолжение" in prompt and "сделай пункт" in prompt
+    assert "INFRA" in prompt and "b.txt разрешил владелец" in prompt and "a.txt, b.txt" in prompt
+    assert "b.txt разрешил владелец" in seen["review-1"]
+    # База прежняя: в коммит и ревью попадает пункт целиком, а не только доделка.
+    assert r["files"] == ["a.txt", "b.txt"] and r["continued_from"] == first.name and r["allow_dirty"]
+    assert r["args"]["scope"] == ["a.txt", "b.txt"]
+
+
+def test_continue_imports_retired_session(dl, repo, tmp_path, monkeypatch):
+    first = interrupted_run(dl, repo, monkeypatch)
+    (first / "impl.session.json").write_text("{}")
+    calls = tmp_path / "calls.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'echo "$@" >> {calls}; echo "Imported session: ses_new"\n')
+    assert dl.restore_session(first, json.loads((first / "result.json").read_text())) == "ses_new"
+    assert calls.read_text().strip() == f"session import {first / 'impl.session.json'} --standalone"
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda repo: sh(repo, "git", "commit", "-qam", "чужой коммит"), "HEAD сдвинулся"),
+    (lambda repo: None, "без текста задачи"),
+])
+def test_continue_refusals(dl, repo, monkeypatch, capsys, change, message):
+    first = interrupted_run(dl, repo, monkeypatch)
+    change(repo)
+    with pytest.raises(SystemExit) as e:
+        dl.run(ns(task="другая" if message == "без текста задачи" else None, cont=str(first)))
+    assert e.value.code == dl.EXIT_USAGE and message in capsys.readouterr().err
+
+
+def test_continue_refuses_passed_run(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    with pytest.raises(SystemExit) as e:
+        dl.run(ns(task=None, cont=result_of(dl)["run_dir"]))
+    assert e.value.code == dl.EXIT_USAGE and "продолжать нечего" in capsys.readouterr().err
+
+
+def gate(dl, repo, monkeypatch, base, review, **kw):
+    prompts = []
+    stub(dl, monkeypatch, None, lambda tag: review)
+    inner = dl.claude
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: prompts.append(prompt) or inner(prompt, out_dir, tag))
+    time.sleep(1.1)
+    code = dl.run(ns(review_only=True, base=base, **kw))
+    return code, result_of(dl), prompts[-1] if prompts else None
+
+
+def test_repeat_gate_reviews_only_changes_after_previous(dl, repo, monkeypatch):
+    base = commit_a(repo)
+    code, first, _ = gate(dl, repo, monkeypatch, base, "F1 major: дыра в a.txt\n" + CHANGES)
+    assert code == dl.EXIT_OPEN
+    (repo / "fix.txt").write_text("исправление\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "Исправление по гейту")
+    code, second, prompt = gate(dl, repo, monkeypatch, base, APPROVE, after=first["run_dir"])
+    assert code == dl.EXIT_PASS and second["after"] == Path(first["run_dir"]).name
+    run_dir = Path(second["run_dir"])
+    delta = (run_dir / "delta-0.patch").read_text()
+    assert "fix.txt" in delta and "a.txt" not in delta          # только новое
+    assert "a.txt" in (run_dir / "diff-0.patch").read_text()    # полный diff ветки — рядом, для стыков
+    assert "delta-0.patch" in prompt and "дыра в a.txt" in prompt and "Исправление по гейту" in prompt
+    assert "fix.txt" in prompt.split("git diff --stat")[1] and "a.txt" not in prompt.split("git diff --stat")[1]
+
+
+def test_repeat_gate_refusals(dl, repo, monkeypatch, capsys):
+    base = commit_a(repo)
+    _, partial, _ = gate(dl, repo, monkeypatch, base, "ок\nCOVERAGE: partial — тесты\nNONBLOCKING: none\nVERDICT: APPROVE")
+    with pytest.raises(SystemExit):
+        dl.run(ns(review_only=True, base=base, after=partial["run_dir"]))
+    assert "не целиком" in capsys.readouterr().err
+    _, full, _ = gate(dl, repo, monkeypatch, base, CHANGES)
+    with pytest.raises(SystemExit):
+        dl.run(ns(review_only=True, base="HEAD", after=full["run_dir"]))
+    assert "другая база" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        dl.run(ns(skip_impl=True, base=base, after=full["run_dir"]))
+    assert "только для --review-only" in capsys.readouterr().err
+    time.sleep(1.1)
+    assert dl.run(ns(review_only=True, base=base, after=full["run_dir"])) == dl.EXIT_OPEN  # дерево то же
+    assert "не менялось" in result_of(dl)["reason"]
+
+
+def test_result_and_ledger_carry_metrics_and_stats_prints_them(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: APPROVE)
+    assert dl.run(ns(scope=["a.txt"])) == dl.EXIT_PASS
+    r = result_of(dl)
+    assert r["timings"]["total"] >= r["timings"]["checks"] >= 0 and r["diff_bytes"] > 0
+    assert r["head"] == sh(repo, "git", "rev-parse", "HEAD").strip() and r["args"]["scope"] == ["a.txt"]
+    row = json.loads((dl.RUNS / "ledger.jsonl").read_text())
+    assert row["timings"] == r["timings"] and row["review_only"] is False and row["executor"]["full_checks"] == 0
+    with open(dl.RUNS / "ledger.jsonl", "a") as f:  # строка старой версии и остановка
+        f.write(json.dumps({"ts": "2026-01-01T00:00:00", "task": "t", "status": "SAFETY", "cost_usd": 0.25,
+                            "reason": "правки вне разрешённой области: x"}) + "\n")
+    dl.stats(types.SimpleNamespace(since=None))
+    out = capsys.readouterr().out
+    assert "запусков: 2 (PASS 1, SAFETY 1)" in out and "$0.75" in out and "проверки" in out
+    assert "1 × SAFETY: правки вне разрешённой области: x" in out
+
+
+def test_finding_text(dl):
+    review = ("Обзор.\n\n**F1 (major) — `a.rs:1`: дыра.**\nДоказательство F2 рядом.\n\n### F2 · nit · `b.rs`\nмелочь\n"
+              "\nCOVERAGE: full\nNONBLOCKING: F2\nVERDICT: CHANGES_REQUESTED")
+    assert dl.finding_text(review, "F1") == "**F1 (major) — `a.rs:1`: дыра.**\nДоказательство F2 рядом."
+    assert dl.finding_text(review, "F2") == "### F2 · nit · `b.rs`\nмелочь"
+    assert dl.finding_text(review, "F9") == ""
+
+
+def test_leftovers_prints_text_and_executor_answer(dl, repo, monkeypatch, capsys):
+    review = "**F1 (major) — a.txt: дыра**\n\n**F2 (nit) — a.txt: имя**\nпереименовать\n\nCOVERAGE: full\n" \
+             "NONBLOCKING: F2\nVERDICT: CHANGES_REQUESTED"
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / "a.txt").write_text("b\n")
+        return "s", "FINDING F1: FIXED — a.txt\nFINDING F2: REJECTED — имя по соглашению проекта"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: review if tag == "review-1" else VAL_PASS)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    dl.leftovers(types.SimpleNamespace(runs=[], since=None))
+    out = capsys.readouterr().out
+    assert "**F2 (nit) — a.txt: имя**\nпереименовать" in out and "дыра" not in out
+    assert "Ответ исполнителя: REJECTED — имя по соглашению проекта" in out
+    dl.leftovers(types.SimpleNamespace(runs=[], since="2999-01-01T00:00:00"))
+    assert "оставшихся находок нет" in capsys.readouterr().out

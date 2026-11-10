@@ -13,7 +13,13 @@
     llm-loop commit [RUN] -m "..."     закоммитить результат PASS-запуска (только его файлы)
     llm-loop commit [RUN] -m "..." --accept-open --reason "..."
                                        закоммитить OPEN-запуск по решению арбитра (причина — в result.json)
+    llm-loop run --continue RUN [--note "..."]
+                                       продолжить прерванный или остановленный запуск в той же сессии opencode
+    llm-loop run --review-only --base REF --after RUN
+                                       повторный гейт: закрытие находок прошлого гейта и только новые изменения
     llm-loop spent [--since ISO]       сколько потрачено на ревью/валидацию (по ledger)
+    llm-loop stats [--since ISO]       на что ушло время: статусы, шаги, причины остановок (по ledger)
+    llm-loop leftovers [--since ISO]   находки, оставшиеся после PASS, текстом — для следующих заданий и PR
 
 Один запуск = одна сессия opencode: ответ на ревью идёт в тот же контекст, где писался код.
 Результаты каждого шага лежат в .llm-loop/<время>/, итог — в result.json.
@@ -32,12 +38,15 @@ gh, правка защищённых путей, инструменты все�
 Настройки: значения по умолчанию < .llm-loop.toml < переменные LLM_LOOP_<КЛЮЧ> (для скалярных ключей).
 """
 import argparse
+import collections
+import contextlib
 import fnmatch
 import hashlib
 import json
 import os
 import re
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -60,6 +69,7 @@ DEFAULTS = {
     "turn_timeout": 3000,                           # секунд на один ход opencode
     "claude_timeout": 1200,                         # секунд на ревью/валидацию
     "check_timeout": 1800,                          # секунд на проверки проекта
+    "check_fix_turns": 2,                           # ходов исполнителя на красные проверки (без вызова Claude)
     "shared_service": False,
     "impl_rules": [],                               # дополнительные правила в промпт исполнителя
     # Исполнитель не должен менять это без явного --unlock. Совпадение по пути от корня или по имени файла.
@@ -86,6 +96,10 @@ KEEP_OUT = ["__pycache__", ".pytest_cache"]  # при хешировании з�
 TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 SILENCE_LOG = 300  # секунд без событий opencode, после которых лог отмечает тишину
 BACKGROUND_MARK = "Command moved to the background"  # ответ opencode на shell в фоне
+# Файлы, которые пишет сама сессия Claude Code (оркестратор) во время запуска: ScheduleWakeup и cron кладут
+# замок в .claude. На tasklerq такой замок дал SAFETY «на исполнителя» и 8 часов ожидания человека.
+ORCHESTRATOR_FILES = (".claude/scheduled_tasks.lock",)
+RETRY_PAUSE = 15  # секунд перед повтором хода после сбоя связи с моделью
 TURN_MARK = "LLM_LOOP_TURN"  # метка в окружении процессов хода: по ней находим и убиваем отсоединённые shell
 
 # Ревьюер читает, но не пишет и не собирает: сборка и тесты — шаг проверки.
@@ -102,8 +116,8 @@ IMPL_PROMPT = """{task}
   Если без этой правки задачу не решить, оставь её и напиши в отчёте «нужно решение: …».
 - Не запускай команды в фоне (background): ход закончится, не дождавшись их, и результата ты не увидишь.
   Долгие команды запускай в переднем плане с достаточным timeout.
-- Во время работы гоняй точечные тесты по затронутому. Полные проверки (`{check_cmd}`) — не больше одного
-  раза, в конце: после твоего хода конвейер всё равно прогонит их сам.
+- Во время работы гоняй точечные тесты по затронутому. Полные проверки (`{check_cmd}`) не запускай:
+  сразу после твоего хода конвейер прогонит их сам и, если они красные, вернёт тебе лог на исправление.
 {rules}- В конце дай отчёт: что изменено (файлы), какие команды запускал и с каким результатом, что осталось недоделанным.
 """
 
@@ -118,6 +132,28 @@ FINDINGS_NUDGE = """В твоём ответе нет итогового спи�
 `FINDING F1: FIXED — файл`
 `FINDING F2: REJECTED — причина и доказательство`
 `FINDING F3: CLARIFY — вопрос, без ответа на который нельзя решить`
+"""
+
+CHECK_FIX_PROMPT = """Проверки проекта (`{check_cmd}`) после твоих правок красные, код возврата {rc}.
+Полный лог: {log}. Его хвост:
+
+{tail}
+
+Найди причину и исправь её. Тесты под результат не подгоняй, не отключай и не ослабляй; если упавшее
+с твоей задачей не связано (сбой окружения, нестабильный тест), ничего не правь и напиши «нужно решение: …».
+Полные проверки сам не запускай — после хода конвейер прогонит их снова; точечные по затронутому можно.
+Команды — в переднем плане. В конце коротко: в чём была причина и что изменено (файлы).
+"""
+
+RETRY_NUDGE = """Предыдущий ход оборвался из-за сбоя связи с моделью, твои правки остались в рабочем дереве.
+Продолжи задачу с того места, где остановился (сверься с `git status` и `git diff`), и закончи отчётом
+в том формате, который требовался.
+"""
+
+CONTINUE_HEAD = """Это продолжение остановленного запуска: задача та же, твои прежние правки остались в рабочем дереве.
+Сначала посмотри `git status` и `git diff`, сверь с задачей и доделай недостающее; сделанное не переписывай.
+Прошлый запуск остановился так: {why}
+
 """
 
 REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи skill `{review_skill}` через Skill tool и следуй ему.
@@ -152,7 +188,8 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 RESPOND_PROMPT = """Ниже независимое ревью твоей работы. Загрузи skill `{respond_skill}` и следуй ему:
 проверь каждую находку по коду, классифицируй (valid / partially valid / invalid / needs clarification),
 исправляй только валидные, невалидные отклоняй с доказательством. Без «отличное замечание» без правки за ним.
-Не делай commit / push, команды не запускай в фоне. После правок прогони точечные проверки по затронутому.
+Не делай commit / push, команды не запускай в фоне. После правок прогони точечные проверки по затронутому;
+полные проверки проекта конвейер прогонит сам и вернёт лог, если они красные.
 Закончи списком, по строке на каждую находку, строго в формате:
 `FINDING F1: FIXED — файл`
 `FINDING F2: REJECTED — причина и доказательство`
@@ -168,6 +205,20 @@ BRANCH_SCOPE = """diff ветки относительно {base}. Коммит�
 просмотри diff целиком и отдельно проверь то, что видно только в сумме — стыки пунктов, противоречия
 между ними, дублирование. Коммиты:
 {log}"""
+
+GATE_DELTA = """повторный гейт ветки: в этом файле только изменения после прошлого гейта ({prev}).
+Остальная часть ветки уже просмотрена прошлым гейтом; полный diff относительно {base} лежит в {full} —
+целиком его заново не читай. Сделай три вещи:
+1. По каждой находке прошлого ревью (ниже) проверь по коду, закрыта ли она; незакрытые повтори как находки.
+2. Просмотри изменения после прошлого гейта целиком, как обычное ревью.
+3. Проверь стыки: как эти изменения сочетаются с остальной веткой — читай окружающий код и нужные места
+   полного diff.
+Строка COVERAGE относится к изменениям после прошлого гейта.
+Коммиты после прошлого гейта:
+{log}
+
+Прошлое ревью (вердикт {verdict}):
+{review}"""
 
 VALIDATE_PROMPT = """Ты независимый валидатор. Загрузи skill `{review_skill}` через Skill tool.
 
@@ -199,6 +250,14 @@ class Stop(Exception):
     def __init__(self, code, reason):
         super().__init__(reason)
         self.code, self.reason = code, reason
+
+
+class Transient(Stop):
+    """Сбой связи с моделью посреди хода (событие error в потоке opencode). Сессия цела: ход можно продолжить."""
+
+    def __init__(self, reason, sid):
+        super().__init__(EXIT_INFRA, reason)
+        self.sid = sid
 
 
 class Interrupted(KeyboardInterrupt):
@@ -313,13 +372,14 @@ def apply_config(cfg, discover_mcp=True):
     """Раскладывает настройки по глобальным переменным (их же подменяют тесты). discover_mcp — читать ли
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
-    global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, SHARED_SERVICE, IMPL_RULES
+    global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
     REVIEW_SKILL, RESPOND_SKILL = cfg["review_skill"], cfg["respond_skill"]
     TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT = cfg["turn_timeout"], cfg["claude_timeout"], cfg["check_timeout"]
+    CHECK_FIX_TURNS = cfg["check_fix_turns"]
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
@@ -365,7 +425,8 @@ apply_config(DEFAULTS, discover_mcp=False)
 def fresh_run():
     return {"cost_usd": 0.0, "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
             "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False,
-            "background": []}
+            "background": [], "started": time.monotonic(), "timings": {}, "check_fixes": 0, "retries": 0,
+            "diff_bytes": 0, "executor": {"shell_s": 0.0, "full_checks": 0, "full_checks_s": 0.0}}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -374,6 +435,23 @@ RUN = fresh_run()
 
 def log(msg):
     print(f"[llm-loop {time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def timed(kind):
+    """Копит длительность шага в RUN["timings"][kind] — из неё result.json и `llm-loop stats`."""
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        RUN["timings"][kind] = round(RUN["timings"].get(kind, 0) + time.monotonic() - start, 1)
+
+
+def is_full_check(command):
+    """Shell-команда исполнителя — полный прогон check_cmd или его части (`make lint` из `make lint && make test`).
+    Точечный запуск (`cargo test --test x` при check_cmd `cargo test`) не считается: после части — конец или |;&>."""
+    parts = {CHECK_CMD.strip(), *(p.strip() for p in CHECK_CMD.split("&&"))} - {""}
+    return any(re.search(r"(?:^|[\s;&|(])" + re.escape(p) + r"\s*(?:$|[|;&>)]|2>)", command) for p in parts)
 
 
 def git(*args, env=None):
@@ -501,6 +579,8 @@ def protected_state(skip=None):
             key = str(p.relative_to(ROOT))
         except ValueError:
             key = str(p)
+        if key in ORCHESTRATOR_FILES:
+            continue
         state[key] = hashlib.sha256(p.read_bytes()).hexdigest()
     return state
 
@@ -512,7 +592,8 @@ def check_guards(head, before, out_dir):
     after = protected_state(skip=out_dir)
     touched = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
     if touched:
-        raise Stop(EXIT_SAFETY, "исполнитель изменил защищённые пути: " + ", ".join(touched[:10]))
+        # Кто именно — отсюда не видно: это мог быть и параллельный процесс (сессия оркестратора, человек).
+        raise Stop(EXIT_SAFETY, "во время хода исполнителя изменены защищённые пути: " + ", ".join(touched[:10]))
 
 
 def kill_group(proc):
@@ -574,7 +655,7 @@ def started_background(part):
 
 def opencode(prompt, out_dir, tag, model, session=None, title=None):
     """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl."""
-    mark = uuid.uuid4().hex
+    mark, started = uuid.uuid4().hex, time.monotonic()
     cmd, env = ["opencode", "run"], {**os.environ, TURN_MARK: mark}
     if not SHARED_SERVICE:
         cmd.append("--standalone")
@@ -586,8 +667,10 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
         cmd += ["--title", title]
     cmd.append(prompt)
 
-    texts, seen, timed_out, finished = {}, set(), [], False
+    texts, seen, timed_out, finished, kept = {}, set(), [], False, False
+    shells = {}  # id вызова → (команда, секунды): события одного вызова повторяются, берём последнее
     sid = session
+    kind = "fix" if "-fix" in tag else tag.split("-")[0]
     with open(out_dir / f"{tag}.jsonl", "w") as raw:
         # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
@@ -624,7 +707,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                     kill_group(proc)
                     proc.wait()
                     err = ev.get("error")
-                    raise Stop(EXIT_INFRA, f"opencode: {err.get('message', err) if isinstance(err, dict) else err}")
+                    kept = True  # сессию не удаляем: turn() продолжит в ней ход или удалит её сам
+                    raise Transient(f"opencode: {err.get('message', err) if isinstance(err, dict) else err}", sid)
                 if part.get("type") == "text":
                     texts[part.get("messageID")] = part.get("text", "")
                 elif part.get("type") == "tool":
@@ -633,6 +717,11 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                         log(tool_line(part))
                     if started_background(part) and tag not in RUN["background"]:
                         RUN["background"].append(tag)
+                    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                    span = state.get("time") if isinstance(state.get("time"), dict) else {}
+                    inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+                    if part.get("tool") in ("shell", "bash") and span.get("start") and span.get("end"):
+                        shells[part.get("id")] = (str(inp.get("command", "")), (span["end"] - span["start"]) / 1000)
             proc.wait()
             finished = not timed_out and proc.returncode == 0
         finally:
@@ -641,8 +730,15 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
             kill_group(proc)
             proc.wait()
             kill_marked(mark)
-            if not finished and sid:
+            if not finished and sid and not kept:
                 retire_session(sid, out_dir, tag)
+            RUN["timings"][kind] = round(RUN["timings"].get(kind, 0) + time.monotonic() - started, 1)
+            ex = RUN["executor"]
+            for command, sec in shells.values():
+                ex["shell_s"] = round(ex["shell_s"] + sec, 1)
+                if is_full_check(command):
+                    ex["full_checks"] += 1
+                    ex["full_checks_s"] = round(ex["full_checks_s"] + sec, 1)
     if timed_out:
         raise Stop(EXIT_INFRA, f"opencode: ход не уложился в {TURN_TIMEOUT} с (turn_timeout), процесс убит")
     if proc.returncode != 0:  # ранний текст («сейчас внесу правки») — не отчёт, если процесс упал позже
@@ -656,13 +752,36 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
     """Ход исполнителя под охраной: --auto одобряет всё, что явно не запрещено, поэтому «без commit» и
     «не трогать защищённое» держим проверкой после хода, а не доверием к промпту."""
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+
+    def attempt(prompt, tag, session, title=None):
+        try:
+            return opencode(prompt, out_dir, tag, model, session=session, title=title)
+        except Transient as e:
+            # Обрыв потока провайдера («stream ended without finish_reason») — не повод терять ход и контекст:
+            # один повтор в той же сессии. Сессии ещё нет (сбой до первого события) — тот же промпт заново.
+            again = e.sid or session
+            log(f"  {e.reason}; повтор хода через {RETRY_PAUSE} с" + (" в той же сессии" if again else ""))
+            RUN["retries"] += 1
+            try:
+                time.sleep(RETRY_PAUSE)
+                return opencode(RETRY_NUDGE if again else prompt, out_dir, f"{tag}-retry", model, session=again,
+                                title=None if again else title)
+            except Transient as e2:
+                if e2.sid:
+                    retire_session(e2.sid, out_dir, f"{tag}-retry")
+                raise
+            except KeyboardInterrupt:  # прервали в паузе перед повтором: оборванную сессию никто не удалил
+                if e.sid and not (out_dir / f"{tag}-retry.jsonl").exists():
+                    retire_session(e.sid, out_dir, tag)
+                raise
+
     try:
-        sid, text = opencode(prompt, out_dir, tag, model, session=session, title=title)
+        sid, text = attempt(prompt, tag, session, title)
         if tag in RUN["background"]:
             # В opencode run ход кончается, когда модель перестала звать инструменты, даже если она «ждёт»
             # фоновую команду: её текст — не отчёт («дождусь make test…»). Один дополнительный ход в той же сессии.
             log(f"  opencode: ход {tag} закончился с командами в фоне, прошу довести в переднем плане")
-            sid, text = opencode(BACKGROUND_NUDGE, out_dir, f"{tag}-bg", model, session=sid)
+            sid, text = attempt(BACKGROUND_NUDGE, f"{tag}-bg", sid)
         return sid, text
     finally:
         check_guards(head, before, out_dir)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
@@ -677,8 +796,9 @@ def claude(prompt, out_dir, tag):
            "--max-budget-usd", REVIEW_BUDGET_USD,
            f"--allowedTools={REVIEWER_TOOLS}", f"--disallowedTools={REVIEWER_DENY}"]
     try:
-        res = subprocess.run(cmd, cwd=ROOT, input=prompt, capture_output=True, text=True,
-                             timeout=CLAUDE_TIMEOUT)
+        with timed(tag.split("-")[0]):
+            res = subprocess.run(cmd, cwd=ROOT, input=prompt, capture_output=True, text=True,
+                                 timeout=CLAUDE_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise Stop(EXIT_INFRA, f"claude: {tag} не уложился в {CLAUDE_TIMEOUT} с (claude_timeout)")
     (out_dir / f"{tag}.raw.json").write_text(res.stdout)
@@ -695,7 +815,7 @@ def claude(prompt, out_dir, tag):
 
 def checks(out_dir, tag):
     log(f"проверки: {CHECK_CMD}")
-    with open(out_dir / f"{tag}.log", "w") as f:
+    with timed("checks"), open(out_dir / f"{tag}.log", "w") as f:
         # Своя группа процессов: по таймауту убиваем и потомков sh (cargo, make), а не только саму оболочку.
         proc = subprocess.Popen(CHECK_CMD, shell=True, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=f,
                                 stderr=subprocess.STDOUT, start_new_session=True)
@@ -712,6 +832,33 @@ def checks(out_dir, tag):
     RUN["checks_rc"] = rc
     tail = "\n".join((out_dir / f"{tag}.log").read_text().splitlines()[-80:])
     return rc, tail
+
+
+def green_checks(args, base, out_dir, tag, session, model):
+    """Проверки и, пока они красные, ходы исполнителя с их логом в той же сессии — без вызова Claude.
+    Идут до ревью: ревьюер смотрит уже зелёное дерево, а исполнителю незачем гонять полные проверки самому
+    (на tasklerq это 7 ч из 19 ч его ходов, и конвейер потом повторял их ещё раз).
+    Возвращает (rc, хвост лога, сессия, отчёты исполнителя об исправлениях)."""
+    notes, name = [], tag
+    for k in range(0 if args.review_only else CHECK_FIX_TURNS, -1, -1):
+        before = snapshot_tree()
+        rc, tail = checks(out_dir, name)
+        if rc == 0:
+            # Зелёные проверки не должны менять дерево: иначе ревью и коммит получат не то, что проверено.
+            stray = changed_files(before, snapshot_tree())
+            if stray:
+                raise Stop(EXIT_SAFETY, "проверки изменили дерево: " + ", ".join(stray[:10]))
+        if rc == 0 or k == 0:
+            break
+        n = len(notes) + 1
+        log(f"проверки красные (код {rc}): ход исправления {n}/{CHECK_FIX_TURNS} в opencode ({model})")
+        RUN["check_fixes"] += 1
+        prompt = CHECK_FIX_PROMPT.format(check_cmd=CHECK_CMD, rc=rc, tail=tail, log=out_dir / f"{name}.log")
+        name = f"{tag}-fix{n}"
+        session, text = turn(prompt, out_dir, name, model, session=session, title="llm-loop: проверки")
+        notes.append(write(out_dir, f"{name}.md", text))
+        check_scope(base, args)
+    return rc, tail, session, notes
 
 
 def write(out_dir, name, text):
@@ -737,6 +884,12 @@ def finish(out_dir, task, code, reason):
         "responses": RUN["responses"], "checks_rc": RUN["checks_rc"], "allow_dirty": RUN["allow_dirty"],
         "review_only": RUN["review_only"], "background_turns": RUN["background"],
         "base_tree": RUN.get("base_tree"), "tree": tree, "files": files,
+        # head и args — чтобы --continue повторил запуск с той же базой, областью и снятыми запретами.
+        "head": RUN.get("head"), "args": RUN.get("args"), "continued_from": RUN.get("continued_from"),
+        "after": RUN.get("after"),
+        "timings": {**RUN["timings"], "total": round(time.monotonic() - RUN["started"], 1)},
+        "executor": RUN["executor"], "check_fixes": RUN["check_fixes"], "retries": RUN["retries"],
+        "diff_bytes": RUN["diff_bytes"],
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
@@ -747,7 +900,9 @@ def finish(out_dir, task, code, reason):
     RUNS.mkdir(exist_ok=True)
     with open(RUNS / "ledger.jsonl", "a") as f:
         f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
-                                                     "session", "run_dir")}, ensure_ascii=False) + "\n")
+                                                     "session", "run_dir", "review_only", "timings", "executor",
+                                                     "check_fixes", "retries", "diff_bytes")},
+                           ensure_ascii=False) + "\n")
     print(summary)
     return code
 
@@ -765,7 +920,21 @@ def run(args):
         usage("каталог .llm-loop/ не в .gitignore: артефакты попадут в diff ревью (llm-loop init добавит)")
     if args.file and not Path(args.file).is_file():
         usage(f"нет файла задачи: {args.file}")
-    task = Path(args.file).read_text() if args.file else args.task
+    if args.note and not args.cont:
+        usage("--note — пояснение к --continue")
+    prev_dir = prev = None
+    if args.cont:
+        prev_dir, prev = continue_source(args)
+        # Область и снятые запреты прежнего запуска остаются в силе; новые добавляются к ним.
+        args.scope = list(dict.fromkeys(prev["args"].get("scope", []) + args.scope))
+        args.unlock = list(dict.fromkeys(prev["args"].get("unlock", []) + args.unlock))
+        task = (prev_dir / "task.md").read_text()
+        if args.note:
+            task = f"{task.rstrip()}\n\n## Пояснение к продолжению\n\n{args.note}\n"
+    elif args.after:
+        prev_dir, prev = gate_source(args)
+    if not args.cont:
+        task = Path(args.file).read_text() if args.file else args.task
     if not task and not args.skip_impl:
         usage("нужна задача: текстом или -f файл")
     if not task:
@@ -783,10 +952,11 @@ def run(args):
             out_dir = RUNS / f"{stamp}-{n}"
     write(out_dir, "task.md", task)
     RUN.clear()
-    RUN.update(fresh_run(), review_only=bool(args.review_only))
+    RUN.update(fresh_run(), review_only=bool(args.review_only), head=git("rev-parse", "HEAD").strip(),
+               args={"scope": args.scope, "unlock": args.unlock, "base": args.base, "rounds": args.rounds})
     old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        return pipeline(args, task, out_dir)
+        return pipeline(args, task, out_dir, prev_dir, prev)
     except Stop as e:
         return finish(out_dir, task, e.code, e.reason)
     except Interrupted as e:
@@ -801,12 +971,93 @@ def run(args):
             signal.signal(s, handler)
 
 
-def pipeline(args, task, out_dir):
+def read_result(run):
+    """result.json запуска по пути к его каталогу (для --continue и --after); нет или чужой — ошибка вызова."""
+    out_dir = Path(run).resolve()
+    try:
+        result = json.loads((out_dir / "result.json").read_text())
+    except (OSError, ValueError):
+        usage(f"{run}: нет result.json — это не каталог запуска")
+    if result.get("run_dir") != str(out_dir):
+        usage(f"{run}: result.json не принадлежит этому каталогу запуска")
+    return out_dir, result
+
+
+def tree_exists(tree):
+    return bool(tree) and subprocess.run(["git", "cat-file", "-e", f"{tree}^{{tree}}"], cwd=ROOT,
+                                         stderr=subprocess.DEVNULL).returncode == 0
+
+
+def continue_source(args):
+    """Проверки --continue до создания каталога запуска. Возвращает (каталог, result.json) прежнего запуска."""
+    if args.task or args.file or args.skip_impl or args.review_only or args.base or args.after:
+        usage("--continue берёт задачу и базу из прежнего запуска: без текста задачи, -f, --base, --skip-impl, "
+              "--review-only и --after (пояснение — через --note)")
+    out_dir, prev = read_result(args.cont)
+    if prev.get("review_only"):
+        usage("--continue не для финального гейта: гейт просто запускается заново")
+    if prev["status"] == "PASS" or prev.get("commit"):
+        usage(f"запуск {out_dir.name} уже {'закоммичен' if prev.get('commit') else 'PASS'}: продолжать нечего")
+    if not prev.get("head") or not isinstance(prev.get("args"), dict):
+        usage(f"запуск {out_dir.name} сделан старой версией llm-loop (нет head и args): повторите обычным запуском "
+              "с --allow-dirty --base HEAD")
+    if git("rev-parse", "HEAD").strip() != prev["head"]:
+        usage(f"HEAD сдвинулся после запуска {out_dir.name}: его база уже не описывает пункт; "
+              "обычный запуск с --allow-dirty --base HEAD")
+    if not tree_exists(prev.get("base_tree")):
+        usage(f"база запуска {out_dir.name} не найдена в git (дерево {prev.get('base_tree')})")
+    return out_dir, prev
+
+
+def gate_source(args):
+    """Проверки --after до создания каталога запуска. Возвращает (каталог, result.json) прошлого гейта."""
+    if not args.review_only:
+        usage("--after только для --review-only: это повторный гейт после прошлого")
+    out_dir, prev = read_result(args.after)
+    if not prev.get("review_only"):
+        usage(f"запуск {out_dir.name} — не финальный гейт")
+    try:
+        same_base = git("rev-parse", f"{args.base}^{{tree}}").strip() == prev.get("base_tree")
+    except subprocess.CalledProcessError:
+        usage(f"--base {args.base}: нет такого коммита")
+    if not same_base:
+        usage(f"у гейта {out_dir.name} другая база: повторный гейт продолжает ту же ветку от того же --base")
+    verdicts = prev.get("verdicts") or [{}]
+    if verdicts[0].get("coverage") != "full" or not (out_dir / "review-1.md").is_file():
+        usage(f"гейт {out_dir.name} просмотрел diff не целиком или остался без ревью: от него нельзя считать "
+              "только новые изменения, нужен полный гейт")
+    if not tree_exists(prev.get("tree")):
+        usage(f"дерево гейта {out_dir.name} не найдено в git")
+    return out_dir, prev
+
+
+def restore_session(prev_dir, prev):
+    """Сессия opencode для --continue. Прерванный ход свою сессию сохранил в файл и удалил (retire_session):
+    импортируем её обратно. Не вышло — None: ход начнётся в новой сессии, с полным заданием."""
+    saved = sorted(prev_dir.glob("*.session.json"), key=lambda f: f.stat().st_mtime)
+    if not saved:
+        return prev.get("session")  # ход закончился нормально (SAFETY, OPEN): сессия на месте
+    cmd = ["opencode", "session", "import", str(saved[-1])] + ([] if SHARED_SERVICE else ["--standalone"])
+    try:
+        out = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+                             check=True).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"  opencode: не удалось импортировать сессию из {saved[-1].name} ({type(e).__name__}), начну новую")
+        return None
+    found = re.findall(r"\bses_\w+", out)
+    return found[-1] if found else prev.get("session")
+
+
+def pipeline(args, task, out_dir, prev_dir=None, prev=None):
+    """prev_dir/prev — прежний запуск: продолжаемый (--continue) или прошлый гейт (--after)."""
+    cont = prev if args.cont else None
     dirty = git("status", "--porcelain").strip()
     if dirty and args.review_only:
         raise Stop(EXIT_SAFETY, "финальный гейт на незакоммиченном дереве: закоммитьте пункты до гейта, "
                                 "иначе ревью и PR разойдутся:\n" + dirty[:600])
-    if dirty and not args.skip_impl:
+    if cont:
+        RUN["allow_dirty"], RUN["continued_from"] = True, prev_dir.name
+    elif dirty and not args.skip_impl:
         if not args.allow_dirty:
             raise Stop(EXIT_SAFETY, "рабочее дерево не чистое, закоммитьте/уберите правки "
                                     "или --allow-dirty --base HEAD:\n" + dirty[:600])
@@ -815,7 +1066,9 @@ def pipeline(args, task, out_dir):
                                     "пункт, включая прежние правки в дереве)")
         RUN["allow_dirty"] = True
 
-    base = git("rev-parse", f"{args.base}^{{tree}}").strip() if args.base else snapshot_tree()
+    # У продолжения база — прежняя: ревью, --scope и коммит охватывают пункт целиком, а не только доделку.
+    base = (cont["base_tree"] if cont else git("rev-parse", f"{args.base}^{{tree}}").strip() if args.base
+            else snapshot_tree())
     RUN["base_tree"] = base
     session, report = None, "(исполнитель отчёта не давал)"
     skills = dict(review_skill=REVIEW_SKILL, respond_skill=RESPOND_SKILL)
@@ -823,11 +1076,17 @@ def pipeline(args, task, out_dir):
     global EXECUTOR_CONFIG
     EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN, args.unlock)
     if not args.skip_impl:
+        prompt_task = task
+        if cont:
+            session = restore_session(prev_dir, prev)
+            prompt_task = CONTINUE_HEAD.format(why=f"{prev['status']} — {prev['reason']}") + task
+            log(f"продолжение запуска {prev_dir.name}" + (f" в сессии {session}" if session else " в новой сессии"))
         log(f"реализация в opencode ({IMPL_MODEL})")
         rules = "".join(f"- {r}\n" for r in IMPL_RULES)
-        session, report = turn(IMPL_PROMPT.format(task=task, rules=rules, limits=limits_text(args),
+        session, report = turn(IMPL_PROMPT.format(task=prompt_task, rules=rules, limits=limits_text(args),
                                                   check_cmd=CHECK_CMD),
-                               out_dir, "impl", IMPL_MODEL, title="llm-loop: " + task.strip().splitlines()[0][:60])
+                               out_dir, "impl", IMPL_MODEL, session=session,
+                               title="llm-loop: " + task.strip().splitlines()[0][:60])
         write(out_dir, "impl.md", report)
         log(f"сессия opencode: {session}")
         check_scope(base, args)
@@ -837,16 +1096,46 @@ def pipeline(args, task, out_dir):
         patch = git("diff", "--no-color", base, cur)
         if not patch.strip():
             raise Stop(EXIT_OPEN, "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)")
-        RUN["reviewed_tree"] = cur
+        RUN["reviewed_tree"], RUN["diff_bytes"] = cur, len(patch.encode())
         (out_dir / f"{tag}.patch").write_text(patch)
         return out_dir / f"{tag}.patch"
 
+    def fixed(notes):  # ревьюеру и валидатору — что исполнитель менял уже после своего отчёта
+        return "".join(f"\n\nИсправление красных проверок, ход {i}:\n{n}" for i, n in enumerate(notes, 1))
+
+    if not changed_files(base, snapshot_tree()):  # до проверок: пустой diff не стоит их минут
+        raise Stop(EXIT_OPEN, "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)")
+    # Проверки — до ревью. Красные исполнитель чинит в той же сессии (в гейте правок нет: там только прогон).
+    rc, tail, session, notes = green_checks(args, base, out_dir, "checks-0", session, IMPL_MODEL)
+    report += fixed(notes)
+    if rc != 0 and not args.review_only:
+        RUN["open_findings"] = ["проверки красные"]
+        raise Stop(EXIT_OPEN, f"проверки красные (код {rc}) после ходов исправления: {len(notes)}; "
+                              f"ревью не запускалось, см. checks-0*.log; нужен человек")
+
     log(f"ревью ({REVIEW_MODEL})")
     patch = diff("diff-0")
-    stat = git("diff", "--stat=120", base, RUN["reviewed_tree"]).rstrip()
-    scope = (BRANCH_SCOPE.format(base=args.base, log=git("log", "--oneline", f"{args.base}..HEAD").rstrip()
-                                 or "(нет коммитов, только рабочее дерево)")
-             if args.review_only else TASK_SCOPE)
+    stat_from = base
+    if args.review_only and args.after:
+        # Повторный гейт: прошлое ревью и только то, что изменилось после него. Весь diff ветки заново не читается —
+        # на tasklerq пять гейтов подряд по 470–600 КБ каждый раз находили новое в уже просмотренном.
+        delta = git("diff", "--no-color", prev["tree"], RUN["reviewed_tree"])
+        if not delta.strip():
+            raise Stop(EXIT_OPEN, f"после гейта {prev_dir.name} дерево не менялось: повторять нечего")
+        full, patch, stat_from = patch, out_dir / "delta-0.patch", prev["tree"]
+        patch.write_text(delta)
+        RUN["after"] = prev_dir.name
+        commits = (git("log", "--oneline", f"{prev['head']}..HEAD").rstrip() if prev.get("head") else "") \
+            or "(нет данных)"
+        scope = GATE_DELTA.format(prev=prev_dir.name, base=args.base, full=full, log=commits,
+                                  verdict=(prev.get("verdicts") or [{}])[0].get("verdict"),
+                                  review=(prev_dir / "review-1.md").read_text())
+    elif args.review_only:
+        scope = BRANCH_SCOPE.format(base=args.base, log=git("log", "--oneline", f"{args.base}..HEAD").rstrip()
+                                    or "(нет коммитов, только рабочее дерево)")
+    else:
+        scope = TASK_SCOPE
+    stat = git("diff", "--stat=120", stat_from, RUN["reviewed_tree"]).rstrip()
     review = write(out_dir, "review-1.md", claude(
         REVIEW_PROMPT.format(task=task, report=report, diff=patch, scope=scope, stat=stat, **skills),
         out_dir, "review-1"))
@@ -860,20 +1149,13 @@ def pipeline(args, task, out_dir):
                    f"{last_verdict(review)}: см. review-1.md; нужен человек")
 
     approved = last_verdict(review) == "APPROVE" and not gap
-    passed, reason = False, ""
-    if approved or args.review_only:
-        # В --review-only проверки нужны и при CHANGES_REQUESTED: гейт обещает полный прогон проверок.
-        rc, tail = checks(out_dir, "checks-0")
-        passed = approved and rc == 0
-        if passed:
-            reason = "ревью APPROVE, проверки зелёные"
-        elif approved:
-            review = f"Проверки проекта красные (код {rc}), хвост лога:\n{tail}"
-        if args.review_only and not passed:
-            RUN["open_findings"] = ["см. review-1.md"]
-            raise Stop(EXIT_OPEN, f"{not_covered}; проверки rc={rc}" if gap else
-                       f"ревью {'APPROVE' if approved else last_verdict(review)}, "
-                       f"проверки rc={rc}: см. review-1.md, checks-0.log")
+    passed = approved and rc == 0
+    reason = "ревью APPROVE, проверки зелёные" if passed else ""
+    if args.review_only and not passed:
+        RUN["open_findings"] = ["см. review-1.md"]
+        raise Stop(EXIT_OPEN, f"{not_covered}; проверки rc={rc}" if gap else
+                   f"ревью {'APPROVE' if approved else last_verdict(review)}, "
+                   f"проверки rc={rc}: см. review-1.md, checks-0.log")
     if gap:
         RUN["open_findings"] = ["см. review-1.md"]
         raise Stop(EXIT_OPEN, not_covered)
@@ -896,7 +1178,8 @@ def pipeline(args, task, out_dir):
         RUN["responses"].append({"round": rnd, "findings": parse_responses(report)})
         check_scope(base, args)
 
-        rc, tail = checks(out_dir, f"checks-{rnd}")
+        rc, tail, session, notes = green_checks(args, base, out_dir, f"checks-{rnd}", session, model)
+        report += fixed(notes)
         log(f"валидация ({REVIEW_MODEL})")
         val = write(out_dir, f"validate-{rnd}.md", claude(
             VALIDATE_PROMPT.format(review=review, report=report, diff=diff(f"diff-{rnd}"), check_cmd=CHECK_CMD,
@@ -915,14 +1198,14 @@ def pipeline(args, task, out_dir):
                               + (", ".join(RUN["open_findings"]) or "см. последний review/validate")
                               + "; нужен человек")
 
-    # Проверки и сборка не должны были менять дерево после ревью: иначе в коммит уедет не то, что смотрели.
+    # После ревью дерево меняться не должно: иначе в коммит уедет не то, что смотрели.
     stray = changed_files(RUN["reviewed_tree"], snapshot_tree())
     if stray:
-        raise Stop(EXIT_SAFETY, "после ревью дерево изменилось (проверки?): " + ", ".join(stray[:10]))
+        raise Stop(EXIT_SAFETY, "после ревью дерево изменилось: " + ", ".join(stray[:10]))
     # PASS не отбрасывает находки, которые не мешали вердикту: оркестратор вынесет их в PR.
     # Нефатальные id берутся из первого ревью, поэтому вычитаем то, что исполнитель исправил в раунде 1.
-    fixed = {f["id"] for r in RUN["responses"][:1] for f in r["findings"] if f["status"] == "FIXED"}
-    RUN["leftover_findings"] = sorted((set(nonblocking) - fixed) | set(RUN["open_findings"]))
+    fixed_ids = {f["id"] for r in RUN["responses"][:1] for f in r["findings"] if f["status"] == "FIXED"}
+    RUN["leftover_findings"] = sorted((set(nonblocking) - fixed_ids) | set(RUN["open_findings"]))
     RUN["open_findings"] = []
     return finish(out_dir, task, EXIT_PASS, reason)
 
@@ -984,16 +1267,101 @@ def commit(args):
     return 0
 
 
-def spent(args):
-    total, n = 0.0, 0
+def ledger_rows(since=None):
     ledger = RUNS / "ledger.jsonl"
-    for line in ledger.read_text().splitlines() if ledger.exists() else []:
-        row = json.loads(line)
-        if args.since and row.get("ts", "") < args.since:
+    rows = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()] if ledger.exists() else []
+    return [r for r in rows if not since or r.get("ts", "") >= since]
+
+
+def spent(args):
+    rows = ledger_rows(args.since)
+    print(f"запусков: {len(rows)}, потрачено на Claude: ${sum(r.get('cost_usd', 0) for r in rows):.2f}")
+    return 0
+
+
+def stats(args):
+    """На что ушло время: статусы, длительность шагов, проверки внутри ходов, причины остановок."""
+    rows = ledger_rows(args.since)
+    if not rows:
+        print("запусков нет")
+        return 0
+    gates = [r for r in rows if r.get("review_only")]
+
+    def by_status(rs):
+        return ", ".join(f"{k} {v}" for k, v in sorted(collections.Counter(r["status"] for r in rs).items())) or "—"
+
+    print(f"запусков: {len(rows)} ({by_status(rows)}); из них гейтов: {len(gates)} ({by_status(gates)})")
+    print(f"потрачено на Claude: ${sum(r.get('cost_usd', 0) for r in rows):.2f}, "
+          f"из них гейты: ${sum(r.get('cost_usd', 0) for r in gates):.2f}")
+    timed_rows = [r for r in rows if r.get("timings")]
+    if not timed_rows:
+        print("длительностей шагов в ledger нет (запуски старой версии)")
+    else:
+        print(f"время шагов, мин (запусков с данными: {len(timed_rows)}):")
+        names = {"total": "всего", "impl": "ход исполнителя", "fix": "исправление проверок", "checks": "проверки",
+                 "review": "ревью", "respond": "ответ на ревью", "validate": "валидация"}
+        for kind, name in names.items():
+            vals = [r["timings"][kind] / 60 for r in timed_rows if kind in r["timings"]]
+            if vals:
+                print(f"  {name:22} запусков {len(vals):3}  медиана {statistics.median(vals):5.1f}  "
+                      f"сумма {sum(vals) / 60:5.1f} ч")
+        ex = [r.get("executor") or {} for r in timed_rows]
+        print(f"внутри ходов исполнителя: shell {sum(e.get('shell_s', 0) for e in ex) / 3600:.1f} ч, "
+              f"полных прогонов проверок {sum(e.get('full_checks', 0) for e in ex)} "
+              f"({sum(e.get('full_checks_s', 0) for e in ex) / 3600:.1f} ч) "
+              f"в {sum(1 for e in ex if e.get('full_checks'))} запусках")
+        print(f"ходов исправления красных проверок: {sum(r.get('check_fixes', 0) for r in timed_rows)}, "
+              f"повторов после сбоя связи: {sum(r.get('retries', 0) for r in timed_rows)}")
+    stops = collections.Counter((r["status"], re.sub(r"\s+", " ", r.get("reason", ""))[:90])
+                                for r in rows if r["status"] != "PASS")
+    if stops:
+        print("остановки:")
+        for (status, reason), n in stops.most_common():
+            print(f"  {n:3} × {status}: {reason}")
+    return 0
+
+
+def finding_text(text, fid):
+    """Текст находки из ревью: от строки, которая начинается с её id (после разметки), до следующей такой
+    строки или служебной. Формат заголовков у ревьюера плавает (`**F1 (major) — …`, `### F1 · major`)."""
+    out, on = [], False
+    for line in text.splitlines():
+        head = re.match(r"[\s#>*_`\-\[]*(F\d+)\b", line)
+        if head or re.match(r"\W*(COVERAGE|NONBLOCKING|OPEN_FINDINGS|VERDICT)\b", line):
+            if on:
+                break
+            on = bool(head) and head.group(1) == fid
+        if on:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+def leftovers(args):
+    """Находки, пережившие PASS (не мешали вердикту, отклонены, приняты арбитром), — с текстом и ответом
+    исполнителя: оркестратору не нужно перечитывать ревью каждого запуска и вести их список руками."""
+    dirs = [Path(r).resolve() for r in args.runs] or sorted(p.parent for p in RUNS.glob("*/result.json"))
+    shown = 0
+    for out_dir in dirs:
+        try:
+            res = json.loads((out_dir / "result.json").read_text())
+        except (OSError, ValueError):
+            usage(f"{out_dir}: нет result.json — это не каталог запуска")
+        ids = res.get("leftover_findings") or (res.get("accepted_open") or {}).get("open_findings") or []
+        if not ids or (args.since and res.get("ts", "") < args.since and not args.runs):
             continue
-        total += row.get("cost_usd", 0)
-        n += 1
-    print(f"запусков: {n}, потрачено на Claude: ${total:.2f}")
+        answers = {f["id"]: f for r in res.get("responses", []) for f in r["findings"]}
+        # Сначала последняя валидация: в ней находка описана по состоянию после ответа исполнителя.
+        sources = sorted(out_dir.glob("validate-*.md"), reverse=True) + [out_dir / "review-1.md"]
+        texts = [f.read_text() for f in sources if f.is_file()]
+        commit = f", коммит {res['commit'][:9]}" if res.get("commit") else ""
+        print(f"## {out_dir.name} — {res.get('task', '')} ({res['status']}{commit})\n")
+        for fid in ids:
+            body = next((t for t in (finding_text(x, fid) for x in texts) if t), "(текста в ревью не нашлось)")
+            a = answers.get(fid)
+            print(body + (f"\nОтвет исполнителя: {a['status']} — {a['note']}" if a else "") + "\n")
+        shown += 1
+    if not shown:
+        print("оставшихся находок нет")
     return 0
 
 
@@ -1028,6 +1396,7 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # escalate_model = ""                              # модель для раундов ≥2 (пусто — та же)
 # review_model = "claude-sonnet-5-5"               # ревьюер и валидатор
 # review_budget_usd = 3.0                          # потолок на один вызов claude -p
+# check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
 
 # Дополнительные правила в промпт исполнителя.
 # impl_rules = ["Для изменения поведения сначала тест."]
@@ -1078,6 +1447,12 @@ def main():
                    help="снять запрет с пути из списка forbidden (Cargo.toml, migrations/* ...)")
     r.add_argument("--allow-dirty", action="store_true",
                    help="стартовать при грязном дереве (обязателен --base, обычно HEAD)")
+    r.add_argument("--continue", dest="cont", metavar="RUN",
+                   help="продолжить остановленный запуск (каталог): та же сессия opencode, задача, база, "
+                        "--scope и --unlock; новые --scope/--unlock добавляются")
+    r.add_argument("--note", help="пояснение исполнителю и ревьюеру к --continue (например, решение человека)")
+    r.add_argument("--after", metavar="RUN",
+                   help="с --review-only: каталог прошлого гейта той же ветки — ревью только изменений после него")
     r.set_defaults(fn=run)
     c = sub.add_parser("commit", help="закоммитить файлы запуска")
     c.add_argument("run", nargs="?", help="каталог запуска (по умолчанию последний)")
@@ -1088,6 +1463,13 @@ def main():
     s = sub.add_parser("spent", help="сумма расходов на Claude по ledger")
     s.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
     s.set_defaults(fn=spent)
+    t = sub.add_parser("stats", help="статусы, время шагов и причины остановок по ledger")
+    t.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
+    t.set_defaults(fn=stats)
+    lf = sub.add_parser("leftovers", help="находки, оставшиеся после PASS, с текстом и ответом исполнителя")
+    lf.add_argument("runs", nargs="*", metavar="RUN", help="каталоги запусков (по умолчанию все)")
+    lf.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
+    lf.set_defaults(fn=leftovers)
     args = p.parse_args()
     if args.cmd != "init":
         apply_config(load_config(), discover_mcp=args.cmd == "run")
