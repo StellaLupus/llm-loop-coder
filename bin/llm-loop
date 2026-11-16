@@ -24,8 +24,8 @@
 Один запуск = одна сессия opencode: ответ на ревью идёт в тот же контекст, где писался код.
 Результаты каждого шага лежат в .llm-loop/<время>/, итог — в result.json.
 
-Коды возврата: 0 PASS, 1 не закрыто (нужен разбор), 2 сбой инфраструктуры
-(opencode/claude/проверки/таймаут), 3 нарушение безопасности (commit, правки вне области
+Коды возврата: 0 PASS, 1 не закрыто (нужен разбор; сюда же правки вне --scope), 2 сбой инфраструктуры
+(opencode/claude/проверки/таймаут), 3 нарушение безопасности (commit, правки запрещённых без --unlock
 или защищённых путей, грязное дерево), 64 неверные аргументы или конфиг (result.json не создаётся).
 
 Исполнитель запускается `opencode run --standalone` с запретами opencode: git push/commit/tag/config,
@@ -70,6 +70,9 @@ DEFAULTS = {
     "claude_timeout": 1200,                         # секунд на ревью/валидацию
     "check_timeout": 1800,                          # секунд на проверки проекта
     "check_fix_turns": 2,                           # ходов исполнителя на красные проверки (без вызова Claude)
+    # Гейт не гоняет проверки, если ровно это дерево уже прошло те же проверки в прошлом запуске (обычно —
+    # в только что закоммиченном пункте). false — проверки в гейте всегда заново.
+    "reuse_green_checks": True,
     "shared_service": False,
     "impl_rules": [],                               # дополнительные правила в промпт исполнителя
     # Исполнитель не должен менять это без явного --unlock. Совпадение по пути от корня или по имени файла.
@@ -176,6 +179,10 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 - Каждая находка: id (F1, F2, ...), severity (blocker|major|minor|nit), file:line, в чём проблема,
   доказательство из кода, предлагаемое исправление. Без похвал и воды.
 - Пиши на языке задачи.
+- Удалённые файлы в diff показаны только заголовком (`deleted file mode`), без текста: построчно их не читай.
+  Проверь, что удаление оправдано задачей и на удалённое не осталось ссылок (содержимое, если нужно, —
+  `git show <blob из строки index>`). COVERAGE говорит о добавленных и изменённых строках: непрочитанные
+  удаления — не повод для partial.
 - Третья с конца строка строго `COVERAGE: full` (просмотрен весь diff) или
   `COVERAGE: partial — <что не просмотрено>`. Не успел просмотреть часть diff — пиши partial:
   вердикт по просмотренной части за весь diff не выдавай.
@@ -200,6 +207,11 @@ RESPOND_PROMPT = """Ниже независимое ревью твоей раб
 
 TASK_SCOPE = """diff относительно снимка дерева на начало работы. В нём только изменения
 этой задачи; остальные правки в рабочем дереве к ней не относятся, игнорируй их."""
+
+OUTSIDE_SCOPE = """Исполнитель изменил файлы вне заявленной области задачи ({scope}): {files}.
+Оцени, нужны ли эти правки самой задаче (например, без них не собирается); лишние — находка.
+
+"""
 
 BRANCH_SCOPE = """diff ветки относительно {base}. Коммиты ниже могли проходить своё ревью по отдельности:
 просмотри diff целиком и отдельно проверь то, что видно только в сумме — стыки пунктов, противоречия
@@ -237,7 +249,7 @@ VALIDATE_PROMPT = """Ты независимый валидатор. Загру�
 Результат проверок проекта (`{check_cmd}`), код возврата {check_rc}:
 {check_tail}
 
-Правила: только чтение; пиши на языке задачи. Незакрытые пункты и новые проблемы — в том же формате
+{outside}Правила: только чтение; пиши на языке задачи. Незакрытые пункты и новые проблемы — в том же формате
 (id, severity, file:line, суть, доказательство, исправление). Если проверки красные, PASS невозможен.
 Предпоследняя строка строго `OPEN_FINDINGS: F1,F3` (id незакрытых, включая необоснованные отказы)
 или `OPEN_FINDINGS: none`. Последняя строка строго `VERDICT: PASS` или `VERDICT: FAIL`.
@@ -373,13 +385,14 @@ def apply_config(cfg, discover_mcp=True):
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
+    global REUSE_GREEN_CHECKS
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
     REVIEW_SKILL, RESPOND_SKILL = cfg["review_skill"], cfg["respond_skill"]
     TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT = cfg["turn_timeout"], cfg["claude_timeout"], cfg["check_timeout"]
-    CHECK_FIX_TURNS = cfg["check_fix_turns"]
+    CHECK_FIX_TURNS, REUSE_GREEN_CHECKS = cfg["check_fix_turns"], cfg["reuse_green_checks"]
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
@@ -428,7 +441,10 @@ def fresh_run():
     return {"cost_usd": 0.0, "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
             "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False,
             "background": [], "started": time.monotonic(), "timings": {}, "check_fixes": 0, "retries": 0,
-            "diff_bytes": 0, "executor": {"shell_s": 0.0, "full_checks": 0, "full_checks_s": 0.0}}
+            "diff_bytes": 0, "executor": {"shell_s": 0.0, "full_checks": 0, "full_checks_s": 0.0},
+            # Дерево и лог последнего прогона проверок, если он зелёный (после красного — None): по ним гейт
+            # находит, что это дерево уже проверено (tree в result.json — то, что смотрел ревьюер).
+            "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": []}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -521,7 +537,8 @@ def limits_text(args):
     lines = [f"- Без отдельного разрешения не меняй: {', '.join(forbidden)}." if forbidden else "",
              f"- Разрешено в этом запуске: {', '.join(args.unlock)} (исключения из списка выше; защищённое ниже "
              "это не снимает)." if args.unlock else "",
-             f"- Менять можно только пути: {', '.join(args.scope)}." if args.scope else "",
+             f"- Менять можно только пути: {', '.join(args.scope)}. Если без правки в другом месте задачу не решить "
+             "(например, не собирается), сделай её минимальной и назови в отчёте." if args.scope else "",
              "- Не трогай защищённое: " + ", ".join(p for p in PROTECTED if not Path(p).is_absolute())
              + f" (отслеживаемые шаблоны {', '.join('*' + s for s in TEMPLATE_SUFFIXES)}, например .env.example, "
                "править можно)."]
@@ -529,15 +546,27 @@ def limits_text(args):
 
 
 def check_scope(base, args):
-    """Правки вне области задачи — нарушение безопасности, а не повод для ревью."""
-    bad = []
+    """Запрещённое без --unlock — нарушение безопасности. Правки вне --scope — нет: область задаёт оркестратор,
+    он же и решает, нужны ли они (на tasklerq SAFETY за три строки в литералах, без которых пункт не собирался,
+    стоил ночи ожидания человека). Такие файлы видит ревьюер, а запуск с ними не бывает PASS — только OPEN."""
+    bad, outside = [], []
     for f in changed_files(base, snapshot_tree()):
         if matches(f, FORBIDDEN, anywhere=True) and not matches(f, args.unlock, anywhere=True):
             bad.append(f"{f} (запрещено без --unlock)")
         elif args.scope and not matches(f, args.scope):
-            bad.append(f"{f} (вне --scope)")
+            outside.append(f)
     if bad:
         raise Stop(EXIT_SAFETY, "правки вне разрешённой области: " + "; ".join(bad))
+    if outside and outside != RUN["out_of_scope"]:
+        log("  правки вне --scope: " + ", ".join(outside))
+    RUN["out_of_scope"] = outside
+
+
+def outside_note(args):
+    """Абзац для ревьюера и валидатора о правках вне --scope; пусто, если их нет."""
+    if not RUN["out_of_scope"]:
+        return ""
+    return OUTSIDE_SCOPE.format(scope=", ".join(args.scope), files=", ".join(RUN["out_of_scope"]))
 
 
 def builtin_protected():
@@ -800,10 +829,13 @@ def claude(prompt, out_dir, tag):
            "--setting-sources", "user", "--strict-mcp-config",
            "--max-budget-usd", REVIEW_BUDGET_USD,
            f"--allowedTools={REVIEWER_TOOLS}", f"--disallowedTools={REVIEWER_DENY}"]
+    # Короткий порог автосжатия, с которым запущена сессия оркестратора, ревьюеру не передаём: diff гейта
+    # бывает больше 100 тыс. токенов, и сжатие посреди ревью потеряло бы его.
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}
     try:
         with timed(tag.split("-")[0]):
             res = subprocess.run(cmd, cwd=ROOT, input=prompt, capture_output=True, text=True,
-                                 timeout=CLAUDE_TIMEOUT)
+                                 timeout=CLAUDE_TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
         raise Stop(EXIT_INFRA, f"claude: {tag} не уложился в {CLAUDE_TIMEOUT} с (claude_timeout)")
     (out_dir / f"{tag}.raw.json").write_text(res.stdout)
@@ -855,6 +887,7 @@ def green_checks(args, base, out_dir, tag, session, model):
             stray = changed_files(before, snapshot_tree())
             if stray:
                 raise Stop(EXIT_SAFETY, "проверки изменили дерево: " + ", ".join(stray[:10]))
+        RUN["checks_tree"], RUN["checks_log"] = (before, f"{name}.log") if rc == 0 else (None, None)
         if rc == 0 or k == 0:
             break
         n = len(notes) + 1
@@ -868,6 +901,35 @@ def green_checks(args, base, out_dir, tag, session, model):
     return rc, tail, session, notes
 
 
+def green_run_for(tree):
+    """Последний запуск, в котором это же дерево прошло те же проверки: (каталог, result.json) или None.
+    Гейт идёт сразу после коммита пункта, и его дерево — то, что пункт уже проверил: на tasklerq 22 гейта
+    из 22 гоняли проверки повторно (90 минут), а нестабильный тест в таком повторе стоил вопроса человеку."""
+    for res in sorted(RUNS.glob("*/result.json"), reverse=True):
+        try:
+            r = json.loads(res.read_text())
+        except (OSError, ValueError):
+            continue
+        if (r.get("checks_tree") == tree and r.get("checks_rc") == 0 and r.get("check_cmd") == CHECK_CMD
+                and r.get("checks_log") and (res.parent / r["checks_log"]).is_file()):
+            return res.parent, r
+    return None
+
+
+def reuse_checks(out_dir, src_dir, src):
+    """Проверки гейта по прошлому запуску: его лог — в checks-0.log с пометкой, откуда он. Если тот запуск
+    сам взял проверки у другого, ссылаемся на первоисточник, а лог (уже с пометкой) копируем как есть."""
+    text = (src_dir / src["checks_log"]).read_text()
+    origin = src.get("checks_reused_from") or src_dir.name
+    log(f"проверки не запускаю: дерево {src['checks_tree'][:12]} уже прошло их в {origin}")
+    if not src.get("checks_reused_from"):
+        text = (f"# llm-loop: проверки не запускались — это дерево ({src['checks_tree']}) уже прошло "
+                f"`{CHECK_CMD}` в {src_dir.name}/{src['checks_log']}; ниже его лог\n\n" + text)
+    write(out_dir, "checks-0.log", text)
+    RUN.update(checks_rc=0, checks_log="checks-0.log", checks_tree=src["checks_tree"], checks_reused_from=origin)
+    return 0, "\n".join(text.splitlines()[-80:])
+
+
 def write(out_dir, name, text):
     (out_dir / name).write_text(text)
     return text
@@ -876,6 +938,8 @@ def write(out_dir, name, text):
 def finish(out_dir, task, code, reason):
     """result.json — единственное, что читает оркестратор верхнего уровня; summary.md — для людей."""
     status = {EXIT_PASS: "PASS", EXIT_OPEN: "OPEN", EXIT_INFRA: "INFRA", EXIT_SAFETY: "SAFETY"}[code]
+    if code == EXIT_OPEN and RUN["out_of_scope"]:
+        reason += "; есть правки вне --scope: " + ", ".join(RUN["out_of_scope"])
     tree, files = RUN.get("reviewed_tree"), []
     if tree and RUN.get("base_tree"):
         try:
@@ -896,7 +960,9 @@ def finish(out_dir, task, code, reason):
         "after": RUN.get("after"),
         "timings": {**RUN["timings"], "total": round(time.monotonic() - RUN["started"], 1)},
         "executor": RUN["executor"], "check_fixes": RUN["check_fixes"], "retries": RUN["retries"],
-        "diff_bytes": RUN["diff_bytes"],
+        "diff_bytes": RUN["diff_bytes"], "out_of_scope": RUN["out_of_scope"],
+        "check_cmd": CHECK_CMD, "checks_tree": RUN["checks_tree"], "checks_log": RUN["checks_log"],
+        "checks_reused_from": RUN["checks_reused_from"],
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
@@ -908,7 +974,8 @@ def finish(out_dir, task, code, reason):
     with open(RUNS / "ledger.jsonl", "a") as f:
         f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
                                                      "session", "run_dir", "review_only", "timings", "executor",
-                                                     "check_fixes", "retries", "diff_bytes")},
+                                                     "check_fixes", "retries", "diff_bytes",
+                                                     "checks_reused_from")},
                            ensure_ascii=False) + "\n")
     print(summary)
     return code
@@ -1101,7 +1168,9 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
 
     def diff(tag):
         cur = snapshot_tree()
-        patch = git("diff", "--no-color", base, cur)
+        # -D: удалённые файлы — одним заголовком. Их текст ревьюеру не нужен, а «не прочитал удалённое» давало
+        # COVERAGE: partial и OPEN (на tasklerq — два часа ожидания человека).
+        patch = git("diff", "--no-color", "-D", base, cur)
         if not patch.strip():
             raise Stop(EXIT_OPEN, "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)")
         RUN["reviewed_tree"], RUN["diff_bytes"] = cur, len(patch.encode())
@@ -1111,12 +1180,18 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     def fixed(notes):  # ревьюеру и валидатору — что исполнитель менял уже после своего отчёта
         return "".join(f"\n\nИсправление красных проверок, ход {i}:\n{n}" for i, n in enumerate(notes, 1))
 
+    if args.skip_impl and not args.review_only:  # правки уже в дереве: область — до проверок и ревью, как после хода
+        check_scope(base, args)
     if not changed_files(base, snapshot_tree()):  # до проверок: пустой diff не стоит их минут
         raise Stop(EXIT_OPEN, "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)")
     if args.after and not changed_files(prev["tree"], snapshot_tree()):
         raise Stop(EXIT_OPEN, f"после гейта {prev_dir.name} дерево не менялось: повторять нечего")
     # Проверки — до ревью. Красные исполнитель чинит в своей сессии; в гейте и при --skip-impl её нет.
-    rc, tail, session, notes = green_checks(args, base, out_dir, "checks-0", session, IMPL_MODEL)
+    reused = green_run_for(snapshot_tree()) if args.review_only and REUSE_GREEN_CHECKS else None
+    if reused:
+        (rc, tail), notes = reuse_checks(out_dir, *reused), []
+    else:
+        rc, tail, session, notes = green_checks(args, base, out_dir, "checks-0", session, IMPL_MODEL)
     report += fixed(notes)
     if rc != 0 and session:
         RUN["open_findings"] = ["проверки красные"]
@@ -1129,7 +1204,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     if args.review_only and args.after:
         # Повторный гейт: прошлое ревью и только то, что изменилось после него. Весь diff ветки заново не читается —
         # на tasklerq пять гейтов подряд по 470–600 КБ каждый раз находили новое в уже просмотренном.
-        delta = git("diff", "--no-color", prev["tree"], RUN["reviewed_tree"])
+        delta = git("diff", "--no-color", "-D", prev["tree"], RUN["reviewed_tree"])
         full, patch, stat_from = patch, out_dir / "delta-0.patch", prev["tree"]
         patch.write_text(delta)
         RUN["diff_bytes"] = len(delta.encode())  # размер того, что ревьюер читает; полный diff — в diff-0.patch
@@ -1144,6 +1219,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
                                     or "(нет коммитов, только рабочее дерево)")
     else:
         scope = TASK_SCOPE
+    scope = outside_note(args) + scope
     stat = git("diff", "--stat=120", stat_from, RUN["reviewed_tree"]).rstrip()
     review = write(out_dir, "review-1.md", claude(
         REVIEW_PROMPT.format(task=task, report=report, diff=patch, scope=scope, stat=stat, **skills),
@@ -1194,7 +1270,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         log(f"валидация ({REVIEW_MODEL})")
         val = write(out_dir, f"validate-{rnd}.md", claude(
             VALIDATE_PROMPT.format(review=review, report=report, diff=diff(f"diff-{rnd}"), check_cmd=CHECK_CMD,
-                                   check_rc=rc, check_tail=tail, **skills),
+                                   check_rc=rc, check_tail=tail, outside=outside_note(args), **skills),
             out_dir, f"validate-{rnd}"))
         RUN["verdicts"].append({"step": f"validate-{rnd}", "verdict": last_verdict(val), "checks_rc": rc})
         RUN["open_findings"] = parse_ids(val, "OPEN_FINDINGS")
@@ -1218,6 +1294,9 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     fixed_ids = {f["id"] for r in RUN["responses"][:1] for f in r["findings"] if f["status"] == "FIXED"}
     RUN["leftover_findings"] = sorted((set(nonblocking) - fixed_ids) | set(RUN["open_findings"]))
     RUN["open_findings"] = []
+    if RUN["out_of_scope"]:  # finish() допишет список файлов в reason
+        RUN["open_findings"] = ["вне --scope: " + ", ".join(RUN["out_of_scope"])]
+        raise Stop(EXIT_OPEN, reason)
     return finish(out_dir, task, EXIT_PASS, reason)
 
 
@@ -1322,7 +1401,8 @@ def stats(args):
               f"({sum(e.get('full_checks_s', 0) for e in ex) / 3600:.1f} ч) "
               f"в {sum(1 for e in ex if e.get('full_checks'))} запусках")
         print(f"ходов исправления красных проверок: {sum(r.get('check_fixes', 0) for r in timed_rows)}, "
-              f"повторов после сбоя связи: {sum(r.get('retries', 0) for r in timed_rows)}")
+              f"повторов после сбоя связи: {sum(r.get('retries', 0) for r in timed_rows)}, "
+              f"гейтов без повтора проверок: {sum(1 for r in timed_rows if r.get('checks_reused_from'))}")
     stops = collections.Counter((r["status"], re.sub(r"\s+", " ", r.get("reason", ""))[:90])
                                 for r in rows if r["status"] != "PASS")
     if stops:

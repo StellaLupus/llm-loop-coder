@@ -137,9 +137,12 @@ def test_check_scope(dl, repo):
         dl.check_scope(base, ns())
     assert e.value.code == dl.EXIT_SAFETY and "migrations/1.sql" in e.value.reason
     dl.check_scope(base, ns(unlock=["migrations/*"]))
-    with pytest.raises(dl.Stop) as e:
-        dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))
-    assert "вне --scope" in e.value.reason and "migrations/1.sql" in e.value.reason
+    assert dl.RUN["out_of_scope"] == []
+    dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))  # вне --scope — не SAFETY, а пометка
+    assert dl.RUN["out_of_scope"] == ["migrations/1.sql"]
+    (repo / "migrations" / "1.sql").unlink()  # исполнитель вернул правку — пометка уходит
+    dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))
+    assert dl.RUN["out_of_scope"] == []
 
 
 def guard(dl, repo, mutate):
@@ -1084,15 +1087,37 @@ def test_green_checks_that_change_tree_are_safety(dl, repo, monkeypatch):
     assert "проверки изменили дерево: generated.txt" in result_of(dl)["reason"]
 
 
-def test_fix_turn_outside_scope_is_safety(dl, repo, monkeypatch):
+def test_fix_turn_outside_scope_is_named_in_open(dl, repo, monkeypatch):
     monkeypatch.setattr(dl, "CHECK_CMD", "false")
 
     def executor(tag):
         (repo / ("b.txt" if "-fix" in tag else "a.txt")).write_text("x\n")
 
     stub(dl, monkeypatch, executor, lambda tag: APPROVE)
-    assert dl.run(ns(scope=["a.txt"])) == dl.EXIT_SAFETY
-    assert "b.txt (вне --scope)" in result_of(dl)["reason"]
+    assert dl.run(ns(scope=["a.txt"])) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert "проверки красные" in r["reason"] and "вне --scope: b.txt" in r["reason"]
+    assert r["out_of_scope"] == ["b.txt"]
+
+
+def test_outside_scope_is_open_seen_by_reviewer_and_accepted_by_arbiter(dl, repo, monkeypatch):
+    prompts = []
+
+    def executor(tag):
+        (repo / "a.txt").write_text("x\n")
+        (repo / "b.txt").write_text("поле, без которого не собирается\n")
+
+    stub(dl, monkeypatch, executor, lambda tag: APPROVE)
+    inner = dl.claude
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: prompts.append(prompt) or inner(prompt, out_dir, tag))
+    assert dl.run(ns(scope=["a.txt"])) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert r["out_of_scope"] == ["b.txt"] and r["open_findings"] == ["вне --scope: b.txt"]
+    assert "APPROVE" in r["reason"] and "вне --scope: b.txt" in r["reason"] and r["checks_rc"] == 0
+    assert "вне заявленной области задачи (a.txt): b.txt" in prompts[0]
+    assert "Если без правки в другом месте" in dl.limits_text(ns(scope=["a.txt"]))
+    assert dl.commit(commit_args(accept_open=True, reason="b.txt — следствие нового поля")) == 0
+    assert sorted(sh(repo, "git", "show", "--name-only", "--format=", "HEAD").split()) == ["a.txt", "b.txt"]
 
 
 def test_orchestrator_lock_is_not_a_violation(dl, repo):
@@ -1427,3 +1452,147 @@ def test_unborn_head_is_infra_with_result(dl, tmp_path, monkeypatch):
     stub(dl, monkeypatch, None, lambda tag: APPROVE)
     assert dl.run(ns()) == dl.EXIT_INFRA
     assert result_of(dl)["status"] == "INFRA"
+
+
+# ---------- гейт без повтора проверок, удалённые файлы в diff ----------
+
+def test_gate_reuses_green_checks_of_committed_item(dl, repo, monkeypatch):
+    base = sh(repo, "git", "rev-parse", "HEAD").strip()
+    code, item = pass_run(dl, repo, monkeypatch)
+    assert code == dl.EXIT_PASS and item["checks_tree"] == item["tree"] and item["check_cmd"] == "true"
+    assert dl.commit(commit_args()) == 0
+    monkeypatch.setattr(dl, "CHECK_CMD", "false")  # другая команда проверок — их результат не годится
+    code, gate1, _ = gate(dl, repo, monkeypatch, base, APPROVE)
+    assert code == dl.EXIT_OPEN and gate1["checks_rc"] == 1 and gate1["checks_reused_from"] is None
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("проверки не должны запускаться"))
+    code, gate2, _ = gate(dl, repo, monkeypatch, base, APPROVE)
+    assert code == dl.EXIT_PASS and gate2["checks_reused_from"] == Path(item["run_dir"]).name
+    assert gate2["checks_rc"] == 0 and "timings" in gate2 and "checks" not in gate2["timings"]
+    log = (Path(gate2["run_dir"]) / "checks-0.log").read_text()
+    assert log.startswith("# llm-loop: проверки не запускались") and Path(item["run_dir"]).name in log
+    assert json.loads((dl.RUNS / "ledger.jsonl").read_text().splitlines()[-1])["checks_reused_from"]
+
+
+def test_gate_reuse_can_be_switched_off(dl, repo, monkeypatch):
+    base = sh(repo, "git", "rev-parse", "HEAD").strip()
+    pass_run(dl, repo, monkeypatch)
+    assert dl.commit(commit_args()) == 0
+    monkeypatch.setattr(dl, "REUSE_GREEN_CHECKS", False)
+    code, r, _ = gate(dl, repo, monkeypatch, base, APPROVE)
+    assert code == dl.EXIT_PASS and r["checks_reused_from"] is None and "checks" in r["timings"]
+
+
+def test_red_last_checks_are_not_reused(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "false")
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: APPROVE)
+    assert dl.run(ns(rounds=0)) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert r["checks_rc"] == 1 and r["checks_tree"] is None
+    assert dl.green_run_for(r["tree"]) is None
+
+
+def test_deleted_file_is_only_a_header_in_review_diff(dl, repo, monkeypatch):
+    (repo / "old.txt").write_text("текст удалённого файла\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "старый файл")
+    prompts = []
+    stub(dl, monkeypatch, lambda tag: (repo / "old.txt").unlink(), lambda tag: APPROVE)
+    inner = dl.claude
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: prompts.append(prompt) or inner(prompt, out_dir, tag))
+    assert dl.run(ns()) == dl.EXIT_PASS
+    r = result_of(dl)
+    patch = (Path(r["run_dir"]) / "diff-0.patch").read_text()
+    assert "deleted file mode" in patch and "текст удалённого файла" not in patch
+    assert r["files"] == ["old.txt"] and "показаны только заголовком" in prompts[0]
+
+
+def test_gate_takes_log_of_fix_turn_that_made_checks_green(dl, repo, tmp_path, monkeypatch):
+    base = sh(repo, "git", "rev-parse", "HEAD").strip()
+    flag = tmp_path.parent / f"{tmp_path.name}-flag"
+    monkeypatch.setattr(dl, "CHECK_CMD", f"test -f {flag}")
+
+    def executor(tag):
+        (repo / "a.txt").write_text("b\n")
+        if "-fix" in tag:
+            flag.write_text("починено")
+
+    stub(dl, monkeypatch, executor, lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    item = result_of(dl)
+    assert item["checks_log"] == "checks-0-fix1.log" and item["checks_tree"] == item["tree"]
+    assert dl.commit(commit_args()) == 0
+    code, g, _ = gate(dl, repo, monkeypatch, base, APPROVE)
+    assert code == dl.EXIT_PASS and g["checks_reused_from"] == Path(item["run_dir"]).name
+    assert "checks-0-fix1.log" in (Path(g["run_dir"]) / "checks-0.log").read_text().splitlines()[0]
+
+
+def test_red_checks_after_green_clear_checked_tree(dl, repo, tmp_path, monkeypatch):
+    flag = tmp_path.parent / f"{tmp_path.name}-flag"
+    monkeypatch.setattr(dl, "CHECK_CMD", f"test ! -f {flag}")
+
+    def executor(tag):
+        (repo / "a.txt").write_text("b\n" if tag == "impl" else "c\n")
+        if tag.startswith("respond"):
+            flag.write_text("сломано")
+
+    stub(dl, monkeypatch, executor, lambda tag: CHANGES if tag == "review-1" else VAL_PASS)
+    assert dl.run(ns(rounds=1)) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert r["checks_rc"] != 0 and r["checks_tree"] is None and r["checks_log"] is None
+    assert dl.green_run_for(r["tree"]) is None
+
+
+def test_validator_sees_outside_scope_note(dl, repo, monkeypatch):
+    prompts = {}
+
+    def executor(tag):
+        (repo / "a.txt").write_text("x\n")
+        if tag.startswith("respond"):
+            (repo / "b.txt").write_text("вынужденная правка\n")
+
+    stub(dl, monkeypatch, executor, lambda tag: CHANGES if tag == "review-1" else VAL_PASS)
+    inner = dl.claude
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: prompts.setdefault(tag, prompt) and inner(prompt, out_dir, tag))
+    assert dl.run(ns(scope=["a.txt"], rounds=1)) == dl.EXIT_OPEN
+    assert "вне заявленной области" not in prompts["review-1"]
+    assert "вне заявленной области задачи (a.txt): b.txt" in prompts["validate-1"]
+    r = result_of(dl)
+    assert r["reason"].endswith("; есть правки вне --scope: b.txt") and r["reason"].count("вне --scope") == 1
+
+
+def test_skip_impl_checks_scope_before_review(dl, repo, monkeypatch):
+    (repo / "a.txt").write_text("x\n")
+    (repo / "b.txt").write_text("x\n")
+    prompts = []
+    stub(dl, monkeypatch, None, lambda tag: APPROVE)
+    inner = dl.claude
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: prompts.append(prompt) or inner(prompt, out_dir, tag))
+    assert dl.run(ns(skip_impl=True, base="HEAD", scope=["a.txt"])) == dl.EXIT_OPEN
+    assert result_of(dl)["out_of_scope"] == ["b.txt"] and "): b.txt" in prompts[0]
+
+
+def test_gate_reuse_chain_points_to_origin(dl, repo, monkeypatch):
+    base = sh(repo, "git", "rev-parse", "HEAD").strip()
+    _, item = pass_run(dl, repo, monkeypatch)
+    assert dl.commit(commit_args()) == 0
+    _, g1, _ = gate(dl, repo, monkeypatch, base, CHANGES)
+    _, g2, _ = gate(dl, repo, monkeypatch, base, APPROVE)
+    origin = Path(item["run_dir"]).name
+    assert g1["checks_reused_from"] == g2["checks_reused_from"] == origin
+    log = (Path(g2["run_dir"]) / "checks-0.log").read_text()
+    assert log.count("# llm-loop: проверки не запускались") == 1 and origin in log
+
+
+def test_reviewer_does_not_inherit_orchestrator_compact_window(dl, repo, tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    exe = bindir / "claude"
+    exe.write_text('#!/bin/sh\ncat >/dev/null\nprintf \'{"result": "window=%s", "total_cost_usd": 0}\' '
+                   '"${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}"\n')
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200k")
+    out = tmp_path / "out"
+    out.mkdir()
+    assert dl.claude("ревью", out, "review-1") == "window=unset"

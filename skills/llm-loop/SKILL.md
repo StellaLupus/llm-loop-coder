@@ -42,6 +42,9 @@ description: Отправить одну задачу в opencode, прогна�
    Если не PASS — перечисли оставшееся и не дорабатывай сам без запроса. Коммит —
    `llm-loop commit -m "..."` (только по просьбе пользователя), без `Co-Authored-By`;
    для OPEN по решению пользователя — `commit --accept-open --reason "..."`.
+   Правки вне `--scope` — OPEN со списком файлов (`out_of_scope`), а не SAFETY. Покажи пользователю их diff
+   и оценку ревьюера; по его решению — `commit --accept-open --reason "..."` или
+   `llm-loop run --continue <каталог> --note "верни …"`.
 
 ## Что нужно знать
 
