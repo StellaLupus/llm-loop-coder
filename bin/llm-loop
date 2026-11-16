@@ -20,6 +20,9 @@
     llm-loop spent [--since ISO]       сколько потрачено на ревью/валидацию (по ledger)
     llm-loop stats [--since ISO]       на что ушло время: статусы, шаги, причины остановок (по ledger)
     llm-loop leftovers [--since ISO]   находки, оставшиеся после PASS, текстом — для следующих заданий и PR
+    llm-loop epic ["задание"] [-- аргументы claude]
+                                       сессия оркестратора: claude со skill llm-loop-epic и порогом
+                                       автосжатия epic_compact_window только для этой сессии
 
 Один запуск = одна сессия opencode: ответ на ревью идёт в тот же контекст, где писался код.
 Результаты каждого шага лежат в .llm-loop/<время>/, итог — в result.json.
@@ -73,6 +76,10 @@ DEFAULTS = {
     # Гейт не гоняет проверки, если ровно это дерево уже прошло те же проверки в прошлом запуске (обычно —
     # в только что закоммиченном пункте). false — проверки в гейте всегда заново.
     "reuse_green_checks": True,
+    # llm-loop epic: порог автосжатия контекста сессии оркестратора (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k–1M;
+    # пусто — не задавать) и её модель (пусто — модель claude по умолчанию).
+    "epic_compact_window": "200k",
+    "epic_model": "",
     "shared_service": False,
     "impl_rules": [],                               # дополнительные правила в промпт исполнителя
     # Исполнитель не должен менять это без явного --unlock. Совпадение по пути от корня или по имени файла.
@@ -385,7 +392,7 @@ def apply_config(cfg, discover_mcp=True):
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
-    global REUSE_GREEN_CHECKS
+    global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
@@ -394,6 +401,7 @@ def apply_config(cfg, discover_mcp=True):
     TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT = cfg["turn_timeout"], cfg["claude_timeout"], cfg["check_timeout"]
     CHECK_FIX_TURNS, REUSE_GREEN_CHECKS = cfg["check_fix_turns"], cfg["reuse_green_checks"]
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
+    EPIC_COMPACT_WINDOW, EPIC_MODEL = cfg["epic_compact_window"], cfg["epic_model"]
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
     EXECUTOR_MCP = mcp_server_names() - set(cfg["executor_mcp_allow"]) if discover_mcp else set()
@@ -1488,6 +1496,8 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # review_model = "claude-sonnet-5-5"               # ревьюер и валидатор
 # review_budget_usd = 3.0                          # потолок на один вызов claude -p
 # check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
+# epic_compact_window = "200k"                     # порог автосжатия сессии llm-loop epic ("" — не задавать)
+# epic_model = ""                                  # модель сессии llm-loop epic (пусто — по умолчанию claude)
 
 # Дополнительные правила в промпт исполнителя.
 # impl_rules = ["Для изменения поведения сначала тест."]
@@ -1515,6 +1525,30 @@ def init(args):
     print(f"создан {CONFIG_FILE.name}" + (f" (check_cmd = {cmd!r})" if cmd else " — укажите check_cmd")
           + ("" if ignored else "; .llm-loop/ добавлен в .gitignore"))
     return 0
+
+
+RESUME_FLAGS = ("-c", "--continue", "-r", "--resume")
+
+
+def epic(args):
+    """Сессия оркестратора: интерактивный claude в корне репозитория со skill llm-loop-epic. Порог автосжатия
+    задаётся переменной только этому процессу и его потомкам (ревьюеру claude() её не передаёт), а не через
+    /autocompact, который пишет его в пользовательские settings — для всех сессий на машине."""
+    window = EPIC_COMPACT_WINDOW if args.compact_window is None else args.compact_window
+    model = EPIC_MODEL if args.model is None else args.model
+    env = dict(os.environ)
+    if window:
+        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = window
+    cmd = ["claude", *(["--model", model] if model else []), *args.claude_args]
+    task = " ".join(args.task)
+    resuming = any(a in RESUME_FLAGS or a.startswith("--resume=") for a in args.claude_args)
+    if task or not resuming:  # продолженной сессии skill уже загружен, новое сообщение — только с заданием
+        cmd.append(f"/llm-loop-epic {task}".rstrip())
+    os.chdir(ROOT)
+    try:
+        os.execvpe(cmd[0], cmd, env)
+    except FileNotFoundError:
+        usage("claude не найден в PATH")
 
 
 def main():
@@ -1561,7 +1595,20 @@ def main():
     lf.add_argument("runs", nargs="*", metavar="RUN", help="каталоги запусков (по умолчанию все)")
     lf.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
     lf.set_defaults(fn=leftovers)
-    args = p.parse_args()
+    e = sub.add_parser("epic", help="сессия оркестратора: claude со skill llm-loop-epic и порогом автосжатия",
+                       description="Аргументы после -- уходят claude как есть: -- --continue продолжает "
+                                   "прерванную сессию эпика с тем же порогом, -- --permission-mode ... и т.п.")
+    e.add_argument("task", nargs="*", help="задание оркестратору, например: пункты 3.1–3.5 из docs/plan.md")
+    e.add_argument("--compact-window", help="порог автосжатия (по умолчанию epic_compact_window); "
+                                            "пустая строка — не задавать")
+    e.add_argument("--model", help="модель сессии (по умолчанию epic_model; пусто — модель claude по умолчанию)")
+    e.set_defaults(fn=epic)
+    argv, claude_args = sys.argv[1:], []
+    if argv[:1] == ["epic"] and "--" in argv:
+        cut = argv.index("--")
+        argv, claude_args = argv[:cut], argv[cut + 1:]
+    args = p.parse_args(argv)
+    args.claude_args = claude_args
     if args.cmd != "init":
         apply_config(load_config(), discover_mcp=args.cmd == "run")
     sys.exit(args.fn(args))

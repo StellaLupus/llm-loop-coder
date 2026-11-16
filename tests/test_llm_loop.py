@@ -1596,3 +1596,47 @@ def test_reviewer_does_not_inherit_orchestrator_compact_window(dl, repo, tmp_pat
     out = tmp_path / "out"
     out.mkdir()
     assert dl.claude("ревью", out, "review-1") == "window=unset"
+
+
+def epic_launch(repo, tmp_path, *argv, env=None):
+    """llm-loop epic с поддельным claude: возвращает его аргументы, каталог запуска и порог автосжатия."""
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir(exist_ok=True)
+    log = tmp_path / "claude-args"
+    exe = bindir / "claude"
+    exe.write_text(f'#!/bin/sh\n{{ pwd; echo "${{CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}}"; '
+                   f'printf "%s\\n" "$@"; }} > {log}\n')
+    exe.chmod(0o755)
+    run_env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}
+    run_env.update(PATH=f"{bindir}:{os.environ['PATH']}", **(env or {}))
+    (repo / "sub").mkdir(exist_ok=True)
+    p = subprocess.run([str(SCRIPT), "epic", *argv], cwd=repo / "sub", env=run_env, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    cwd, window, *args = log.read_text().splitlines()
+    return Path(cwd), window, args
+
+
+def test_epic_starts_skill_with_short_compact_window_in_repo_root(repo, tmp_path):
+    cwd, window, args = epic_launch(repo, tmp_path, "пункты", "3.1–3.5", "из", "docs/plan.md")
+    assert cwd == repo
+    assert window == "200k"
+    assert args == ["/llm-loop-epic пункты 3.1–3.5 из docs/plan.md"]
+
+
+def test_epic_without_task_still_loads_skill(repo, tmp_path):
+    assert epic_launch(repo, tmp_path)[2] == ["/llm-loop-epic"]
+
+
+def test_epic_takes_window_and_model_from_config_and_flags(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_compact_window = "300k"\nepic_model = "opus"\n')
+    _, window, args = epic_launch(repo, tmp_path, "задание")
+    assert (window, args) == ("300k", ["--model", "opus", "/llm-loop-epic задание"])
+    _, window, args = epic_launch(repo, tmp_path, "--compact-window", "", "--model", "", "задание")
+    assert (window, args) == ("unset", ["/llm-loop-epic задание"])
+
+
+def test_epic_passes_args_after_dashes_and_resume_sends_no_new_message(repo, tmp_path):
+    _, window, args = epic_launch(repo, tmp_path, "--", "--continue", "--permission-mode", "auto")
+    assert (window, args) == ("200k", ["--continue", "--permission-mode", "auto"])
+    _, _, args = epic_launch(repo, tmp_path, "дальше", "--", "--resume", "abc")
+    assert args == ["--resume", "abc", "/llm-loop-epic дальше"]
