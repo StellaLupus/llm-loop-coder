@@ -110,6 +110,7 @@ BACKGROUND_MARK = "Command moved to the background"  # ответ opencode на 
 # замок в .claude. На tasklerq такой замок дал SAFETY «на исполнителя» и 8 часов ожидания человека.
 ORCHESTRATOR_FILES = (".claude/scheduled_tasks.lock",)
 RETRY_PAUSE = 15  # секунд перед повтором хода после сбоя связи с моделью
+EPIC_COMPACT_MARK = "LLM_LOOP_EPIC_AUTOCOMPACT"  # llm-loop epic включил автосжатие сессии оркестратора
 TURN_MARK = "LLM_LOOP_TURN"  # метка в окружении процессов хода: по ней находим и убиваем отсоединённые shell
 
 # Ревьюер читает, но не пишет и не собирает: сборка и тесты — шаг проверки.
@@ -228,7 +229,8 @@ BRANCH_SCOPE = """diff ветки относительно {base}. Коммит�
 GATE_DELTA = """повторный гейт ветки: в этом файле только изменения после прошлого гейта ({prev}).
 Остальная часть ветки уже просмотрена прошлым гейтом; полный diff относительно {base} лежит в {full} —
 целиком его заново не читай. Сделай три вещи:
-1. По каждой находке прошлого ревью (ниже) проверь по коду, закрыта ли она; незакрытые повтори как находки.
+1. По каждой находке прошлого ревью (ниже) проверь по коду, закрыта ли она; незакрытые повтори как находки,
+   кроме тех, по которым оркестратор уже принял решение (список решений — ниже, если он есть).
 2. Просмотри изменения после прошлого гейта целиком, как обычное ревью.
 3. Проверь стыки: как эти изменения сочетаются с остальной веткой — читай окружающий код и нужные места
    полного diff.
@@ -238,6 +240,15 @@ GATE_DELTA = """повторный гейт ветки: в этом файле �
 
 Прошлое ревью (вердикт {verdict}):
 {review}"""
+
+GATE_DECISIONS = """
+
+Решения оркестратора по уже известным находкам: он их рассмотрел, и в этой ветке они исправляться не будут
+(ограничение в описании PR, перенос в другой пункт или отказ с причиной):
+{note}
+Эти находки не повторяй — ни из прошлого ревью, ни найденные заново. Исключение: изменения в объёме этого
+ревью делают такую находку серьёзнее, или решение опирается на неверный факт, — тогда это новая находка
+с доводом из кода."""
 
 VALIDATE_PROMPT = """Ты независимый валидатор. Загрузи skill `{review_skill}` через Skill tool.
 
@@ -452,7 +463,8 @@ def fresh_run():
             "diff_bytes": 0, "executor": {"shell_s": 0.0, "full_checks": 0, "full_checks_s": 0.0},
             # Дерево и лог последнего прогона проверок, если он зелёный (после красного — None): по ним гейт
             # находит, что это дерево уже проверено (tree в result.json — то, что смотрел ревьюер).
-            "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": []}
+            "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": [],
+            "checks_load": []}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -568,6 +580,17 @@ def check_scope(base, args):
     if outside and outside != RUN["out_of_scope"]:
         log("  правки вне --scope: " + ", ".join(outside))
     RUN["out_of_scope"] = outside
+
+
+def gate_decisions(args, prev):
+    """Абзац для ревьюера гейта о находках, по которым оркестратор уже решил. Решения прошлого гейта цепочки
+    (--after) переходят в следующий: иначе гейт повторяет их, пока ветка не закончится (на tasklerq каждый
+    из 9 гейтов эпика заново приносил 7–8 давно решённых находок). Пусто, если решений нет."""
+    if not args.review_only:
+        return ""
+    notes = [n for n in ((prev or {}).get("note") if args.after else None, args.note) if n and n.strip()]
+    RUN["note"] = "\n".join(dict.fromkeys(n.strip() for n in notes)) or None
+    return GATE_DECISIONS.format(note=RUN["note"]) if RUN["note"] else ""
 
 
 def outside_note(args):
@@ -858,8 +881,45 @@ def claude(prompt, out_dir, tag):
     return data["result"]
 
 
+def host_load():
+    """Нагрузка машины из /proc (только Linux; иначе пусто): load average, свободная память и swap, накопленное
+    время ожидания памяти и диска (PSI «some», мкс). По разнице до и после проверок видно, тормозили ли они
+    из-за машины: на tasklerq три повторных прогона компилировали тесты 13–21 мин вместо 1,3, и причину
+    по логам установить было нечем."""
+    out = {}
+    try:
+        out["load1"] = float(Path("/proc/loadavg").read_text().split()[0])
+        mem = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines() if ":" in line)
+        kb = {k: int(mem[k].split()[0]) for k in ("MemAvailable", "SwapTotal", "SwapFree") if k in mem}
+        out["mem_available_mb"] = kb["MemAvailable"] // 1024
+        out["swap_used_mb"] = (kb["SwapTotal"] - kb["SwapFree"]) // 1024
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    for kind in ("memory", "io"):
+        try:
+            some = Path(f"/proc/pressure/{kind}").read_text().splitlines()[0]
+            out[f"{kind}_stall_us"] = int(re.search(r"total=(\d+)", some).group(1))
+        except (OSError, AttributeError, IndexError, ValueError):
+            pass
+    return out
+
+
+def load_during(before, after, seconds):
+    """Сводка нагрузки за прогон проверок для result.json: ожидание памяти и диска — в секундах за прогон."""
+    row = {"s": round(seconds, 1)}
+    for kind in ("memory", "io"):
+        key = f"{kind}_stall_us"
+        if key in before and key in after:
+            row[f"{kind}_stall_s"] = round((after[key] - before[key]) / 1e6, 1)
+    for key in ("load1", "mem_available_mb", "swap_used_mb"):
+        if key in before and key in after:
+            row[key] = [before[key], after[key]]
+    return row
+
+
 def checks(out_dir, tag):
     log(f"проверки: {CHECK_CMD}")
+    before, start = host_load(), time.monotonic()
     with timed("checks"), open(out_dir / f"{tag}.log", "w") as f:
         # Своя группа процессов: по таймауту убиваем и потомков sh (cargo, make), а не только саму оболочку.
         proc = subprocess.Popen(CHECK_CMD, shell=True, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=f,
@@ -874,6 +934,12 @@ def checks(out_dir, tag):
             kill_group(proc)
             proc.wait()
             raise
+    load = {"tag": tag, **load_during(before, host_load(), time.monotonic() - start)}
+    RUN["checks_load"].append(load)
+    stall = load.get("memory_stall_s", 0) + load.get("io_stall_s", 0)
+    if stall > 0.2 * load["s"]:
+        log(f"проверки шли {load['s']:.0f} с, из них машина ждала память/диск {stall:.0f} с "
+            f"(swap {load.get('swap_used_mb', ['?'])[-1]} МБ, load {load.get('load1', ['?'])[-1]})")
     RUN["checks_rc"] = rc
     tail = "\n".join((out_dir / f"{tag}.log").read_text().splitlines()[-80:])
     return rc, tail
@@ -965,12 +1031,12 @@ def finish(out_dir, task, code, reason):
         "base_tree": RUN.get("base_tree"), "tree": tree, "files": files,
         # head и args — чтобы --continue повторил запуск с той же базой, областью и снятыми запретами.
         "head": RUN.get("head"), "args": RUN.get("args"), "continued_from": RUN.get("continued_from"),
-        "after": RUN.get("after"),
+        "after": RUN.get("after"), "note": RUN.get("note"),
         "timings": {**RUN["timings"], "total": round(time.monotonic() - RUN["started"], 1)},
         "executor": RUN["executor"], "check_fixes": RUN["check_fixes"], "retries": RUN["retries"],
         "diff_bytes": RUN["diff_bytes"], "out_of_scope": RUN["out_of_scope"],
         "check_cmd": CHECK_CMD, "checks_tree": RUN["checks_tree"], "checks_log": RUN["checks_log"],
-        "checks_reused_from": RUN["checks_reused_from"],
+        "checks_reused_from": RUN["checks_reused_from"], "checks_load": RUN["checks_load"],
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
@@ -983,7 +1049,7 @@ def finish(out_dir, task, code, reason):
         f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
                                                      "session", "run_dir", "review_only", "timings", "executor",
                                                      "check_fixes", "retries", "diff_bytes",
-                                                     "checks_reused_from")},
+                                                     "checks_reused_from", "checks_load")},
                            ensure_ascii=False) + "\n")
     print(summary)
     return code
@@ -1002,8 +1068,8 @@ def run(args):
         usage("каталог .llm-loop/ не в .gitignore: артефакты попадут в diff ревью (llm-loop init добавит)")
     if args.file and not Path(args.file).is_file():
         usage(f"нет файла задачи: {args.file}")
-    if args.note and not args.cont:
-        usage("--note — пояснение к --continue")
+    if args.note and not (args.cont or args.review_only):
+        usage("--note — пояснение к --continue или решения по находкам для --review-only")
     prev_dir = prev = None
     if args.cont:
         prev_dir, prev = continue_source(args)
@@ -1227,7 +1293,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
                                     or "(нет коммитов, только рабочее дерево)")
     else:
         scope = TASK_SCOPE
-    scope = outside_note(args) + scope
+    scope = outside_note(args) + scope + gate_decisions(args, prev)
     stat = git("diff", "--stat=120", stat_from, RUN["reviewed_tree"]).rstrip()
     review = write(out_dir, "review-1.md", claude(
         REVIEW_PROMPT.format(task=task, report=report, diff=patch, scope=scope, stat=stat, **skills),
@@ -1411,6 +1477,13 @@ def stats(args):
         print(f"ходов исправления красных проверок: {sum(r.get('check_fixes', 0) for r in timed_rows)}, "
               f"повторов после сбоя связи: {sum(r.get('retries', 0) for r in timed_rows)}, "
               f"гейтов без повтора проверок: {sum(1 for r in timed_rows if r.get('checks_reused_from'))}")
+        loads = [x for r in timed_rows for x in r.get("checks_load") or []]
+        if loads:
+            slow = [x for x in loads if x.get("memory_stall_s", 0) + x.get("io_stall_s", 0) > 0.2 * x["s"]]
+            print(f"прогонов проверок с данными о нагрузке: {len(loads)}; ожидание памяти "
+                  f"{sum(x.get('memory_stall_s', 0) for x in loads) / 60:.1f} мин, диска "
+                  f"{sum(x.get('io_stall_s', 0) for x in loads) / 60:.1f} мин; "
+                  f"прогонов, где машина ждала больше 20% времени: {len(slow)}")
     stops = collections.Counter((r["status"], re.sub(r"\s+", " ", r.get("reason", ""))[:90])
                                 for r in rows if r["status"] != "PASS")
     if stops:
@@ -1533,13 +1606,19 @@ RESUME_FLAGS = ("-c", "--continue", "-r", "--resume")
 def epic(args):
     """Сессия оркестратора: интерактивный claude в корне репозитория со skill llm-loop-epic. Порог автосжатия
     задаётся переменной только этому процессу и его потомкам (ревьюеру claude() её не передаёт), а не через
-    /autocompact, который пишет его в пользовательские settings — для всех сессий на машине."""
+    /autocompact, который пишет его в пользовательские settings — для всех сессий на машине.
+    Порог без включённого автосжатия ничего не делает: на tasklerq в settings пользователя стоял
+    autoCompactEnabled: false, и контекст оркестратора при ACW=200k дорос до 249k. Поэтому автосжатие
+    включается тут же, флагом --settings: он сильнее пользовательских settings и действует только на сессию."""
     window = EPIC_COMPACT_WINDOW if args.compact_window is None else args.compact_window
     model = EPIC_MODEL if args.model is None else args.model
     env = dict(os.environ)
+    flags = ["--model", model] if model else []
     if window:
         env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = window
-    cmd = ["claude", *(["--model", model] if model else []), *args.claude_args]
+        env[EPIC_COMPACT_MARK] = "1"  # skill по нему видит, что автосжатие включено (флаги ему не видны)
+        flags += ["--settings", json.dumps({"autoCompactEnabled": True})]
+    cmd = ["claude", *flags, *args.claude_args]
     task = " ".join(args.task)
     resuming = any(a in RESUME_FLAGS or a.startswith("--resume=") for a in args.claude_args)
     if task or not resuming:  # продолженной сессии skill уже загружен, новое сообщение — только с заданием
@@ -1575,7 +1654,9 @@ def main():
     r.add_argument("--continue", dest="cont", metavar="RUN",
                    help="продолжить остановленный запуск (каталог): та же сессия opencode, задача, база, "
                         "--scope и --unlock; новые --scope/--unlock добавляются")
-    r.add_argument("--note", help="пояснение исполнителю и ревьюеру к --continue (например, решение человека)")
+    r.add_argument("--note", help="пояснение исполнителю и ревьюеру к --continue (например, решение человека); "
+                                  "с --review-only — решения по известным находкам, гейт их не повторяет "
+                                  "(в цепочке --after переходят в следующие гейты)")
     r.add_argument("--after", metavar="RUN",
                    help="с --review-only: каталог прошлого гейта той же ветки — ревью только изменений после него")
     r.set_defaults(fn=run)

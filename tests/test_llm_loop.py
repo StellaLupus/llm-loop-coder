@@ -1295,6 +1295,51 @@ def test_repeat_gate_reviews_only_changes_after_previous(dl, repo, monkeypatch):
     assert second["diff_bytes"] != len((run_dir / "diff-0.patch").read_bytes())
 
 
+def test_gate_skips_decided_findings_and_chain_keeps_decisions(dl, repo, monkeypatch, capsys):
+    base = commit_a(repo)
+    code, first, prompt = gate(dl, repo, monkeypatch, base, CHANGES, note="F3 (дубль SQL): не делать")
+    assert code == dl.EXIT_OPEN and first["note"] == "F3 (дубль SQL): не делать"
+    assert "Решения оркестратора" in prompt and "F3 (дубль SQL): не делать" in prompt
+    (repo / "fix.txt").write_text("исправление\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "Исправление по гейту")
+    code, second, prompt = gate(dl, repo, monkeypatch, base, APPROVE, after=first["run_dir"],
+                                note="F7: ограничение в PR")
+    # Решения прошлого гейта цепочки остаются в силе: оркестратору не нужно повторять их каждый раз.
+    assert second["note"] == "F3 (дубль SQL): не делать\nF7: ограничение в PR"
+    assert "F3 (дубль SQL): не делать" in prompt and "F7: ограничение в PR" in prompt
+    (repo / "more.txt").write_text("ещё\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "Ещё пункт")
+    _, third, _ = gate(dl, repo, monkeypatch, base, APPROVE, after=second["run_dir"])
+    assert third["note"] == second["note"]
+    _, plain, prompt = gate(dl, repo, monkeypatch, base, APPROVE)
+    assert plain["note"] is None and "Решения оркестратора" not in prompt
+    with pytest.raises(SystemExit):
+        dl.run(ns(note="решение"))
+    assert "--review-only" in capsys.readouterr().err
+
+
+def test_checks_record_host_load(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    load = result_of(dl)["checks_load"]
+    assert [x["tag"] for x in load] == ["checks-0"] and load[0]["s"] >= 0
+    if Path("/proc/pressure/memory").exists():
+        assert load[0]["memory_stall_s"] >= 0 and len(load[0]["swap_used_mb"]) == 2
+    assert json.loads((dl.RUNS / "ledger.jsonl").read_text())["checks_load"] == load
+    dl.stats(types.SimpleNamespace(since=None))
+    assert "прогонов проверок с данными о нагрузке: 1" in capsys.readouterr().out
+
+
+def test_load_during_counts_stall_between_samples(dl):
+    before = {"load1": 1.0, "memory_stall_us": 1_000_000, "io_stall_us": 0, "swap_used_mb": 100}
+    after = {"load1": 9.5, "memory_stall_us": 61_000_000, "io_stall_us": 2_500_000, "swap_used_mb": 9000}
+    assert dl.load_during(before, after, 120) == {"s": 120, "memory_stall_s": 60.0, "io_stall_s": 2.5,
+                                                  "load1": [1.0, 9.5], "swap_used_mb": [100, 9000]}
+    assert dl.load_during({}, {}, 5) == {"s": 5}  # не Linux: только длительность
+
+
 def test_repeat_gate_refusals(dl, repo, monkeypatch, capsys):
     base = commit_a(repo)
     _, partial, _ = gate(dl, repo, monkeypatch, base, "ок\nCOVERAGE: partial — тесты\nNONBLOCKING: none\nVERDICT: APPROVE")
@@ -1598,16 +1643,20 @@ def test_reviewer_does_not_inherit_orchestrator_compact_window(dl, repo, tmp_pat
     assert dl.claude("ревью", out, "review-1") == "window=unset"
 
 
+ON = ["--settings", '{"autoCompactEnabled": true}']
+
+
 def epic_launch(repo, tmp_path, *argv, env=None):
     """llm-loop epic с поддельным claude: возвращает его аргументы, каталог запуска и порог автосжатия."""
     bindir = tmp_path / "fakebin"
     bindir.mkdir(exist_ok=True)
     log = tmp_path / "claude-args"
     exe = bindir / "claude"
-    exe.write_text(f'#!/bin/sh\n{{ pwd; echo "${{CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}}"; '
+    exe.write_text(f'#!/bin/sh\n{{ pwd; echo "${{CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}}${{LLM_LOOP_EPIC_AUTOCOMPACT:+ on}}"; '
                    f'printf "%s\\n" "$@"; }} > {log}\n')
     exe.chmod(0o755)
-    run_env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}
+    run_env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "LLM_LOOP_EPIC_AUTOCOMPACT")}
     run_env.update(PATH=f"{bindir}:{os.environ['PATH']}", **(env or {}))
     (repo / "sub").mkdir(exist_ok=True)
     p = subprocess.run([str(SCRIPT), "epic", *argv], cwd=repo / "sub", env=run_env, capture_output=True, text=True)
@@ -1619,24 +1668,25 @@ def epic_launch(repo, tmp_path, *argv, env=None):
 def test_epic_starts_skill_with_short_compact_window_in_repo_root(repo, tmp_path):
     cwd, window, args = epic_launch(repo, tmp_path, "пункты", "3.1–3.5", "из", "docs/plan.md")
     assert cwd == repo
-    assert window == "200k"
-    assert args == ["/llm-loop-epic пункты 3.1–3.5 из docs/plan.md"]
+    assert window == "200k on"  # порог и метка для skill
+    # Порог без включённого автосжатия не действует (у пользователя autoCompactEnabled: false в settings).
+    assert args == [*ON, "/llm-loop-epic пункты 3.1–3.5 из docs/plan.md"]
 
 
 def test_epic_without_task_still_loads_skill(repo, tmp_path):
-    assert epic_launch(repo, tmp_path)[2] == ["/llm-loop-epic"]
+    assert epic_launch(repo, tmp_path)[2] == [*ON, "/llm-loop-epic"]
 
 
 def test_epic_takes_window_and_model_from_config_and_flags(repo, tmp_path):
     (repo / ".llm-loop.toml").write_text('epic_compact_window = "300k"\nepic_model = "opus"\n')
     _, window, args = epic_launch(repo, tmp_path, "задание")
-    assert (window, args) == ("300k", ["--model", "opus", "/llm-loop-epic задание"])
+    assert (window, args) == ("300k on", ["--model", "opus", *ON, "/llm-loop-epic задание"])
     _, window, args = epic_launch(repo, tmp_path, "--compact-window", "", "--model", "", "задание")
-    assert (window, args) == ("unset", ["/llm-loop-epic задание"])
+    assert (window, args) == ("unset", ["/llm-loop-epic задание"])  # без порога настройки пользователя не трогаем
 
 
 def test_epic_passes_args_after_dashes_and_resume_sends_no_new_message(repo, tmp_path):
     _, window, args = epic_launch(repo, tmp_path, "--", "--continue", "--permission-mode", "auto")
-    assert (window, args) == ("200k", ["--continue", "--permission-mode", "auto"])
+    assert (window, args) == ("200k on", [*ON, "--continue", "--permission-mode", "auto"])
     _, _, args = epic_launch(repo, tmp_path, "дальше", "--", "--resume", "abc")
-    assert args == ["--resume", "abc", "/llm-loop-epic дальше"]
+    assert args == [*ON, "--resume", "abc", "/llm-loop-epic дальше"]
