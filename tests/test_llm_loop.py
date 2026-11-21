@@ -621,6 +621,17 @@ def test_checks_timeout_kills_whole_group(dl, repo, monkeypatch):
     assert subprocess.run(["pgrep", "-fx", "sleep 53"], capture_output=True).returncode == 1  # никого не осталось
 
 
+def test_checks_timeout_still_records_host_load(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "sleep 53")
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    out = dl.RUNS / "r"
+    out.mkdir(parents=True)
+    with pytest.raises(dl.Stop):
+        dl.checks(out, "checks-0")
+    load = dl.RUN["checks_load"]  # таймаут — тоже случай, где важно знать, тормозила ли машина
+    assert [x["tag"] for x in load] == ["checks-0"] and load[0]["s"] >= 1
+
+
 def test_leftover_excludes_findings_fixed_in_round(dl, repo, monkeypatch):
     def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
         (repo / "a.txt").write_text("b\n")

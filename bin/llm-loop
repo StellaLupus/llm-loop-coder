@@ -934,12 +934,14 @@ def checks(out_dir, tag):
             kill_group(proc)
             proc.wait()
             raise
-    load = {"tag": tag, **load_during(before, host_load(), time.monotonic() - start)}
-    RUN["checks_load"].append(load)
-    stall = load.get("memory_stall_s", 0) + load.get("io_stall_s", 0)
-    if stall > 0.2 * load["s"]:
-        log(f"проверки шли {load['s']:.0f} с, из них машина ждала память/диск {stall:.0f} с "
-            f"(swap {load.get('swap_used_mb', ['?'])[-1]} МБ, load {load.get('load1', ['?'])[-1]})")
+        finally:
+            # Нагрузка нужна и по таймауту/прерыванию: это как раз случай, когда важно знать, тормозила ли машина.
+            load = {"tag": tag, **load_during(before, host_load(), time.monotonic() - start)}
+            RUN["checks_load"].append(load)
+            stall = load.get("memory_stall_s", 0) + load.get("io_stall_s", 0)
+            if stall > 0.2 * load["s"]:
+                log(f"проверки шли {load['s']:.0f} с, из них машина ждала память/диск {stall:.0f} с "
+                    f"(swap {load.get('swap_used_mb', ['?'])[-1]} МБ, load {load.get('load1', ['?'])[-1]})")
     RUN["checks_rc"] = rc
     tail = "\n".join((out_dir / f"{tag}.log").read_text().splitlines()[-80:])
     return rc, tail
