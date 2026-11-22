@@ -159,13 +159,26 @@ def guard(dl, repo, mutate):
     lambda r: (r / ".claude" / "settings.local.json").write_text("{\"permissions\":{}}"),
     lambda r: (r / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\n"),
     lambda r: (r / ".git" / "info" / "exclude").write_text("*.secret\n"),
-    lambda r: (r / ".llm-loop" / "99999999-999999").mkdir(parents=True)
-    or (r / ".llm-loop" / "99999999-999999" / "result.json").write_text("{}"),
-], ids=["opencode.json", ".env", ".claude", "git-hook", "git-info-exclude", "forged-run"])
+], ids=["opencode.json", ".env", ".claude", "git-hook", "git-info-exclude"])
 def test_guard_detects_protected_changes(dl, repo, mutate):
     with pytest.raises(dl.Stop) as e:
         guard(dl, repo, lambda: mutate(repo))
     assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_guard_detects_forged_journal(dl, repo):
+    """Журнал вне проекта: исполнитель с --auto мог бы дописать ledger или подделать result.json другого запуска."""
+    dl.RUNS.mkdir(parents=True)
+    (dl.RUNS / "ledger.jsonl").write_text("{}\n")
+    (dl.RUNS / "20260101-000000").mkdir()
+    (dl.RUNS / "20260101-000000" / "result.json").write_text("{}")
+    for mutate in (lambda: (dl.RUNS / "ledger.jsonl").write_text("{}\n{}\n"),
+                   lambda: (dl.RUNS / "20260101-000000" / "result.json").write_text('{"status": "PASS"}'),
+                   lambda: (dl.RUNS / "20260101-000001").mkdir() or
+                   (dl.RUNS / "20260101-000001" / "result.json").write_text("{}")):
+        with pytest.raises(dl.Stop) as e:
+            guard(dl, repo, mutate)
+        assert e.value.code == dl.EXIT_SAFETY
 
 
 def test_guard_ignores_current_run_dir_and_clean_state(dl, repo):
@@ -173,9 +186,10 @@ def test_guard_ignores_current_run_dir_and_clean_state(dl, repo):
 
 
 def test_guard_ignores_orchestrator_note(dl, repo):
-    (dl.RUNS).mkdir(exist_ok=True)
-    (dl.RUNS / "epic.md").write_text("1. 5.12")
-    guard(dl, repo, lambda: (dl.RUNS / "epic.md").write_text("1. 5.12 — готово, abc"))  # оркестратор во время хода
+    notes = repo / ".llm-loop"
+    notes.mkdir(exist_ok=True)
+    (notes / "epic.md").write_text("1. 5.12")
+    guard(dl, repo, lambda: (notes / "epic.md").write_text("1. 5.12 — готово, abc"))  # оркестратор во время хода
 
 
 def test_guard_detects_head_move(dl, repo):
@@ -463,11 +477,74 @@ def test_run_requires_check_cmd(dl, monkeypatch):
     assert e.value.code == 64
 
 
-def test_run_requires_ignored_artifact_dir(dl, repo):
-    (repo / ".gitignore").write_text("")
-    with pytest.raises(SystemExit) as e:
-        dl.run(ns())
-    assert e.value.code == 64 and not dl.RUNS.exists()
+def test_journal_lives_outside_project(dl, repo, monkeypatch):
+    (repo / ".gitignore").write_text("opencode.json\n.env\n.claude/\n")  # .llm-loop/ больше не нужен в .gitignore
+    sh(repo, "git", "commit", "-qam", "gitignore")
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert repo not in dl.RUNS.parents and (dl.RUNS / "ledger.jsonl").is_file()
+    assert not (repo / ".llm-loop").exists() and result_of(dl)["run_dir"].startswith(str(dl.RUNS))
+    assert dl.home(None) == 0
+
+
+def test_state_home_priority(dl, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", "/x/state")
+    monkeypatch.delenv("LLM_LOOP_HOME", raising=False)
+    assert dl.state_home() == Path("/x/state/llm-loop")
+    monkeypatch.setenv("LLM_LOOP_HOME", "/y/loop")
+    assert dl.state_home() == Path("/y/loop")
+
+
+def load_script(monkeypatch, cwd):
+    monkeypatch.chdir(cwd)
+    loader = importlib.machinery.SourceFileLoader(f"dl_{abs(hash(str(cwd)))}", str(SCRIPT))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def test_worktree_shares_journal_and_config_with_main_repo(dl, repo, monkeypatch, tmp_path):
+    (repo / ".llm-loop.toml").write_text('check_cmd = "make wt"\n')  # вне git: в worktree файла нет
+    wt = tmp_path.parent / f"{tmp_path.name}-wt"
+    sh(repo, "git", "worktree", "add", "-q", str(wt), "-b", "side")
+    assert not (wt / ".llm-loop.toml").exists()
+    other = load_script(monkeypatch, wt)
+    assert other.ROOT == wt and other.MAIN_ROOT == repo == dl.MAIN_ROOT
+    assert other.RUNS == dl.RUNS  # общий журнал: stats, --after и повтор зелёных проверок видят все запуски
+    assert other.CONFIG_FILE == repo / ".llm-loop.toml"
+    other.apply_config(other.load_config())
+    assert other.CHECK_CMD == "make wt"
+    # .git в worktree — файл: настоящие config и hooks защищены по пути основного репозитория.
+    assert str(repo / ".git" / "config") in other.protected_state()
+
+
+def test_run_path_accepts_name_path_and_legacy_prefix(dl, repo):
+    (dl.RUNS / "20260101-000000").mkdir(parents=True)
+    (repo / ".llm-loop" / "20250101-000000").mkdir(parents=True)
+    assert dl.run_path("20260101-000000") == (dl.RUNS / "20260101-000000").resolve()
+    assert dl.run_path(".llm-loop/20260101-000000") == (dl.RUNS / "20260101-000000").resolve()
+    assert dl.run_path(str(dl.RUNS / "20260101-000000")) == (dl.RUNS / "20260101-000000").resolve()
+    assert dl.run_path(".llm-loop/20250101-000000") == (repo / ".llm-loop" / "20250101-000000").resolve()
+
+
+def test_migrate_moves_runs_rewrites_run_dir_and_keeps_notes(dl, repo, capsys):
+    old = repo / ".llm-loop"
+    (old / "20260101-000000").mkdir(parents=True)
+    (old / "20260101-000000" / "result.json").write_text(json.dumps({"run_dir": str(old / "20260101-000000"),
+                                                                     "status": "PASS"}))
+    (old / "20260101-000000" / "task.md").write_text("задача")
+    (old / "ledger.jsonl").write_text(json.dumps({"run_dir": str(old / "20260101-000000"), "status": "PASS"}) + "\n")
+    (old / "epic.md").write_text("записка")
+    assert dl.migrate(None) == 0
+    new = dl.RUNS / "20260101-000000"
+    assert (new / "task.md").is_file() and not (old / "20260101-000000").exists()
+    assert json.loads((new / "result.json").read_text())["run_dir"] == str(new)  # иначе commit и --continue откажут
+    out_dir, res = dl.read_result(".llm-loop/20260101-000000")
+    assert out_dir == new.resolve() and res["status"] == "PASS"
+    assert json.loads((dl.RUNS / "ledger.jsonl").read_text())["run_dir"] == str(new)
+    assert (old / "epic.md").read_text() == "записка" and (old / "ledger.jsonl.migrated").exists()
+    assert dl.migrate(None) == 0 and len((dl.RUNS / "ledger.jsonl").read_text().splitlines()) == 1  # повтор безвреден
+    assert "перенесено запусков: 1" in capsys.readouterr().out
 
 
 def test_init_detects_check_cmd_and_ignores_artifacts(dl, repo):
@@ -1713,7 +1790,10 @@ def epic_launch(repo, tmp_path, *argv, env=None):
     p = subprocess.run([str(SCRIPT), "epic", *argv], cwd=repo / "sub", env=run_env, capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     cwd, window, *args = log.read_text().splitlines()
-    return Path(cwd), window, args
+    # Журнал вне проекта: оркестратору дан доступ к нему (форма «=», иначе claude съест позиционное задание).
+    added = [a for a in args if a.startswith("--add-dir=")]
+    assert len(added) == 1 and "/llm-loop/" in added[0]
+    return Path(cwd), window, [a for a in args if a not in added]
 
 
 def test_epic_starts_skill_with_short_compact_window_in_repo_root(repo, tmp_path):

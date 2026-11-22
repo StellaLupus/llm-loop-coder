@@ -49,19 +49,19 @@ cd ~/work_home/llm-loop-coder && make install     # симлинки: ~/.local/b
 
 ```sh
 cd ваш-проект
-llm-loop init                       # .llm-loop.toml (check_cmd угадывается) + .llm-loop/ в .gitignore
+llm-loop init                       # .llm-loop.toml (check_cmd угадывается) + .llm-loop/ в .gitignore (записки оркестратора)
 llm-loop run -f задание.md          # образец задания: docs/task-template.md
-cat .llm-loop/*/result.json         # итог последнего запуска
+cat "$(llm-loop home)"/*/result.json   # итоги запусков (журнал лежит вне проекта)
 llm-loop commit -m "Сообщение"      # если PASS
 ```
 
 Остальные команды:
 
 ```sh
-llm-loop run --continue .llm-loop/<запуск> [--note "решение"] [--scope GLOB] [--unlock GLOB]
+llm-loop run --continue <запуск> [--note "решение"] [--scope GLOB] [--unlock GLOB]
                                     # продолжить остановленный запуск (INFRA, OPEN, SAFETY после решения человека)
 llm-loop run --review-only --base <коммит>                         # гейт ветки: ревью + проверки, без правок
-llm-loop run --review-only --base <коммит> --after .llm-loop/<гейт>   # повторный гейт: только новое
+llm-loop run --review-only --base <коммит> --after <гейт>   # повторный гейт: только новое
 llm-loop run --review-only ... --note "F3: не делать — причина"     # гейт не повторяет решённые находки
 llm-loop stats [--since ISO]        # статусы, время шагов, причины остановок
 llm-loop leftovers [--since ISO] [ЗАПУСК ...]   # находки, оставшиеся после PASS, текстом
@@ -121,7 +121,7 @@ llm-loop spent [--since ISO]        # расход на Claude
 | `reuse_green_checks` | `true` | Гейт берёт результат проверок прошлого запуска с тем же деревом и той же `check_cmd`; `false` — проверки в гейте всегда заново (например, если тесты зависят от внешнего окружения) |
 | `impl_rules` | `[]` | Доп. правила в промпт исполнителя |
 | `forbidden`, `forbidden_extra` | манифесты зависимостей, lock-файлы, Makefile, Dockerfile, CI, `migrations/*` | Нельзя менять без `--unlock` |
-| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `result.json`/`ledger.jsonl` в `.llm-loop` | Сверка sha256 до/после хода исполнителя; отслеживаемые git шаблоны (`.env.example`, `*.sample`) не защищены — их правка идёт в diff |
+| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml` (и журнал вне проекта — всегда, см. «Артефакты») | Сверка sha256 до/после хода исполнителя; отслеживаемые git шаблоны (`.env.example`, `*.sample`) не защищены — их правка идёт в diff |
 | `executor_deny` | `execute`, `opencode_worktree_*`, `opencode_session_*` | Инструменты opencode, запрещённые исполнителю |
 | `executor_mcp_allow` | `[]` | MCP-серверы из `opencode.json`, которые исполнителю всё же можно (по умолчанию запрещены все) |
 | `shared_service` | `false` | Общий фоновый сервис opencode вместо `--standalone` (запретов opencode нет) |
@@ -153,7 +153,7 @@ forbidden_extra = ["openspec/specs/*"]
    индекс не трогается. Коммит берёт только файлы запуска и только если дерево не изменилось после ревью.
 2. **HEAD до/после хода** исполнителя: самовольный commit — SAFETY.
 3. **Хеши защищённых путей** (в `.gitignore` их не видит снимок): `.env*`, `.claude`, `.git/hooks`, `.git/info`
-   (там `exclude`), `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, итоги запусков в `.llm-loop`,
+   (там `exclude`), `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `ledger.jsonl` и `result.json` журнала (он лежит вне проекта, а `--auto` разрешает писать куда угодно),
    `bin/`, `skills/`, `.git/config`, `.git/hooks`, `.git/info` самого инструмента, skill ревьюера
    (`~/.claude/skills/<review_skill>`), `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.config/opencode`.
    Любое изменение — SAFETY, и оно перекрывает любой сбой исполнителя (включая падение opencode и прерывание).
@@ -207,10 +207,18 @@ forbidden_extra = ["openspec/specs/*"]
 
 ## Артефакты запуска
 
-`.llm-loop/<время>/`: `task.md`, `impl.jsonl` (сырой поток opencode), `impl.md`, `checks-N.log`,
+`<журнал>/<время>/` (журнал — `llm-loop home`): `task.md`, `impl.jsonl` (сырой поток opencode), `impl.md`, `checks-N.log`,
 `checks-N-fixK.jsonl/.md/.log` (ход исправления красных проверок и их повтор), `diff-N.patch`, `delta-0.patch`
 (повторный гейт: изменения после прошлого), `review-1.md`, `respond-N.md`, `validate-N.md`, `result.json`,
-`summary.md`; `.llm-loop/ledger.jsonl` — журнал запусков (для `llm-loop spent` и `stats`).
+`summary.md`; `<журнал>/ledger.jsonl` — журнал запусков (для `llm-loop spent` и `stats`).
+Журнал лежит вне проекта: `$LLM_LOOP_HOME`, иначе `$XDG_STATE_HOME/llm-loop`, иначе `~/.local/state/llm-loop`, в подкаталоге
+`<имя репозитория>-<хеш пути>`. Артефакты не попадают в снимки дерева и diff, исполнитель не видит чужие ревью, а у всех
+worktree одного репозитория журнал общий (в `result.json` и ledger поле `worktree`; `.llm-loop.toml` в worktree берётся
+из основного репозитория). Запуск принимает имя из журнала, путь или `.llm-loop/<запуск>`. Запуски старой версии из
+`.llm-loop/` проекта переносит `llm-loop migrate` (переписывает `run_dir`, ledger → `ledger.jsonl.migrated`); записки
+оркестратора (`epic.md`, `pr.md`) остаются в `.llm-loop/`, поэтому он по-прежнему в `.gitignore`. `llm-loop epic` даёт сессии
+доступ к журналу (`--add-dir`); из обычной сессии Claude Code чтение `result.json` вне проекта спросит разрешение —
+добавьте `Read(~/.local/state/llm-loop/**)` в разрешения.
 В `result.json`, кроме итога: `timings` (секунды по шагам: `impl`, `fix`, `checks`, `review`, `respond`,
 `validate`, `total`), `executor` (время shell-команд исполнителя и сколько раз он сам гонял полные проверки),
 `check_fixes`, `retries`, `diff_bytes`, `checks_load` (по прогону проверок: длительность, сколько секунд

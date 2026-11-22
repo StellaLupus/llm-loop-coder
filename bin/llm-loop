@@ -4,7 +4,7 @@
 Исполнитель — opencode (любая модель, `провайдер/модель`), ревьюер и валидатор — Claude (`claude -p`).
 Запускается из корня любого git-репозитория; настройки проекта — в .llm-loop.toml.
 
-    llm-loop init                      создать .llm-loop.toml и добавить .llm-loop/ в .gitignore
+    llm-loop init                      создать .llm-loop.toml и добавить .llm-loop/ в .gitignore (записки оркестратора)
     llm-loop run "задача"              полный цикл
     llm-loop run -f task.md            задача из файла
     llm-loop run --skip-impl --base HEAD   реализация уже в дереве, начать с ревью
@@ -17,6 +17,8 @@
                                        продолжить прерванный или остановленный запуск в той же сессии opencode
     llm-loop run --review-only --base REF --after RUN
                                        повторный гейт: закрытие находок прошлого гейта и только новые изменения
+    llm-loop home                      каталог журнала этого репозитория (запуски и ledger.jsonl)
+    llm-loop migrate                   перенести запуски и ledger из .llm-loop/ проекта в этот каталог
     llm-loop spent [--since ISO]       сколько потрачено на ревью/валидацию (по ledger)
     llm-loop stats [--since ISO]       на что ушло время: статусы, шаги, причины остановок (по ledger)
     llm-loop leftovers [--since ISO]   находки, оставшиеся после PASS, текстом — для следующих заданий и PR
@@ -25,7 +27,10 @@
                                        автосжатия epic_compact_window только для этой сессии
 
 Один запуск = одна сессия opencode: ответ на ревью идёт в тот же контекст, где писался код.
-Результаты каждого шага лежат в .llm-loop/<время>/, итог — в result.json.
+Результаты каждого шага лежат вне проекта: <состояние>/<репо>/<время>/, итог — в result.json; `llm-loop home`
+печатает этот каталог. Состояние — $LLM_LOOP_HOME, иначе $XDG_STATE_HOME/llm-loop, иначе ~/.local/state/llm-loop;
+<репо> — имя основного репозитория и хеш его пути, поэтому у всех worktree одного репозитория общий журнал.
+Старые запуски из .llm-loop/ в проекте переносит `llm-loop migrate`.
 
 Коды возврата: 0 PASS, 1 не закрыто (нужен разбор; сюда же правки вне --scope), 2 сбой инфраструктуры
 (opencode/claude/проверки/таймаут), 3 нарушение безопасности (commit, правки запрещённых без --unlock
@@ -48,6 +53,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import statistics
 import subprocess
@@ -93,10 +99,10 @@ DEFAULTS = {
     "forbidden_extra": [],
     # Защищённые пути обычно в .gitignore, поэтому снимок дерева их не видит: сверяем sha256 до и после
     # хода исполнителя. Пути от корня репозитория (файл, каталог или glob) или абсолютные.
+    # Журнал (ledger.jsonl и result.json запусков) лежит вне проекта и хешируется всегда, см. protected_state.
+    # Записки оркестратора в .llm-loop/ (epic.md, pr.md) не защищены: он правит их и во время запуска.
     "protected": ["opencode.json", "opencode.jsonc", ".opencode", ".llm-loop.toml", ".git/config", ".git/hooks",
-                  ".git/info", ".env*", ".claude",
-                  # epic.md — записка оркестратора: он правит её и во время запуска, ложный SAFETY не нужен.
-                  ".llm-loop/ledger.jsonl", ".llm-loop/*/result.json"],
+                  ".git/info", ".env*", ".claude"],
     "protected_extra": [],
     # Инструменты opencode, запрещённые исполнителю (имя или шаблон, как в permission). execute — Code Mode:
     # из него вызываются любые MCP; opencode_worktree_*/opencode_session_* — управление worktree и сессиями.
@@ -321,8 +327,33 @@ try:
                                         stderr=subprocess.DEVNULL).strip())
 except (subprocess.CalledProcessError, FileNotFoundError):
     usage("запускайте из git-репозитория")
-RUNS = ROOT / ".llm-loop"
+
+
+def main_repo_root():
+    """Корень основного репозитория: у worktree общий с ним git-common-dir, а у линкованного worktree ROOT другой."""
+    try:
+        common = Path(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                              cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()).resolve()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return ROOT
+    return common.parent if common.name == ".git" else common
+
+
+def state_home():
+    if os.environ.get("LLM_LOOP_HOME"):
+        return Path(os.environ["LLM_LOOP_HOME"]).expanduser()
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "llm-loop"
+
+
+MAIN_ROOT = main_repo_root()
+# Журнал вне проекта: артефакты не попадают в снимки дерева и diff, исполнитель не листает чужие ревью,
+# а worktree одного репозитория делят ledger (stats, --after и повтор зелёных проверок видят все запуски).
+RUNS = state_home() / f"{MAIN_ROOT.name}-{hashlib.sha1(str(MAIN_ROOT).encode()).hexdigest()[:8]}"
+LEGACY_RUNS = MAIN_ROOT / ".llm-loop"
+# Настройки лежат вне git, поэтому в worktree их нет: берём из основного репозитория.
 CONFIG_FILE = ROOT / ".llm-loop.toml"
+if not CONFIG_FILE.exists() and (MAIN_ROOT / ".llm-loop.toml").exists():
+    CONFIG_FILE = MAIN_ROOT / ".llm-loop.toml"
 
 
 def loads_jsonc(text):
@@ -637,6 +668,10 @@ def protected_state(skip=None):
             roots += [m for m in sorted(ROOT.glob(entry)) if m not in templates]
         else:
             roots.append(ROOT / entry)
+    # Исполнитель может писать и вне проекта (--auto), а журнал — единственное, чему верит оркестратор.
+    roots += [RUNS / "ledger.jsonl", *sorted(RUNS.glob("*/result.json")), CONFIG_FILE]
+    if MAIN_ROOT != ROOT:  # в worktree .git — файл: config, hooks и info общие и лежат в основном репозитории
+        roots += [MAIN_ROOT / ".git" / name for name in ("config", "hooks", "info")]
     files = []
     for r in roots:
         files += [r] if r.is_file() else sorted(r.rglob("*")) if r.is_dir() else []
@@ -1083,6 +1118,7 @@ def finish(out_dir, task, code, reason):
         "check_cmd": CHECK_CMD, "checks_tree": RUN["checks_tree"], "checks_log": RUN["checks_log"],
         "checks_reused_from": RUN["checks_reused_from"], "checks_load": RUN["checks_load"],
         "impl_models": RUN["impl_models"], "check_timeouts": RUN["check_timeouts"],
+        "worktree": str(ROOT) if ROOT != MAIN_ROOT else None,
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
@@ -1090,13 +1126,13 @@ def finish(out_dir, task, code, reason):
     summary = (f"{status}: {reason}\nartifacts: {out_dir}\nresult: {out_dir}/result.json\n"
                f"opencode сессия: {sess or '-'}" + (f" (открыть: opencode -s {sess})" if sess else "") + "\n")
     write(out_dir, "summary.md", summary)
-    RUNS.mkdir(exist_ok=True)
+    RUNS.mkdir(parents=True, exist_ok=True)
     with open(RUNS / "ledger.jsonl", "a") as f:
         f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
                                                      "session", "run_dir", "review_only", "timings", "executor",
                                                      "check_fixes", "retries", "diff_bytes",
                                                      "checks_reused_from", "checks_load", "impl_models",
-                                                     "check_timeouts")},
+                                                     "check_timeouts", "worktree")},
                            ensure_ascii=False) + "\n")
     print(summary)
     return code
@@ -1111,8 +1147,6 @@ def run(args):
         usage("--rounds не может быть отрицательным")
     if not CHECK_CMD:
         usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
-    if subprocess.run(["git", "check-ignore", "-q", ".llm-loop/x"], cwd=ROOT).returncode != 0:
-        usage("каталог .llm-loop/ не в .gitignore: артефакты попадут в diff ревью (llm-loop init добавит)")
     if args.file and not Path(args.file).is_file():
         usage(f"нет файла задачи: {args.file}")
     if args.note and not (args.cont or args.review_only):
@@ -1166,9 +1200,19 @@ def run(args):
             signal.signal(s, handler)
 
 
+def run_path(run):
+    """Каталог запуска по аргументу: путь, имя запуска из журнала или (до `llm-loop migrate`) путь из .llm-loop/."""
+    p = Path(run)
+    if not p.exists() and p.parts[:-1] in ((), (".llm-loop",)):
+        for base in (RUNS, LEGACY_RUNS):
+            if (base / p.name).is_dir():
+                return (base / p.name).resolve()
+    return p.resolve()
+
+
 def read_result(run):
     """result.json запуска по пути к его каталогу (для --continue и --after); нет или чужой — ошибка вызова."""
-    out_dir = Path(run).resolve()
+    out_dir = run_path(run)
     try:
         result = json.loads((out_dir / "result.json").read_text())
     except (OSError, ValueError):
@@ -1431,7 +1475,7 @@ def latest_run():
 def commit(args):
     if args.accept_open and not args.reason:
         usage("--accept-open требует --reason (решение арбитра попадёт в result.json)")
-    out_dir = Path(args.run).resolve() if args.run else latest_run()
+    out_dir = run_path(args.run) if args.run else latest_run()
     res_path = out_dir / "result.json"
     result = json.loads(res_path.read_text())
     if result.get("run_dir") != str(out_dir):
@@ -1482,6 +1526,60 @@ def ledger_rows(since=None):
     ledger = RUNS / "ledger.jsonl"
     rows = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()] if ledger.exists() else []
     return [r for r in rows if not since or r.get("ts", "") >= since]
+
+
+def home(args):
+    print(RUNS)
+    return 0
+
+
+def migrate(args):
+    """Перенос запусков и ledger.jsonl из .llm-loop/ проекта в журнал вне проекта. Записки оркестратора
+    (epic*.md, pr*.md) остаются на месте. run_dir внутри result.json и ledger переписывается: commit и
+    --continue сверяют его с каталогом запуска."""
+    if not LEGACY_RUNS.is_dir():
+        print(f"{LEGACY_RUNS} нет: переносить нечего")
+        return 0
+    RUNS.mkdir(parents=True, exist_ok=True)
+    moved, skipped = 0, []
+    for d in sorted(LEGACY_RUNS.iterdir()):
+        if not (d.is_dir() and re.fullmatch(r"\d{8}-\d{6}(-\d+)?", d.name)):
+            continue
+        if (RUNS / d.name).exists():
+            skipped.append(d.name)
+            continue
+        shutil.move(str(d), str(RUNS / d.name))
+        res = RUNS / d.name / "result.json"
+        if res.is_file():
+            try:
+                data = json.loads(res.read_text())
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("run_dir"):
+                data["run_dir"] = str(RUNS / d.name)
+                res.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        moved += 1
+    old_ledger, new_ledger = LEGACY_RUNS / "ledger.jsonl", RUNS / "ledger.jsonl"
+    rows = 0
+    if old_ledger.is_file():
+        lines = []
+        for line in old_ledger.read_text().splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("run_dir"):
+                row["run_dir"] = str(RUNS / Path(row["run_dir"]).name)
+            lines.append(row)
+        have = {json.loads(x).get("run_dir") for x in new_ledger.read_text().splitlines() if x.strip()} \
+            if new_ledger.is_file() else set()
+        fresh = [r for r in lines if r.get("run_dir") not in have]
+        with open(new_ledger, "a") as f:
+            f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in fresh)
+        rows = len(fresh)
+        old_ledger.rename(LEGACY_RUNS / "ledger.jsonl.migrated")
+    print(f"перенесено запусков: {moved}, строк ledger: {rows} → {RUNS}"
+          + (f"; уже были там и остались в .llm-loop/: {', '.join(skipped)}" if skipped else ""))
+    return 0
 
 
 def spent(args):
@@ -1574,7 +1672,7 @@ def finding_text(text, fid):
 def leftovers(args):
     """Находки, пережившие PASS (не мешали вердикту, отклонены, приняты арбитром), — с текстом и ответом
     исполнителя: оркестратору не нужно перечитывать ревью каждого запуска и вести их список руками."""
-    dirs = [Path(r).resolve() for r in args.runs] or sorted(p.parent for p in RUNS.glob("*/result.json"))
+    dirs = [run_path(r) for r in args.runs] or sorted(p.parent for p in RUNS.glob("*/result.json"))
     shown = 0
     for out_dir in dirs:
         try:
@@ -1678,6 +1776,10 @@ def epic(args):
     model = EPIC_MODEL if args.model is None else args.model
     env = dict(os.environ)
     flags = ["--model", model] if model else []
+    RUNS.mkdir(parents=True, exist_ok=True)
+    # Журнал вне проекта: без этого каждое чтение result.json оркестратором спрашивало бы разрешение.
+    # Форма с «=»: после «--add-dir путь» claude принял бы за каталог и позиционное задание.
+    flags.append(f"--add-dir={RUNS}")
     if window:
         env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = window
         env[EPIC_COMPACT_MARK] = "1"  # skill по нему видит, что автосжатие включено (флаги ему не видны)
@@ -1730,6 +1832,10 @@ def main():
     c.add_argument("--accept-open", action="store_true", help="принять OPEN-запуск по решению арбитра")
     c.add_argument("--reason", help="обоснование решения арбитра (для --accept-open)")
     c.set_defaults(fn=commit)
+    h = sub.add_parser("home", help="каталог журнала этого репозитория")
+    h.set_defaults(fn=home)
+    mg = sub.add_parser("migrate", help="перенести запуски и ledger из .llm-loop/ проекта в журнал вне проекта")
+    mg.set_defaults(fn=migrate)
     s = sub.add_parser("spent", help="сумма расходов на Claude по ledger")
     s.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
     s.set_defaults(fn=spent)
