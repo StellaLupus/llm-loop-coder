@@ -339,6 +339,13 @@ def main_repo_root():
     return common.parent if common.name == ".git" else common
 
 
+def child_env(**extra):
+    """Окружение дочерних процессов. cwd=ROOT меняет каталог, но не переменную PWD, а opencode берёт рабочий
+    каталог именно из неё: запущенный из другого каталога (скрипт, оболочка в основном репозитории) llm-loop
+    отправлял исполнителя править не тот репозиторий — на переигровке в worktree он читал и правил бы основной."""
+    return {**os.environ, "PWD": str(ROOT), **extra}
+
+
 def state_home():
     if os.environ.get("LLM_LOOP_HOME"):
         return Path(os.environ["LLM_LOOP_HOME"]).expanduser()
@@ -727,7 +734,8 @@ def retire_session(sid, out_dir, tag):
     и подняли PostgreSQL через sudo в другом проекте). Сохраняем сессию в каталог запуска и удаляем."""
     cmd = ["opencode", "session"]
     flag = [] if SHARED_SERVICE else ["--standalone"]
-    opts = dict(cwd=ROOT, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+    opts = dict(cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+                check=True)
     try:
         with open(out_dir / f"{tag}.session.json", "w") as f:
             subprocess.run(cmd + ["export", sid] + flag, stdout=f, **opts)
@@ -760,7 +768,7 @@ def started_background(part):
 def opencode(prompt, out_dir, tag, model, session=None, title=None):
     """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl."""
     mark = uuid.uuid4().hex
-    cmd, env = ["opencode", "run"], {**os.environ, TURN_MARK: mark}
+    cmd, env = ["opencode", "run"], child_env(**{TURN_MARK: mark})
     if not SHARED_SERVICE:
         cmd.append("--standalone")
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(EXECUTOR_CONFIG)
@@ -903,7 +911,7 @@ def claude(prompt, out_dir, tag):
            f"--allowedTools={REVIEWER_TOOLS}", f"--disallowedTools={REVIEWER_DENY}"]
     # Короткий порог автосжатия, с которым запущена сессия оркестратора, ревьюеру не передаём: diff гейта
     # бывает больше 100 тыс. токенов, и сжатие посреди ревью потеряло бы его.
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}
+    env = {k: v for k, v in child_env().items() if k != "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}
     try:
         with timed(tag.split("-")[0]):
             res = subprocess.run(cmd, cwd=ROOT, input=prompt, capture_output=True, text=True,
@@ -999,7 +1007,7 @@ def checks_once(out_dir, tag):
     before, start = host_load(), time.monotonic()
     with timed("checks"), open(out_dir / f"{tag}.log", "w") as f:
         # Своя группа процессов: по таймауту убиваем и потомков sh (cargo, make), а не только саму оболочку.
-        proc = subprocess.Popen(CHECK_CMD, shell=True, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=f,
+        proc = subprocess.Popen(CHECK_CMD, shell=True, cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL, stdout=f,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         try:
             rc = proc.wait(timeout=CHECK_TIMEOUT)
@@ -1278,8 +1286,8 @@ def restore_session(prev_dir, prev):
         return prev.get("session")  # ход закончился нормально (SAFETY, OPEN): сессия на месте
     cmd = ["opencode", "session", "import", str(saved[-1])] + ([] if SHARED_SERVICE else ["--standalone"])
     try:
-        out = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
-                             check=True).stdout
+        out = subprocess.run(cmd, cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL, capture_output=True,
+                             text=True, timeout=60, check=True).stdout
     except (OSError, subprocess.SubprocessError) as e:
         log(f"  opencode: не удалось импортировать сессию из {saved[-1].name} ({type(e).__name__}), начну новую")
         return None
@@ -1774,7 +1782,7 @@ def epic(args):
     включается тут же, флагом --settings: он сильнее пользовательских settings и действует только на сессию."""
     window = EPIC_COMPACT_WINDOW if args.compact_window is None else args.compact_window
     model = EPIC_MODEL if args.model is None else args.model
-    env = dict(os.environ)
+    env = child_env()
     flags = ["--model", model] if model else []
     RUNS.mkdir(parents=True, exist_ok=True)
     # Журнал вне проекта: без этого каждое чтение result.json оркестратором спрашивало бы разрешение.

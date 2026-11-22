@@ -749,6 +749,17 @@ def test_impl_model_is_recorded_and_summarized(dl, repo, monkeypatch, capsys):
     assert "исполнитель по моделям" in out and "p/model-x: запусков 1" in out
 
 
+def test_child_processes_get_pwd_of_the_repo_not_of_the_caller(dl, repo, monkeypatch):
+    """opencode берёт рабочий каталог из PWD, а не из getcwd: при чужом PWD исполнитель правил бы чужой репозиторий."""
+    monkeypatch.setenv("PWD", "/somewhere/else")
+    assert dl.child_env()["PWD"] == str(repo) and dl.child_env(X="1")["X"] == "1"
+    monkeypatch.setattr(dl, "CHECK_CMD", 'printf %s "$PWD"')
+    out = dl.RUNS / "r"
+    out.mkdir(parents=True)
+    dl.checks_once(out, "checks-0")
+    assert (out / "checks-0.log").read_text() == str(repo)
+
+
 def test_leftover_excludes_findings_fixed_in_round(dl, repo, monkeypatch):
     def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
         (repo / "a.txt").write_text("b\n")
