@@ -663,6 +663,21 @@ def tracked_templates(entry):
     return {ROOT / f for f in tracked if f and f.endswith(TEMPLATE_SUFFIXES)}
 
 
+def file_digest(p):
+    """sha256 файла. Для .git/config секции [branch "…"] не учитываем: git push -u, checkout -b и pull пишут их
+    сами, а исполнить код они не могут (core.fsmonitor, alias, remote.*.uploadpack остаются под защитой). Иначе работа
+    человека в основном репозитории во время запуска в worktree давала ложный SAFETY (так и было на tasklerq)."""
+    if p.name == "config" and p.parent.name == ".git":
+        keep, skipping = [], False
+        for line in p.read_text(errors="replace").splitlines():
+            if line.lstrip().startswith("["):
+                skipping = line.lstrip().startswith("[branch ")
+            if not skipping:
+                keep.append(line)
+        return hashlib.sha256("\n".join(keep).encode()).hexdigest()
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
 def protected_state(skip=None):
     """sha256 защищённых путей. skip — каталог текущего запуска (его пишем мы сами)."""
     roots = builtin_protected()
@@ -692,7 +707,7 @@ def protected_state(skip=None):
             key = str(p)
         if key in ORCHESTRATOR_FILES:
             continue
-        state[key] = hashlib.sha256(p.read_bytes()).hexdigest()
+        state[key] = file_digest(p)
     return state
 
 

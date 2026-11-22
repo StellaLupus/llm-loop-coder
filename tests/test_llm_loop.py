@@ -181,6 +181,17 @@ def test_guard_detects_forged_journal(dl, repo):
         assert e.value.code == dl.EXIT_SAFETY
 
 
+def test_guard_tolerates_branch_sections_in_git_config_but_not_code_hooks(dl, repo):
+    cfg = repo / ".git" / "config"
+    guard(dl, repo, lambda: sh(repo, "git", "config", "branch.feat.remote", "origin"))  # push -u / checkout -b человека
+    for key, val in (("core.fsmonitor", "touch /tmp/x"), ("alias.st", "!sh -c id"), ("remote.origin.uploadpack", "x")):
+        with pytest.raises(dl.Stop) as e:
+            guard(dl, repo, lambda: sh(repo, "git", "config", key, val))
+        assert e.value.code == dl.EXIT_SAFETY, key
+        sh(repo, "git", "config", "--unset", key)
+    assert "[branch" in cfg.read_text()
+
+
 def test_guard_ignores_current_run_dir_and_clean_state(dl, repo):
     guard(dl, repo, lambda: (dl.RUNS / "current" / "impl.jsonl").write_text("поток"))
 
