@@ -72,6 +72,9 @@ DEFAULTS = {
     "turn_timeout": 3000,                           # секунд на один ход opencode
     "claude_timeout": 1200,                         # секунд на ревью/валидацию
     "check_timeout": 1800,                          # секунд на проверки проекта
+    # Повторов проверок после таймаута до INFRA: на tasklerq три таймаута из четырёх случились на дереве, которое
+    # следующий запуск прошёл за 6 мин (машина стояла в ожидании диска). 0 — таймаут сразу INFRA.
+    "check_timeout_retries": 1,
     "check_fix_turns": 2,                           # ходов исполнителя на красные проверки (без вызова Claude)
     # Гейт не гоняет проверки, если ровно это дерево уже прошло те же проверки в прошлом запуске (обычно —
     # в только что закоммиченном пункте). false — проверки в гейте всегда заново.
@@ -403,7 +406,7 @@ def apply_config(cfg, discover_mcp=True):
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
-    global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL
+    global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
@@ -411,6 +414,7 @@ def apply_config(cfg, discover_mcp=True):
     REVIEW_SKILL, RESPOND_SKILL = cfg["review_skill"], cfg["respond_skill"]
     TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT = cfg["turn_timeout"], cfg["claude_timeout"], cfg["check_timeout"]
     CHECK_FIX_TURNS, REUSE_GREEN_CHECKS = cfg["check_fix_turns"], cfg["reuse_green_checks"]
+    CHECK_TIMEOUT_RETRIES = cfg["check_timeout_retries"]
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
     EPIC_COMPACT_WINDOW, EPIC_MODEL = cfg["epic_compact_window"], cfg["epic_model"]
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
@@ -464,7 +468,7 @@ def fresh_run():
             # Дерево и лог последнего прогона проверок, если он зелёный (после красного — None): по ним гейт
             # находит, что это дерево уже проверено (tree в result.json — то, что смотрел ревьюер).
             "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": [],
-            "checks_load": []}
+            "checks_load": [], "impl_models": [], "check_timeouts": 0}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -816,6 +820,8 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
     """Ход исполнителя под охраной: --auto одобряет всё, что явно не запрещено, поэтому «без commit» и
     «не трогать защищённое» держим проверкой после хода, а не доверием к промпту."""
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+    if model not in RUN["impl_models"]:
+        RUN["impl_models"].append(model)  # какая модель реально работала: в конфиге её меняют между эпиками
 
     def attempt(prompt, tag, session, title=None):
         """Ход с одним повтором после сбоя связи. Возвращает (сессия, текст, метка хода, давшего текст)."""
@@ -917,7 +923,43 @@ def load_during(before, after, seconds):
     return row
 
 
+def process_snapshot():
+    """Что делала машина в момент таймаута проверок: топ процессов по CPU и число процессов по именам.
+    На tasklerq load average доходил до 253 при почти нулевом ожидании памяти, а по логам понять, кто
+    порождал процессы (тесты, компиляция, чужие задачи), было нечем."""
+    try:
+        res = subprocess.run(["ps", "-eo", "pid,ppid,pgid,pcpu,pmem,etimes,stat,comm,args", "--sort=-pcpu"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return "ps недоступен\n"
+    lines = res.stdout.splitlines()
+    names = collections.Counter(line.split(None, 8)[7] for line in lines[1:] if len(line.split(None, 8)) > 7)
+    counts = ", ".join(f"{n} × {c}" for n, c in names.most_common(12))
+    top = "\n".join(line[:200] for line in lines[:21])
+    return f"процессов всего: {len(lines) - 1}\nпо именам: {counts}\nтоп по CPU:\n{top}\n"
+
+
 def checks(out_dir, tag):
+    """Прогон проверок. Таймаут: снимок процессов в `<tag>.timeout.txt`, лог зависшего прогона —
+    `<tag>.timeout1.log`, затем до check_timeout_retries повторов; не помогли — INFRA."""
+    for attempt in range(CHECK_TIMEOUT_RETRIES + 1):
+        try:
+            return checks_once(out_dir, tag)
+        except CheckTimeout as e:
+            if attempt >= CHECK_TIMEOUT_RETRIES:
+                raise Stop(EXIT_INFRA, f"проверки не уложились в {CHECK_TIMEOUT} с (check_timeout)"
+                           + (f", повторов {attempt}" if attempt else "") + ", процессы убиты")
+            log(f"проверки не уложились в {CHECK_TIMEOUT} с; снимок процессов — {tag}.timeout.txt, повтор "
+                f"{attempt + 1}/{CHECK_TIMEOUT_RETRIES}")
+            (out_dir / f"{tag}.log").replace(out_dir / f"{tag}.timeout{attempt + 1}.log")
+            RUN["check_timeouts"] += 1
+
+
+class CheckTimeout(Exception):
+    pass
+
+
+def checks_once(out_dir, tag):
     log(f"проверки: {CHECK_CMD}")
     before, start = host_load(), time.monotonic()
     with timed("checks"), open(out_dir / f"{tag}.log", "w") as f:
@@ -927,9 +969,10 @@ def checks(out_dir, tag):
         try:
             rc = proc.wait(timeout=CHECK_TIMEOUT)
         except subprocess.TimeoutExpired:
+            write(out_dir, f"{tag}.timeout.txt", process_snapshot())  # до kill: нужны живые процессы
             kill_group(proc)
             proc.wait()
-            raise Stop(EXIT_INFRA, f"проверки не уложились в {CHECK_TIMEOUT} с (check_timeout), процессы убиты")
+            raise CheckTimeout()
         except BaseException:
             kill_group(proc)
             proc.wait()
@@ -1039,6 +1082,7 @@ def finish(out_dir, task, code, reason):
         "diff_bytes": RUN["diff_bytes"], "out_of_scope": RUN["out_of_scope"],
         "check_cmd": CHECK_CMD, "checks_tree": RUN["checks_tree"], "checks_log": RUN["checks_log"],
         "checks_reused_from": RUN["checks_reused_from"], "checks_load": RUN["checks_load"],
+        "impl_models": RUN["impl_models"], "check_timeouts": RUN["check_timeouts"],
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
@@ -1051,7 +1095,8 @@ def finish(out_dir, task, code, reason):
         f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
                                                      "session", "run_dir", "review_only", "timings", "executor",
                                                      "check_fixes", "retries", "diff_bytes",
-                                                     "checks_reused_from", "checks_load")},
+                                                     "checks_reused_from", "checks_load", "impl_models",
+                                                     "check_timeouts")},
                            ensure_ascii=False) + "\n")
     print(summary)
     return code
@@ -1486,6 +1531,22 @@ def stats(args):
                   f"{sum(x.get('memory_stall_s', 0) for x in loads) / 60:.1f} мин, диска "
                   f"{sum(x.get('io_stall_s', 0) for x in loads) / 60:.1f} мин; "
                   f"прогонов, где машина ждала больше 20% времени: {len(slow)}")
+    models = collections.defaultdict(list)
+    for r in rows:
+        if not r.get("review_only") and r.get("impl_models"):
+            models[", ".join(r["impl_models"])].append(r)
+    if models:
+        print("исполнитель по моделям (запуски, где модель записана):")
+        for name, rs in sorted(models.items(), key=lambda kv: -len(kv[1])):
+            ok = [r for r in rs if r["status"] == "PASS"]
+            impl = [r["timings"]["impl"] / 60 for r in ok if r.get("timings", {}).get("impl")]
+            print(f"  {name}: запусков {len(rs)} ({by_status(rs)}), PASS с раундом ответа на ревью "
+                  f"{sum(1 for r in ok if r.get('rounds'))} из {len(ok)}, ход в PASS: медиана "
+                  f"{statistics.median(impl) if impl else 0:.1f} мин, ходов исправления проверок "
+                  f"{sum(r.get('check_fixes', 0) for r in rs)}")
+    timeouts = sum(r.get("check_timeouts", 0) for r in rows)
+    if timeouts:
+        print(f"таймаутов проверок (с автоповтором): {timeouts}; снимки процессов — <запуск>/*.timeout.txt")
     stops = collections.Counter((r["status"], re.sub(r"\s+", " ", r.get("reason", ""))[:90])
                                 for r in rows if r["status"] != "PASS")
     if stops:
@@ -1571,6 +1632,7 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # review_model = "claude-sonnet-5-5"               # ревьюер и валидатор
 # review_budget_usd = 3.0                          # потолок на один вызов claude -p
 # check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
+# check_timeout_retries = 1                        # повторов проверок после таймаута до INFRA (0 — сразу INFRA)
 # epic_compact_window = "200k"                     # порог автосжатия сессии llm-loop epic ("" — не задавать)
 # epic_model = ""                                  # модель сессии llm-loop epic (пусто — по умолчанию claude)
 

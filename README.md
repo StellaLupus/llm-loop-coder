@@ -114,6 +114,7 @@ llm-loop spent [--since ISO]        # расход на Claude
 | `review_budget_usd` | `3.0` | Потолок на один вызов `claude -p` |
 | `review_skill`, `respond_skill` | `code-review-and-quality`, `receiving-code-review` | Skills, которые просят загрузить ревьюера/исполнителя |
 | `turn_timeout`, `claude_timeout`, `check_timeout` | 3000, 1200, 1800 с | Дедлайны; превышение — INFRA |
+| `check_timeout_retries` | 1 | Повторов проверок после таймаута до INFRA. При таймауте пишутся `checks-N.timeout.txt` (снимок процессов: топ по CPU, число по именам) и `checks-N.timeout1.log` (лог зависшего прогона); 0 — сразу INFRA |
 | `check_fix_turns` | `2` | Сколько ходов исполнитель получает на красные проверки (с их логом, без Claude); `0` — сразу OPEN |
 | `epic_compact_window` | `200k` | Порог автосжатия сессии `llm-loop epic` (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, 100k–1M); `""` — не задавать |
 | `epic_model` | пусто | Модель сессии `llm-loop epic`; пусто — модель claude по умолчанию |
@@ -214,7 +215,9 @@ forbidden_extra = ["openspec/specs/*"]
 `validate`, `total`), `executor` (время shell-команд исполнителя и сколько раз он сам гонял полные проверки),
 `check_fixes`, `retries`, `diff_bytes`, `checks_load` (по прогону проверок: длительность, сколько секунд
 машина ждала память и диск по PSI, load average и swap до и после — чтобы медленные проверки можно было
-отличить от перегруженной машины; сводка — в `llm-loop stats`), а также `head` и `args` — по ним работает `--continue`. Сессию opencode можно открыть и продолжить руками: `opencode -s <id>`.
+отличить от перегруженной машины; сводка — в `llm-loop stats`), `impl_models` (какие модели исполнителя
+реально работали в запуске; `stats` сводит запуски по моделям), `check_timeouts` (сколько прогонов проверок убито
+по таймауту и повторено), а также `head` и `args` — по ним работает `--continue`. Сессию opencode можно открыть и продолжить руками: `opencode -s <id>`.
 В stderr запуска видно, чем занят исполнитель (`opencode: edit src/x.rs`, `opencode: shell make test`); после
 5 минут без событий пишется `нет событий N с` — процесс жив, модель думает или идёт долгая команда.
 

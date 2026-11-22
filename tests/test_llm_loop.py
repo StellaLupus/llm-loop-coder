@@ -612,6 +612,7 @@ def test_opencode_error_event_as_string(dl, repo, tmp_path, monkeypatch):
 def test_checks_timeout_kills_whole_group(dl, repo, monkeypatch):
     monkeypatch.setattr(dl, "CHECK_CMD", "sleep 53 & sleep 53")
     monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT_RETRIES", 0)
     out = dl.RUNS / "r"
     out.mkdir(parents=True)
     with pytest.raises(dl.Stop) as e:
@@ -624,12 +625,51 @@ def test_checks_timeout_kills_whole_group(dl, repo, monkeypatch):
 def test_checks_timeout_still_records_host_load(dl, repo, monkeypatch):
     monkeypatch.setattr(dl, "CHECK_CMD", "sleep 53")
     monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT_RETRIES", 0)
     out = dl.RUNS / "r"
     out.mkdir(parents=True)
     with pytest.raises(dl.Stop):
         dl.checks(out, "checks-0")
     load = dl.RUN["checks_load"]  # таймаут — тоже случай, где важно знать, тормозила ли машина
     assert [x["tag"] for x in load] == ["checks-0"] and load[0]["s"] >= 1
+
+
+def test_checks_timeout_retries_once_and_keeps_snapshot(dl, repo, monkeypatch):
+    marker = repo / "hung-once"
+    # Первый прогон зависает, второй — зелёный: машина стояла, а не тесты сломаны.
+    monkeypatch.setattr(dl, "CHECK_CMD", f"if [ -e {marker} ]; then echo ok; else touch {marker}; sleep 53; fi")
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT_RETRIES", 1)
+    out = dl.RUNS / "r"
+    out.mkdir(parents=True)
+    rc, tail = dl.checks(out, "checks-0")
+    assert rc == 0 and "ok" in tail and dl.RUN["check_timeouts"] == 1
+    assert "процессов всего" in (out / "checks-0.timeout.txt").read_text()
+    assert (out / "checks-0.timeout1.log").exists()
+    assert [x["tag"] for x in dl.RUN["checks_load"]] == ["checks-0", "checks-0"]
+
+
+def test_checks_timeout_twice_is_infra_with_retry_count(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "sleep 53")
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT_RETRIES", 1)
+    out = dl.RUNS / "r"
+    out.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.checks(out, "checks-0")
+    assert e.value.code == dl.EXIT_INFRA and "повторов 1" in e.value.reason
+    assert dl.RUN["check_timeouts"] == 1
+
+
+def test_impl_model_is_recorded_and_summarized(dl, repo, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "p/model-x")
+    stub(dl, monkeypatch, edit_a(repo), lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert result_of(dl)["impl_models"] == ["p/model-x"]
+    assert json.loads((dl.RUNS / "ledger.jsonl").read_text())["impl_models"] == ["p/model-x"]
+    dl.stats(types.SimpleNamespace(since=None))
+    out = capsys.readouterr().out
+    assert "исполнитель по моделям" in out and "p/model-x: запусков 1" in out
 
 
 def test_leftover_excludes_findings_fixed_in_round(dl, repo, monkeypatch):
