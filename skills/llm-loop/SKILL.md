@@ -53,9 +53,14 @@ description: Отправить одну задачу в opencode, прогна�
   путей, **все MCP-серверы проекта** (`<сервер>_*`) и `execute` (Code Mode, через него MCP достижимы).
   Разрешить сервер — `executor_mcp_allow`; `shared_service = true` вернёт общий сервис opencode без запретов.
 - Ревьюер видит только чтение и `git diff/log/show/status` и не наследует разрешения проекта.
-  Транспорт — `claude -p` (`review_transport = "claude"`) или opencode с read-only конфигом
+  Транспорт — `claude -p` (`review_transport = "claude"`), opencode с read-only конфигом
   (`review_transport = "opencode"`, `review_model = провайдер/модель`, например `alibaba-token-plan/glm-5.3` —
-  другое семейство, чем исполнитель).
+  другое семейство, чем исполнитель) или парное ревью (`review_transport = "dual"`,
+  `review_models = [модель1, модель2]` другого семейства, чем исполнитель): два независимых ревьюера
+  параллельно, вердикт по OR, покрытие худшее, находки сквозняком с пометкой «подтверждено двумя»;
+  валидация PASS = оба PASS. Отказ стороны — INFRA с именем стороны, без тихой деградации до одного
+  ревьюера. Исполнитель получает merged-ревью (`review-1.md`); стороны — `review-1-a/b.md`,
+  `review_sides` в result.json.
 - Защищённые пути (`.env*`, `.claude`, `.git/hooks`, `.git/info`, `opencode.json`, `.opencode`, `.llm-loop.toml`, сам инструмент, глобальные настройки
   Claude и opencode) сверяются по sha256 до и после хода исполнителя; нарушение — код 3.
   Отслеживаемые git шаблоны под этими glob-путями (`.env.example`, `*.sample`, `*.template`, `*.dist`) не защищены:

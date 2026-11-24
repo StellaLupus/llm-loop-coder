@@ -76,8 +76,10 @@ DEFAULTS = {
     "escalate_model": "",                           # модель для раундов ≥2; пусто — та же, что impl_model
     "review_model": "claude-sonnet-5-5",
     # Транспорт ревьюера/валидатора: "claude" — claude -p на подписке; "opencode" — opencode run с read-only
-    # конфигом, review_model тогда провайдер/модель (например alibaba-token-plan/glm-5.3).
+    # конфигом, review_model тогда провайдер/модель (например alibaba-token-plan/glm-5.3); "dual" — два
+    # независимых ревьюера параллельно (модели из review_models), слияние вердиктов по OR.
     "review_transport": "claude",
+    "review_models": [],                            # для dual: ровно две различные модели провайдер/модель
     "review_budget_usd": 3.0,                       # потолок на один вызов claude -p (только транспорт claude)
     "review_skill": "code-review-and-quality",      # skill ревьюера и валидатора (в ~/.claude/skills)
     "respond_skill": "receiving-code-review",       # skill исполнителя при ответе на ревью
@@ -485,6 +487,7 @@ def apply_config(cfg, discover_mcp=True):
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
+    global REVIEW_MODELS
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
@@ -501,6 +504,7 @@ def apply_config(cfg, discover_mcp=True):
     EXECUTOR_DENY = list(cfg["executor_deny"])
     EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN)  # --unlock — в pipeline
     REVIEW_TRANSPORT = cfg["review_transport"]
+    REVIEW_MODELS = list(cfg["review_models"])
     REVIEWER_CONFIG = reviewer_config(EXECUTOR_MCP)
 
 
@@ -536,19 +540,29 @@ def load_config():
         usage("check_fix_turns: нужно целое число ходов, не меньше 0")
     if cfg["epic_endpoint"] not in ("", "token-plan"):
         usage("epic_endpoint: допустимы '' (обычный Claude Code) или 'token-plan'")
-    if cfg["review_transport"] not in ("claude", "opencode"):
-        usage("review_transport: допустимы 'claude' или 'opencode'")
+    if cfg["review_transport"] not in ("claude", "opencode", "dual"):
+        usage("review_transport: допустимы 'claude', 'opencode' или 'dual'")
     if cfg["review_transport"] == "opencode" and "/" not in cfg["review_model"]:
         usage("review_model для review_transport=opencode: провайдер/модель (например alibaba-token-plan/glm-5.3)")
+    if cfg["review_transport"] == "dual":
+        models = cfg["review_models"]
+        if len(models) != 2 or len(set(models)) != 2 or any("/" not in m for m in models):
+            usage("review_models для review_transport=dual: ровно две различные модели провайдер/модель "
+                  "(например kimi-code-plan-global/k3.1-pro и alibaba-token-plan/glm-5.3)")
     return cfg
 
 
 apply_config(DEFAULTS, discover_mcp=False)
 
 
+def zero_tokens():
+    """Свежий словарь токенов (мутируется): общая схема для RUN и sink стороны dual."""
+    return {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+
+
 def fresh_run():
     return {"cost_usd": 0.0, "opencode_cost_usd": 0.0,
-            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0},
+            "tokens": zero_tokens(),
             "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
             "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False,
             "background": [], "started": time.monotonic(), "timings": {}, "check_fixes": 0, "retries": 0,
@@ -557,6 +571,14 @@ def fresh_run():
             # находит, что это дерево уже проверено (tree в result.json — то, что смотрел ревьюер).
             "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": [],
             "checks_load": [], "impl_models": [], "check_timeouts": 0}
+
+
+def metric_sink():
+    """Приёмник метрик одной стороны dual-ревью: стоимость/токены/время копятся сюда, а не в общий RUN
+    (два потока иначе делали бы read-modify-write в RUN["timings"] — гонка и сумма вместо wall пары)."""
+    return {"opencode_cost_usd": 0.0,
+            "tokens": zero_tokens(),
+            "timings": {}}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -568,13 +590,15 @@ def log(msg):
 
 
 @contextlib.contextmanager
-def timed(kind):
-    """Копит длительность шага в RUN["timings"][kind] — из неё result.json и `llm-loop stats`."""
+def timed(kind, timings=None):
+    """Копит длительность шага в RUN["timings"][kind] (или в переданный словарь — sink стороны dual)
+    — из неё result.json и `llm-loop stats`."""
+    target = RUN["timings"] if timings is None else timings
     start = time.monotonic()
     try:
         yield
     finally:
-        RUN["timings"][kind] = round(RUN["timings"].get(kind, 0) + time.monotonic() - start, 1)
+        target[kind] = round(target.get(kind, 0) + time.monotonic() - start, 1)
 
 
 def is_full_check(command):
@@ -639,6 +663,64 @@ def parse_ids(text, key):
     if not m or m[-1].strip().strip("`*").lower() == "none":
         return []
     return [x.strip().strip("`*") for x in m[-1].split(",") if x.strip().strip("`*")]
+
+
+F_HEAD_DECOR = r"[\s#>*_`\-\[]*"  # разметка перед id находки (формат заголовков у ревьюера плавает)
+
+
+def finding_ids(text):
+    """id находок в порядке появления заголовков."""
+    return list(dict.fromkeys(m.group(1) for m in re.finditer(rf"^{F_HEAD_DECOR}(F\d+)\b", text, re.M)))
+
+
+def file_lines(text):
+    """Нормализованные file:line (basename:line) из текста находки — для механического кросс-рефа дублей.
+    Путь с '/' или '.' (bin/llm-loop:123, src/x.rs:10); F-id и голые числа не считаем путями."""
+    out = set()
+    for p, n in re.findall(r"([\w./-]+):(\d+)", text):
+        if re.fullmatch(r"F\d+", p) or not ("/" in p or "." in p):
+            continue
+        out.add(f"{p.rsplit('/', 1)[-1]}:{n}")
+    return out
+
+
+def merge_reviews(a, b, mode="review"):
+    """Слияние двух независимых ревью (dual). Чистая функция: merged-текст заканчивается синтезированными
+    итоговыми строками формата, поэтому downstream разбирает его теми же last_verdict/coverage_gap/parse_ids
+    (берут последнюю строку). review: вердикт OR, покрытие худшее, находки B перенумерованы за max(F-id) A,
+    NONBLOCKING объединён со сдвигом, совпавшие по file:line помечены «подтверждено двумя». validate: PASS
+    только при обоих PASS, OPEN_FINDINGS объединены без сдвига (id общие из merged-ревью), покрытие не проверяется."""
+    if mode == "validate":
+        verdict = "PASS" if last_verdict(a) == "PASS" and last_verdict(b) == "PASS" else "FAIL"
+        ids = list(dict.fromkeys(parse_ids(a, "OPEN_FINDINGS") + parse_ids(b, "OPEN_FINDINGS")))
+        return f"{a}\n\n{b}\n\nOPEN_FINDINGS: {','.join(ids) or 'none'}\nVERDICT: {verdict}"
+    verdict = "APPROVE" if last_verdict(a) == "APPROVE" and last_verdict(b) == "APPROVE" else "CHANGES_REQUESTED"
+    gap_a, gap_b = coverage_gap(a), coverage_gap(b)
+    gaps = [f"сторона {s}: {g}" for s, g in (("A", gap_a), ("B", gap_b)) if g]
+    coverage = "COVERAGE: partial — " + "; ".join(gaps) if gaps else "COVERAGE: full"
+    a_ids = finding_ids(a)
+    a_nb = [x for x in parse_ids(a, "NONBLOCKING") if re.fullmatch(r"F\d+", x)]
+    shift = max((int(f[1:]) for f in a_ids + a_nb), default=0)  # и заголовки, и NONBLOCKING A (без коллизий)
+
+    def shifted(fid):  # токены формата не по шаблону (аннотации, prose) passes through — не роняем слияние
+        return f"F{int(fid[1:]) + shift}" if re.fullmatch(r"F\d+", fid) else fid
+
+    # F-ids в цитатах кода (fenced-блоки) не трогаем: исполнитель сверяет находку с кодом, не с выдуманными id
+    b_renum = "".join(p if p.startswith("```") else re.sub(r"\bF(\d+)\b", lambda m: f"F{int(m.group(1)) + shift}", p)
+                      for p in re.split(r"(```.*?```)", b, flags=re.S))
+    b_blocks = {f: file_lines(finding_text(b, f)) for f in finding_ids(b)}
+    a_marked = a
+    for fa in a_ids:
+        loc_a = file_lines(finding_text(a, fa))
+        if not loc_a:
+            continue
+        for fb, loc_b in b_blocks.items():
+            if loc_a & loc_b:
+                a_marked = re.sub(rf"^({F_HEAD_DECOR}{fa}\b[^\n]*)",
+                                  rf"\1 — подтверждено двумя ({fa}≈{shifted(fb)})", a_marked, count=1, flags=re.M)
+                break
+    nb = list(dict.fromkeys(parse_ids(a, "NONBLOCKING") + [shifted(x) for x in parse_ids(b, "NONBLOCKING")]))
+    return f"{a_marked}\n\n{b_renum}\n\n{coverage}\nNONBLOCKING: {','.join(nb) or 'none'}\nVERDICT: {verdict}"
 
 
 def limits_text(args):
@@ -830,11 +912,17 @@ def started_background(part):
     return inp.get("background") is True or str(state.get("output", "")).lstrip().startswith(BACKGROUND_MARK)
 
 
-def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None, timeout=None, executor=True):
+def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None, timeout=None, executor=True,
+             sink=None):
     """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl.
     executor=False — ход ревьюера: свой конфиг и таймаут, всегда --standalone (в общем сервисе запретов нет),
-    сессия и метрики исполнителя не записываются, сессия создаётся архивной."""
+    сессия и метрики исполнителя не записываются, сессия создаётся архивной. sink — приёмник метрик стороны
+    dual (стоимость/токены/время копятся в него, а не в RUN)."""
+    if sink is not None and sink.get("cancelled"):  # прерывание: сторона не начинает новый ход (в т.ч. догон)
+        raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
     mark = uuid.uuid4().hex
+    if sink is not None:
+        sink["mark"] = mark  # review_dual гасит стороны по метке при KeyboardInterrupt
     cmd, env = ["opencode", "run"], child_env(**{TURN_MARK: mark})
     if not SHARED_SERVICE or not executor:
         cmd.append("--standalone")
@@ -853,7 +941,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
     sid = session
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT if timeout is None else timeout
-    with timed(kind), open(out_dir / f"{tag}.jsonl", "w") as raw:
+    metrics = RUN if sink is None else sink
+    with timed(kind, metrics["timings"]), open(out_dir / f"{tag}.jsonl", "w") as raw:
         # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                                 env=env, start_new_session=True)
@@ -896,8 +985,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
                     texts[part.get("messageID")] = part.get("text", "")
                 elif part.get("type") == "step-finish":
                     # Стоимость и токены каждого шага: у подписочных провайдеров cost=0, токены — реальный расход.
-                    RUN["opencode_cost_usd"] += part.get("cost", 0) or 0
-                    t, tok = part.get("tokens") or {}, RUN["tokens"]
+                    metrics["opencode_cost_usd"] += part.get("cost", 0) or 0
+                    t, tok = part.get("tokens") or {}, metrics["tokens"]
                     cache = t.get("cache") or {}
                     for key in ("input", "output", "reasoning"):
                         tok[key] += t.get(key, 0) or 0
@@ -990,16 +1079,19 @@ REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых стр�
 """
 
 
-def review_opencode(prompt, out_dir, tag):
+def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
     """Ход ревьюера в opencode под охраной: read-only держим проверкой результата (check_guards), как у
     исполнителя. Сбой связи — INFRA с удалением прерванной сессии (фоновый сервис не должен доделывать её
-    без запретов). Не-Claude модели могут забыть итоговые строки — один догон за форматом в той же сессии."""
-    head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+    без запретов). Не-Claude модели могут забыть итоговые строки — один догон за форматом в той же сессии.
+    model/guards/sink — для dual: модель стороны, общую охрану владеет review_dual (guards=False), метрики
+    стороны копятся в sink."""
+    model = REVIEW_MODEL if model is None else model
+    head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
 
     def call(p, t, s=None):
         try:
-            return opencode(p, out_dir, t, REVIEW_MODEL, session=s, config=REVIEWER_CONFIG,
-                            timeout=CLAUDE_TIMEOUT, executor=False, title="llm-loop: ревью")
+            return opencode(p, out_dir, t, model, session=s, config=REVIEWER_CONFIG,
+                            timeout=CLAUDE_TIMEOUT, executor=False, title="llm-loop: ревью", sink=sink)
         except Transient as e:
             if e.sid:
                 retire_session(e.sid, out_dir, t)
@@ -1014,12 +1106,79 @@ def review_opencode(prompt, out_dir, tag):
             text = f"{text}\n\n{listing}"
         return text
     finally:
-        check_guards(head, before, out_dir)
+        if guards:
+            check_guards(head, before, out_dir)
+
+
+def review_dual(prompt, out_dir, tag):
+    """Параллельное ревью двумя моделями (REVIEW_MODELS) с детерминированным слиянием. Общая охрана
+    снимается до старта пары и проверяется после обеих; метрики сторон копятся в sink и сливаются в RUN
+    в один поток (без гонки), timings.<kind> — wall пары. Отказ любой стороны — INFRA с именем стороны,
+    тихой деградации до одного ревьюера нет. Прерывание гасит оба хода по TURN_MARK."""
+    head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+    mode = "validate" if tag.startswith("validate") else "review"
+    kind = tag.split("-")[0]
+    sinks = [metric_sink(), metric_sink()]
+    texts, errors = [None, None], [None, None]
+
+    def run_side(i):
+        try:
+            texts[i] = review_opencode(prompt, out_dir, f"{tag}-{'ab'[i]}", model=REVIEW_MODELS[i],
+                                       guards=False, sink=sinks[i])
+        except BaseException as e:  # Stop/Transient: фиксируем, вторая сторона доделывает (не убиваем её)
+            errors[i] = e
+
+    threads = [threading.Thread(target=run_side, args=(i,), name=f"review-{tag}-{'ab'[i]}", daemon=True)
+               for i in range(2)]
+    start = time.monotonic()
+    for t in threads:
+        t.start()
+    interrupt = None
+    try:
+        for t in threads:
+            t.join()
+    except KeyboardInterrupt as e:  # также Interrupted (SIGTERM/SIGHUP): сохраняем тип для диагностики
+        interrupt = e
+        for s in sinks:
+            s["cancelled"] = True  # сторона не начнёт новый ход; opencode проверяет флаг до Popen
+            if s.get("mark"):
+                kill_marked(s["mark"])  # гасим текущий ход; прерванную сессию retire сама сторона
+        for t in threads:  # best-effort ожидание после kill; повторный сигнал не блокируем (потоки daemon)
+            try:
+                t.join(timeout=5)
+            except KeyboardInterrupt:
+                pass
+    finally:
+        for s in sinks:
+            RUN["opencode_cost_usd"] += s["opencode_cost_usd"]
+            for k, v in s["tokens"].items():
+                RUN["tokens"][k] += v
+        RUN["timings"][kind] = round(RUN["timings"].get(kind, 0) + time.monotonic() - start, 1)
+        check_guards(head, before, out_dir)  # нарушение важнее любого сбоя: перекроет INFRA
+    if interrupt is not None:
+        raise interrupt
+    for i, e in enumerate(errors):
+        if e is not None:
+            reason = e.reason if isinstance(e, Stop) else str(e)
+            raise Stop(EXIT_INFRA, f"ревью: сторона {'AB'[i]} ({REVIEW_MODELS[i]}): {reason}")
+    sides = []
+    for i, text in enumerate(texts):
+        (out_dir / f"{tag}-{'ab'[i]}.md").write_text(text)
+        side = {"side": "AB"[i], "model": REVIEW_MODELS[i], "verdict": last_verdict(text),
+                "time_s": sinks[i]["timings"].get(kind, 0), "tokens": sinks[i]["tokens"]}
+        if mode == "review":
+            side["coverage"] = "partial" if coverage_gap(text) else "full"
+        sides.append(side)
+    RUN.setdefault("review_sides", []).extend(sides)
+    return merge_reviews(texts[0], texts[1], mode=mode)
 
 
 def claude(prompt, out_dir, tag):
-    """Ревью и валидация: claude -p на подписке пользователя (review_transport=claude) либо opencode
-    с read-only конфигом (review_transport=opencode, review_model — провайдер/модель)."""
+    """Ревью и валидация: claude -p на подписке пользователя (review_transport=claude), opencode
+    с read-only конфигом (review_transport=opencode, review_model — провайдер/модель) либо два
+    независимых ревьюера параллельно со слиянием (review_transport=dual, review_models)."""
+    if REVIEW_TRANSPORT == "dual":
+        return review_dual(prompt, out_dir, tag)
     if REVIEW_TRANSPORT == "opencode":
         return review_opencode(prompt, out_dir, tag)
     # --setting-sources user --strict-mcp-config: ревьюер не наследует allow-правила проекта
@@ -1234,6 +1393,7 @@ def finish(out_dir, task, code, reason):
         "run_dir": str(out_dir), "session": RUN.get("session"), "rounds": RUN["rounds"],
         "cost_usd": round(RUN["cost_usd"], 3), "opencode_cost_usd": round(RUN["opencode_cost_usd"], 3),
         "tokens": RUN["tokens"], "verdicts": RUN["verdicts"],
+        "review_sides": RUN.get("review_sides", []),
         "open_findings": RUN["open_findings"], "leftover_findings": RUN["leftover_findings"],
         "responses": RUN["responses"], "checks_rc": RUN["checks_rc"], "allow_dirty": RUN["allow_dirty"],
         "review_only": RUN["review_only"], "background_turns": RUN["background"],
@@ -1495,7 +1655,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         raise Stop(EXIT_OPEN, f"проверки красные (код {rc}) после ходов исправления: {len(notes)}; "
                               f"ревью не запускалось, см. checks-0*.log; нужен человек")
 
-    log(f"ревью ({REVIEW_MODEL})")
+    log(f"ревью ({' ∥ '.join(REVIEW_MODELS) if REVIEW_TRANSPORT == 'dual' else REVIEW_MODEL})")
     patch = diff("diff-0")
     stat_from = base
     if args.review_only and args.after:
@@ -1564,7 +1724,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
 
         rc, tail, session, notes = green_checks(args, base, out_dir, f"checks-{rnd}", session, model)
         report += fixed(notes)
-        log(f"валидация ({REVIEW_MODEL})")
+        log(f"валидация ({' ∥ '.join(REVIEW_MODELS) if REVIEW_TRANSPORT == 'dual' else REVIEW_MODEL})")
         val = write(out_dir, f"validate-{rnd}.md", claude(
             VALIDATE_PROMPT.format(review=review, report=report, diff=diff(f"diff-{rnd}"), check_cmd=CHECK_CMD,
                                    check_rc=rc, check_tail=tail, outside=outside_note(args), **skills),
@@ -1794,7 +1954,7 @@ def finding_text(text, fid):
     строки или служебной. Формат заголовков у ревьюера плавает (`**F1 (major) — …`, `### F1 · major`)."""
     out, on = [], False
     for line in text.splitlines():
-        head = re.match(r"[\s#>*_`\-\[]*(F\d+)\b", line)
+        head = re.match(rf"{F_HEAD_DECOR}(F\d+)\b", line)
         if head or re.match(r"\W*(COVERAGE|NONBLOCKING|OPEN_FINDINGS|VERDICT)\b", line):
             if on:
                 break
@@ -1819,7 +1979,9 @@ def leftovers(args):
             continue
         answers = {f["id"]: f for r in res.get("responses", []) for f in r["findings"]}
         # Сначала последняя валидация: в ней находка описана по состоянию после ответа исполнителя.
-        sources = sorted(out_dir.glob("validate-*.md"), reverse=True) + [out_dir / "review-1.md"]
+        # Per-side артефакты dual (-a/-b/-fmt) исключаем: merged несёт сквозную нумерацию, стороны — свою.
+        sources = sorted((f for f in out_dir.glob("validate-*.md")
+                          if not re.search(r"-(?:[ab]|fmt)\.md$", f.name)), reverse=True) + [out_dir / "review-1.md"]
         texts = [f.read_text() for f in sources if f.is_file()]
         commit = f", коммит {res['commit'][:9]}" if res.get("commit") else ""
         print(f"## {out_dir.name} — {res.get('task', '')} ({res['status']}{commit})\n")
@@ -1865,6 +2027,8 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # review_model = "claude-sonnet-5-5"               # ревьюер и валидатор
 # review_transport = "opencode"                    # ревьюер через opencode: review_model = провайдер/модель
                                                    # (например alibaba-token-plan/glm-5.3); read-only конфиг
+# review_transport = "dual"                        # парное ревью: две модели параллельно, слияние вердиктов по OR
+# review_models = ["kimi-code-plan-global/k3.1-pro", "alibaba-token-plan/glm-5.3"]  # ровно две различные модели
 # review_budget_usd = 3.0                          # потолок на один вызов claude -p (транспорт claude)
 # check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
 # check_timeout_retries = 1                        # повторов проверок после таймаута до INFRA (0 — сразу INFRA)

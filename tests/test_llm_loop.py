@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import threading
 import time
 import types
 from pathlib import Path
@@ -124,6 +125,113 @@ def test_matches_forbidden(dl):
     assert dl.matches("requirements-dev.txt", dl.FORBIDDEN, anywhere=True)
     assert not dl.matches("crates/api/Cargo.toml", ["Cargo.toml"])  # без anywhere — только от корня
     assert not dl.matches("src/capture/mod.rs", dl.FORBIDDEN, anywhere=True)
+
+
+# ---------- слияние dual-ревью ----------
+
+def side(findings=(), coverage="COVERAGE: full", nb="NONBLOCKING: none", verdict="VERDICT: APPROVE"):
+    return "\n".join([*findings, coverage, nb, verdict])
+
+
+def test_merge_reviews_verdict_or(dl):
+    a = side()
+    b = side(findings=["**F1 (major) — src/x.rs:10**: проблема"], verdict="VERDICT: CHANGES_REQUESTED")
+    assert dl.last_verdict(dl.merge_reviews(a, b)) == "CHANGES_REQUESTED"
+    assert dl.last_verdict(dl.merge_reviews(b, a)) == "CHANGES_REQUESTED"
+    assert dl.last_verdict(dl.merge_reviews(side(), side())) == "APPROVE"
+
+
+def test_merge_reviews_missing_verdict_is_not_approve(dl):
+    assert dl.last_verdict(dl.merge_reviews("без вердикта", side())) == "CHANGES_REQUESTED"
+    assert dl.last_verdict(dl.merge_reviews(side(), side(verdict="VERDICT: PASS"), mode="validate")) == "FAIL"
+
+
+def test_merge_reviews_coverage_worst(dl):
+    a = side()
+    b = side(coverage="COVERAGE: partial — не прочитал src/y.rs")
+    merged = dl.merge_reviews(a, b)
+    gap = dl.coverage_gap(merged)
+    assert gap and "не прочитал src/y.rs" in gap
+    assert dl.coverage_gap(dl.merge_reviews(side(), side())) is None
+    no_line = dl.merge_reviews(side(), "текст без строки покрытия\nVERDICT: APPROVE")
+    assert dl.coverage_gap(no_line)  # отсутствие COVERAGE у стороны — тоже partial
+
+
+def test_merge_reviews_renumbers_b_findings_and_nonblocking(dl):
+    a = side(findings=["**F1 (minor) — src/a.rs:1**: первое", "**F2 (minor) — src/b.rs:2**: второе"],
+             nb="NONBLOCKING: F2", verdict="VERDICT: CHANGES_REQUESTED")
+    b = side(findings=["**F1 (minor) — src/c.rs:3**: третье", "**F2 (minor) — src/d.rs:4**: четвёртое",
+                       "**F3 (nit) — src/e.rs:5**: пятое"],
+             nb="NONBLOCKING: F1,F3", verdict="VERDICT: CHANGES_REQUESTED")
+    merged = dl.merge_reviews(a, b)
+    assert "первое" in dl.finding_text(merged, "F1")
+    assert "второе" in dl.finding_text(merged, "F2")
+    assert "третье" in dl.finding_text(merged, "F3")     # B F1 → F3 (сдвиг на max A = 2)
+    assert "четвёртое" in dl.finding_text(merged, "F4")
+    assert "пятое" in dl.finding_text(merged, "F5")
+    assert dl.parse_ids(merged, "NONBLOCKING") == ["F2", "F3", "F5"]  # A F2 + B F1→F3, F3→F5
+
+
+def test_merge_reviews_confirmed_by_both(dl):
+    a = side(findings=["**F1 (major) — src/owner.rs:145**: ложное событие аудита"],
+             verdict="VERDICT: CHANGES_REQUESTED")
+    b = side(findings=["**F1 (minor) — src/home.rs:12**: мёртвый параметр",
+                       "**F2 (major) — src/owner.rs:145**: то же ложное событие"],
+             verdict="VERDICT: CHANGES_REQUESTED")
+    merged = dl.merge_reviews(a, b)
+    assert "подтверждено двумя (F1≈F3)" in merged  # B F2 → F3; пометка на находке A
+    assert "мёртвый параметр" in dl.finding_text(merged, "F2")  # не совпавшая находка B без пометки
+    other = dl.merge_reviews(a, side(findings=["**F1 (major) — src/other.rs:9**: другое"]))
+    assert "подтверждено двумя" not in other
+
+
+def test_merge_reviews_validate_mode(dl):
+    a = "всё закрыто\nOPEN_FINDINGS: none\nVERDICT: PASS"
+    b = "F1 не закрыт\nOPEN_FINDINGS: F1\nVERDICT: FAIL"
+    merged = dl.merge_reviews(a, b, mode="validate")
+    assert dl.last_verdict(merged) == "FAIL"
+    assert dl.parse_ids(merged, "OPEN_FINDINGS") == ["F1"]
+    assert "COVERAGE:" not in merged  # покрытие у валидатора не проверяется
+    both = dl.merge_reviews(a, "закрыто\nOPEN_FINDINGS: none\nVERDICT: PASS", mode="validate")
+    assert dl.last_verdict(both) == "PASS" and dl.parse_ids(both, "OPEN_FINDINGS") == []
+
+
+def test_merge_reviews_validate_open_findings_union_no_shift(dl):
+    a = "F2 не закрыт\nOPEN_FINDINGS: F2\nVERDICT: FAIL"
+    b = "F1 и F2 не закрыты\nOPEN_FINDINGS: F1,F2\nVERDICT: FAIL"
+    merged = dl.merge_reviews(a, b, mode="validate")
+    assert dl.parse_ids(merged, "OPEN_FINDINGS") == ["F2", "F1"]  # общие id, без сдвига и дублей
+
+
+def test_merge_reviews_malformed_nonblocking_tokens_do_not_crash(dl):
+    a = side(findings=["**F1 (minor) — src/a.rs:1**: первое"])
+    b = side(findings=["**F1 (minor) — src/c.rs:3**: третье", "**F2 (nit) — src/d.rs:4**: четвёртое"],
+             nb="NONBLOCKING: F1 (nit), F2.")  # аннотации/точки — не роняем слияние ValueError
+    merged = dl.merge_reviews(a, b)
+    assert "четвёртое" in dl.finding_text(merged, "F3")  # B F2 → F3 (сдвиг max A = 1)
+    assert "F1 (nit)" in dl.parse_ids(merged, "NONBLOCKING")  # не-F-id токен проходит как есть
+
+
+def test_merge_reviews_shift_includes_a_nonblocking_ids(dl):
+    a = side(findings=["**F1 (minor) — src/a.rs:1**: первое"], nb="NONBLOCKING: F3")  # F3 без заголовка
+    b = side(findings=["**F1 (minor) — src/c.rs:3**: третье"])
+    merged = dl.merge_reviews(a, b)
+    assert "третье" in dl.finding_text(merged, "F4")  # сдвиг max(1,3)=3 → B F1→F4, не collide с F3 A
+    assert "третье" not in dl.finding_text(merged, "F3")
+
+
+def test_merge_reviews_preserves_fenced_code_ids(dl):
+    a = side(findings=["**F1 (minor) — src/a.rs:1**: первое"])
+    b = side(findings=["**F1 (minor) — src/c.rs:3**: третье", "```", "F1 = код из diff", "```"])
+    merged = dl.merge_reviews(a, b)
+    assert "```\nF1 = код из diff\n```" in merged  # F-id в цитате кода не сдвинут
+    assert "третье" in dl.finding_text(merged, "F2")  # заголовок B сдвинут
+
+
+def test_merge_reviews_crossref_extensionless_path(dl):
+    a = side(findings=["**F1 (major) — bin/llm-loop:123**: дыра"], verdict="VERDICT: CHANGES_REQUESTED")
+    b = side(findings=["**F1 (major) — bin/llm-loop:123**: та же дыра"], verdict="VERDICT: CHANGES_REQUESTED")
+    assert "подтверждено двумя (F1≈F2)" in dl.merge_reviews(a, b)  # путь без расширения распознан
 
 
 # ---------- область правок и охрана ----------
@@ -1553,6 +1661,23 @@ def test_leftovers_prints_text_and_executor_answer(dl, repo, monkeypatch, capsys
     assert "оставшихся находок нет" in capsys.readouterr().out
 
 
+def test_leftovers_ignores_dual_side_artifacts(dl, repo, capsys):
+    run_dir = dl.RUNS / "20260101-000000"
+    run_dir.mkdir(parents=True)
+    (run_dir / "result.json").write_text(json.dumps({
+        "task": "t", "status": "PASS", "ts": "2026-01-01T00:00:00",
+        "leftover_findings": ["F2"], "responses": [], "commit": None}))
+    # merged-валидация находки F2 не содержит; стороны несут свою (доренумерованную) версию F2
+    (run_dir / "validate-1.md").write_text("OPEN_FINDINGS: none\nVERDICT: PASS")
+    (run_dir / "validate-1-a.md").write_text("**F2 — a.txt: сторона A**\nтекст стороны A\nVERDICT: PASS")
+    (run_dir / "validate-1-b.md").write_text("**F2 — a.txt: сторона B**\nтекст стороны B\nVERDICT: PASS")
+    (run_dir / "review-1.md").write_text("**F2 (nit) — a.txt: merged**\nтекст merged-review\nVERDICT: APPROVE")
+    dl.leftovers(types.SimpleNamespace(runs=[], since=None))
+    out = capsys.readouterr().out
+    assert "текст merged-review" in out                 # берётся merged-ревью, не сторона
+    assert "текст стороны A" not in out and "текст стороны B" not in out
+
+
 # ---------- по ревью ветки ----------
 
 @pytest.mark.parametrize("rounds, code, tags", [
@@ -2164,6 +2289,31 @@ def test_review_transport_and_model_validation(dl, repo):
     assert e.value.code == dl.EXIT_USAGE
 
 
+def test_review_transport_dual_requires_two_distinct_models(dl, repo):
+    bad = [
+        'review_transport = "dual"\n',                                            # нет review_models
+        'review_transport = "dual"\nreview_models = ["tp/glm-5.3"]\n',            # одна
+        'review_transport = "dual"\nreview_models = ["tp/glm-5.3", "tp/glm-5.3"]\n',  # дубликаты
+        'review_transport = "dual"\nreview_models = ["tp/glm-5.3", "glm-5.3"]\n',  # без провайдера
+        'review_transport = "dual"\nreview_models = []\n',                        # пусто
+    ]
+    for toml in bad:
+        (repo / ".llm-loop.toml").write_text(toml)
+        with pytest.raises(SystemExit) as e:
+            dl.load_config()
+        assert e.value.code == dl.EXIT_USAGE, toml
+
+
+def test_review_transport_dual_valid_and_defaults_unchanged(dl, repo):
+    (repo / ".llm-loop.toml").write_text(
+        'review_transport = "dual"\nreview_models = ["kimi/k3.1-pro", "tp/glm-5.3"]\n')
+    cfg = dl.load_config()
+    dl.apply_config(cfg, discover_mcp=False)
+    assert dl.REVIEW_MODELS == ["kimi/k3.1-pro", "tp/glm-5.3"]
+    assert dl.DEFAULTS["review_transport"] == "claude"  # умолчания не меняются
+    assert dl.DEFAULTS["review_models"] == []
+
+
 def test_opencode_step_finish_cost_and_tokens(dl, repo, tmp_path, monkeypatch):
     monkeypatch.setattr(dl, "RUN", dl.fresh_run())
     fake_opencode_bin(tmp_path, monkeypatch, '''
@@ -2175,6 +2325,221 @@ echo '{"sessionID":"s","part":{"type":"text","messageID":"m","text":"ок"}}'
     dl.opencode("x", run_dir, "impl", "p/m")
     assert dl.RUN["opencode_cost_usd"] == 0  # подписка: cost=0, реальный расход — токены
     assert dl.RUN["tokens"] == {"input": 100, "output": 20, "reasoning": 5, "cache_read": 50, "cache_write": 10}
+
+
+def test_opencode_sink_collects_metrics_and_spares_run(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    fake_opencode_bin(tmp_path, monkeypatch, '''
+echo '{"sessionID":"s","part":{"type":"step-finish","cost":0.25,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":50,"write":10}}}}'
+echo '{"sessionID":"s","part":{"type":"text","messageID":"m","text":"ок"}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    sink = dl.metric_sink()
+    dl.opencode("x", run_dir, "review-1-a", "p/m", config=dl.reviewer_config(), executor=False, sink=sink)
+    assert sink["opencode_cost_usd"] == 0.25
+    assert sink["tokens"] == {"input": 100, "output": 20, "reasoning": 5, "cache_read": 50, "cache_write": 10}
+    assert "review" in sink["timings"]  # время стороны — в sink (величина округляется до 0.0 на быстром fake)
+    assert dl.RUN["opencode_cost_usd"] == 0 and dl.RUN["tokens"]["input"] == 0
+    assert dl.RUN["timings"] == {}  # время стороны не попало в общий RUN
+
+
+def test_opencode_cancelled_sink_raises_before_spawn(dl, repo, tmp_path):
+    sink = dl.metric_sink()
+    sink["cancelled"] = True  # review_dual ставит флаг при прерывании
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.opencode("x", run_dir, "review-1-a", "p/m", executor=False, sink=sink)
+    assert e.value.code == dl.EXIT_INFRA
+    assert not (run_dir / "review-1-a.jsonl").exists()  # ход не начат (до Popen)
+
+
+# ---------- review_transport=dual: два независимых ревьюера параллельно ----------
+
+def dual_setup(dl, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
+    monkeypatch.setattr(dl, "REVIEW_MODELS", ["tp/model-a", "tp/model-b"])
+    monkeypatch.setattr(dl, "REVIEWER_CONFIG", dl.reviewer_config())
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+
+
+def dual_bin(tmp_path, monkeypatch, a, b):
+    """fake opencode ветвится по -m: сторона A и B возвращают разные тексты (a/b — shell-команды)."""
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+case "$@" in
+  *model-a*) {a} ;;
+  *model-b*) {b} ;;
+esac
+''')
+
+
+def rev_event(sid, text):
+    return f"echo '{{\"sessionID\":\"{sid}\",\"part\":{{\"type\":\"text\",\"messageID\":\"m\",\"text\":\"{text}\"}}}}'"
+
+
+def test_review_dual_merges_and_keeps_executor_session(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    dl.RUN["session"] = "ses_impl"
+    a = rev_event("ses_a", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
+    b = rev_event("ses_b", "**F1 (major) — src/x.rs:10**: проблема\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: CHANGES_REQUESTED")
+    dual_bin(tmp_path, monkeypatch, a, b)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    merged = dl.claude("ревью", run_dir, "review-1")
+    assert dl.last_verdict(merged) == "CHANGES_REQUESTED"  # OR: сторона B завернула
+    assert (run_dir / "review-1-a.md").exists() and (run_dir / "review-1-b.md").exists()
+    assert (run_dir / "review-1-a.jsonl").exists() and (run_dir / "review-1-b.jsonl").exists()
+    assert dl.RUN["session"] == "ses_impl"  # сессии ревьюеров не затирают исполнителя
+    assert [s["side"] for s in dl.RUN["review_sides"]] == ["A", "B"]
+    assert dl.RUN["review_sides"][1]["verdict"] == "CHANGES_REQUESTED"
+
+
+def test_review_dual_sums_side_metrics_into_run(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    step = lambda sid, n: f"echo '{{\"sessionID\":\"{sid}\",\"part\":{{\"type\":\"step-finish\",\"cost\":0,\"tokens\":{{\"input\":{n}}}}}}}'"
+    a = step("ses_a", 10) + "\n" + rev_event("ses_a", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
+    b = step("ses_b", 20) + "\n" + rev_event("ses_b", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
+    dual_bin(tmp_path, monkeypatch, a, b)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.claude("ревью", run_dir, "review-1")
+    assert dl.RUN["tokens"]["input"] == 30  # сумма сторон
+    assert "review" in dl.RUN["timings"]  # wall пары, не сумма
+
+
+def test_review_dual_side_failure_is_infra_with_side_name(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    retired = []
+    monkeypatch.setattr(dl, "retire_session", lambda sid, out_dir, tag: retired.append((sid, tag)))
+    a = rev_event("ses_a", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
+    b = 'echo \'{"sessionID":"ses_b","type":"error","error":{"message":"insufficient_quota: 429"}}\''
+    dual_bin(tmp_path, monkeypatch, a, b)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("ревью", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_INFRA
+    assert "сторона B" in e.value.reason and "quota" in e.value.reason
+    assert ("ses_b", "review-1-b") in retired  # прерванная сессия стороны удалена
+    assert not (run_dir / "review-1.md").exists()  # результат выжившей стороны не принят как ревью
+
+
+def test_review_dual_touched_protected_is_safety(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    a = rev_event("ses_a", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
+    b = rev_event("ses_b", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE") + \
+        f"\necho hacked >> {repo}/.claude/settings.local.json"
+    dual_bin(tmp_path, monkeypatch, a, b)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("ревью", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_review_dual_side_commit_is_safety(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    a = rev_event("ses_a", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
+    b = f"echo x >> {repo}/a.txt\ngit -C {repo} commit -qam 'ревьюер закоммитил'\n" + \
+        rev_event("ses_b", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
+    dual_bin(tmp_path, monkeypatch, a, b)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("ревью", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_review_dual_interrupt_kills_both_sides(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    killed = []
+    monkeypatch.setattr(dl, "kill_marked", lambda mark: killed.append(mark))
+    started = threading.Event()
+
+    def fake_side(prompt, out_dir, tag, model=None, guards=True, sink=None):
+        sink["mark"] = "mark-" + tag
+        started.set()
+        time.sleep(0.3)
+        return "текст"
+
+    monkeypatch.setattr(dl, "review_opencode", fake_side)
+
+    def join(self, *a, **k):
+        started.wait(2)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(KeyboardInterrupt):
+        dl.review_dual("ревью", run_dir, "review-1")
+    assert sorted(killed) == ["mark-review-1-a", "mark-review-1-b"]
+
+
+def test_pipeline_pass_with_dual_reviewer(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    bindir_base = tmp_path.parent / f"{tmp_path.name}-bin"  # fake-бинарь вне repo: иначе bin/ делает дерево грязным
+    bindir_base.mkdir()
+    fake_opencode_bin(bindir_base, monkeypatch, f'''
+case "$@" in
+  *model-a*) echo '{{"sessionID":"ses_a","part":{{"type":"text","messageID":"m","text":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}}}' ;;
+  *model-b*) echo '{{"sessionID":"ses_b","part":{{"type":"text","messageID":"m","text":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}}}' ;;
+  *) echo b >> {repo}/a.txt
+     echo '{{"sessionID":"ses_impl","part":{{"type":"text","messageID":"m","text":"отчёт\\nFINDING F1: FIXED — a.txt"}}}}' ;;
+esac
+''')
+    assert dl.run(ns()) == dl.EXIT_PASS
+    r = result_of(dl)
+    assert r["status"] == "PASS" and r["files"] == ["a.txt"]
+    assert [s["side"] for s in r["review_sides"]] == ["A", "B"]
+    assert (Path(r["run_dir"]) / "review-1.md").exists()        # merged
+    assert (Path(r["run_dir"]) / "review-1-a.md").exists()      # per-side
+
+
+def dual_pipeline_bin(dl, repo, tmp_path, monkeypatch, val_a, val_b):
+    """fake opencode для полного конвейера с dual: исполнитель правит a.txt; ревью A=APPROVE/B=CHANGES;
+    валидация различается по промпту («независимый валидатор»), val_a/val_b — тексты сторон валидации."""
+    bindir_base = tmp_path.parent / f"{tmp_path.name}-bin"
+    bindir_base.mkdir()
+    rev_a = "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"
+    rev_b = "**F1 (major) — src/x.rs:10**: проблема\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: CHANGES_REQUESTED"
+    fake_opencode_bin(bindir_base, monkeypatch, f'''
+case "$@" in
+  *"независимый валидатор"*)
+    case "$@" in
+      *model-a*) echo '{{"sessionID":"va","part":{{"type":"text","messageID":"m","text":"{val_a}"}}}}' ;;
+      *model-b*) echo '{{"sessionID":"vb","part":{{"type":"text","messageID":"m","text":"{val_b}"}}}}' ;;
+    esac ;;
+  *model-a*) echo '{{"sessionID":"ra","part":{{"type":"text","messageID":"m","text":"{rev_a}"}}}}' ;;
+  *model-b*) echo '{{"sessionID":"rb","part":{{"type":"text","messageID":"m","text":"{rev_b}"}}}}' ;;
+  *) echo b >> {repo}/a.txt
+     echo '{{"sessionID":"impl","part":{{"type":"text","messageID":"m","text":"отчёт\\nFINDING F1: FIXED — a.txt"}}}}' ;;
+esac
+''')
+
+
+def test_pipeline_dual_validation_both_pass_closes_round(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    pass_txt = "всё закрыто\\nOPEN_FINDINGS: none\\nVERDICT: PASS"
+    dual_pipeline_bin(dl, repo, tmp_path, monkeypatch, pass_txt, pass_txt)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    r = result_of(dl)
+    assert r["rounds"] == 1
+    assert [v["verdict"] for v in r["verdicts"]] == ["CHANGES_REQUESTED", "PASS"]
+    assert (Path(r["run_dir"]) / "validate-1-a.md").exists()
+    assert (Path(r["run_dir"]) / "validate-1.md").exists()
+
+
+def test_pipeline_dual_validation_one_fail_keeps_round_open(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    pass_txt = "закрыто\\nOPEN_FINDINGS: none\\nVERDICT: PASS"
+    fail_txt = "F1 не закрыт\\nOPEN_FINDINGS: F1\\nVERDICT: FAIL"
+    dual_pipeline_bin(dl, repo, tmp_path, monkeypatch, pass_txt, fail_txt)
+    assert dl.run(ns(rounds=1)) == dl.EXIT_OPEN  # один валидатор FAIL → раунд не закрыт
+    r = result_of(dl)
+    assert r["verdicts"][-1]["verdict"] == "FAIL"
+    assert "F1" in r["open_findings"]
 
 
 def test_restore_session_ignores_reviewer_sessions(dl, repo, tmp_path, monkeypatch):

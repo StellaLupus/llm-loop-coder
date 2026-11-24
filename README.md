@@ -132,6 +132,20 @@ subagent/сеть закрыты), ход под охраной `check_guards`, 
 в той же сессии; честный `COVERAGE: partial` догона не получает. Расход подписки в `spent`/`stats` — токены
 (cost=0). Качество ревью на не-Claude моделях проверяйте A/B (`tools/ab_replay.py`) перед боевым эпиком.
 
+**Парное ревью** (`review_transport = "dual"`, `review_models = ["провайдер/модель", "провайдер/модель"]`,
+например `kimi-code-plan-global/k3.1-pro` + `alibaba-token-plan/glm-5.3`): два независимых ревьюера
+работают параллельно над одним diff, каждый через `opencode run --standalone` с read-only конфигом.
+Результаты сливаются детерминированно: вердикт по OR (`CHANGES_REQUESTED`, если любой завернул),
+покрытие — худшее (`partial` любого → OPEN), находки — сквозная нумерация с пометкой «подтверждено
+двумя» для совпавших по file:line, NONBLOCKING — объединение. Валидация раунда тоже парная: `PASS`
+только если оба валидатора сказали PASS. Отказ любой стороны (сеть, таймаут, квота) — INFRA всего
+запуска с именем стороны, тихой деградации до одного ревьюера нет; `--continue` переигрывает пару
+целиком. Время ревью — max(сторон), расход кредитов/квот ×2. Пара компенсирует слабости одиночного
+ревьюера: «снайпер» ловит spec-major, «рабочий» даёт поток minor. Берите модели другого семейства,
+чем исполнитель. Квотный INFRA (например 5-часовое окно Kimi) — технический перерыв: оркестратор
+ждёт сброса окна и продолжает (см. skill `llm-loop-epic`). Артефакты сторон — `review-1-a/b.md`,
+merged — `review-1.md`; в `result.json` — `review_sides` (кто что сказал).
+
 ## Настройки: `.llm-loop.toml`
 
 Приоритет: умолчания < `.llm-loop.toml` < переменные `LLM_LOOP_<КЛЮЧ>` (для скалярных ключей).
@@ -143,7 +157,8 @@ subagent/сеть закрыты), ход под охраной `check_guards`, 
 | `impl_model` | `opencode-go/deepseek-v4.1-flash` | Исполнитель, `провайдер/модель` opencode |
 | `escalate_model` | пусто (= `impl_model`) | Модель для раундов ≥2. Смена модели внутри сессии работает; что «сильнее» — проверяйте сами |
 | `review_model` | `claude-sonnet-5-5` | Ревьюер и валидатор; при `review_transport = "opencode"` — провайдер/модель |
-| `review_transport` | `claude` | Транспорт ревьюера: `claude` — `claude -p` на подписке; `opencode` — `opencode run` с read-only конфигом (always `--standalone`) |
+| `review_models` | `[]` | Для `review_transport = "dual"`: ровно две различные модели провайдер/модель (парное ревью) |
+| `review_transport` | `claude` | Транспорт ревьюера: `claude` — `claude -p` на подписке; `opencode` — `opencode run` с read-only конфигом (always `--standalone`); `dual` — два независимых ревьюера параллельно со слиянием по OR |
 | `review_budget_usd` | `3.0` | Потолок на один вызов `claude -p` (только транспорт `claude`; у opencode потолок — `claude_timeout`) |
 | `review_skill`, `respond_skill` | `code-review-and-quality`, `receiving-code-review` | Skills, которые просят загрузить ревьюера/исполнителя |
 | `turn_timeout`, `claude_timeout`, `check_timeout` | 3000, 1200, 1800 с | Дедлайны; превышение — INFRA |
