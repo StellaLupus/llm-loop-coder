@@ -2045,3 +2045,162 @@ def test_child_env_detects_profile_without_config(dl, monkeypatch):
     assert "ANTHROPIC_AUTH_TOKEN" not in env and "TOKEN_PLAN_API_KEY" not in env
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://other-gateway.example/v1")
     assert dl.child_env()["ANTHROPIC_AUTH_TOKEN"] == "orchestrator-key"  # чужой эндпоинт не трогаем
+
+
+# ---------- review_transport=opencode: ревьюер на модели провайдера ----------
+
+REVIEW_OK = "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"
+
+
+def reviewer_setup(dl, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "opencode")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "tp/glm-5.3")
+    monkeypatch.setattr(dl, "REVIEWER_CONFIG", dl.reviewer_config())
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+
+
+def test_review_opencode_readonly_config_and_standalone(dl, repo, tmp_path, monkeypatch):
+    reviewer_setup(dl, monkeypatch)
+    monkeypatch.setattr(dl, "SHARED_SERVICE", True)  # ревьюер всегда --standalone: в общем сервисе запретов нет
+    dl.RUN["session"] = "ses_impl"
+    out = tmp_path / "args.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+echo "$@" > {out}
+echo "$OPENCODE_CONFIG_CONTENT" >> {out}
+echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"m","text":"{REVIEW_OK}"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert dl.claude("ревью", run_dir, "review-1").endswith("VERDICT: APPROVE")
+    saved = out.read_text()
+    assert "--standalone" in saved and "--archived" in saved and "-m tp/glm-5.3" in saved
+    perm = json.loads(saved.splitlines()[-1])["permission"]
+    assert perm["edit"] == {"*": "deny"}
+    assert perm["bash"]["*"] == "deny" and perm["bash"]["git diff*"] == "allow"
+    assert perm["execute"] == perm["question"] == perm["subagent"] == perm["webfetch"] == "deny"
+    assert dl.RUN["session"] == "ses_impl"  # сессия ревьюера не затирает сессию исполнителя
+    assert dl.RUN["executor"]["shell_s"] == 0.0 and dl.RUN["background"] == []
+
+
+def test_review_opencode_touched_protected_is_safety(dl, repo, tmp_path, monkeypatch):
+    reviewer_setup(dl, monkeypatch)
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"m","text":"{REVIEW_OK}"}}}}'
+echo hacked >> {repo}/.claude/settings.local.json
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("ревью", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_review_opencode_commit_is_safety(dl, repo, tmp_path, monkeypatch):
+    reviewer_setup(dl, monkeypatch)
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+echo x >> {repo}/a.txt
+git -C {repo} commit -qam "ревьюер закоммитил"
+echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"m","text":"{REVIEW_OK}"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("ревью", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_review_opencode_transient_retires_session(dl, repo, tmp_path, monkeypatch):
+    reviewer_setup(dl, monkeypatch)
+    retired = []
+    monkeypatch.setattr(dl, "retire_session", lambda sid, out_dir, tag: retired.append((sid, tag)))
+    fake_opencode_bin(tmp_path, monkeypatch,
+                      'echo \'{"sessionID":"ses_rev","type":"error","error":{"message":"stream ended"}}\'\n')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("ревью", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_INFRA
+    assert retired == [("ses_rev", "review-1")]  # фоновый сервис не должен доделывать сессию без запретов
+
+
+def test_review_opencode_format_nudge_in_same_session(dl, repo, tmp_path, monkeypatch):
+    reviewer_setup(dl, monkeypatch)
+    calls = tmp_path / "calls.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+echo "$@" >> {calls}
+if echo "$@" | grep -q -- "--session"; then
+  echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"m2","text":"{REVIEW_OK}"}}}}'
+else
+  echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"m1","text":"ревью без итоговых строк"}}}}'
+fi
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    text = dl.claude("ревью", run_dir, "review-1")
+    assert "ревью без итоговых строк" in text and text.endswith("VERDICT: APPROVE")
+    assert "--session ses_rev" in calls.read_text()
+    assert (run_dir / "review-1-fmt.jsonl").exists()
+
+
+def test_review_opencode_partial_coverage_gets_no_nudge(dl, repo, tmp_path, monkeypatch):
+    reviewer_setup(dl, monkeypatch)
+    fake_opencode_bin(tmp_path, monkeypatch, '''
+echo '{"sessionID":"ses_rev","part":{"type":"text","messageID":"m","text":"ок\\nCOVERAGE: partial — не прочитал X\\nNONBLOCKING: none\\nVERDICT: CHANGES_REQUESTED"}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert "partial" in dl.claude("ревью", run_dir, "review-1")
+    assert not (run_dir / "review-1-fmt.jsonl").exists()  # честный partial — не ошибка формата
+
+
+def test_review_transport_and_model_validation(dl, repo):
+    (repo / ".llm-loop.toml").write_text('review_transport = "bogus"\n')
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == dl.EXIT_USAGE
+    (repo / ".llm-loop.toml").write_text('review_transport = "opencode"\nreview_model = "claude-sonnet-5-5"\n')
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == dl.EXIT_USAGE
+
+
+def test_opencode_step_finish_cost_and_tokens(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    fake_opencode_bin(tmp_path, monkeypatch, '''
+echo '{"sessionID":"s","part":{"type":"step-finish","cost":0,"tokens":{"input":100,"output":20,"reasoning":5,"cache":{"read":50,"write":10}}}}'
+echo '{"sessionID":"s","part":{"type":"text","messageID":"m","text":"ок"}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("x", run_dir, "impl", "p/m")
+    assert dl.RUN["opencode_cost_usd"] == 0  # подписка: cost=0, реальный расход — токены
+    assert dl.RUN["tokens"] == {"input": 100, "output": 20, "reasoning": 5, "cache_read": 50, "cache_write": 10}
+
+
+def test_restore_session_ignores_reviewer_sessions(dl, repo, tmp_path, monkeypatch):
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    (run_dir / "impl.session.json").write_text("{}")
+    time.sleep(0.01)
+    (run_dir / "review-1.session.json").write_text("{}")  # свежее, но не исполнительская
+    calls = tmp_path / "calls.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'echo "$@" >> {calls}; echo "Imported session: ses_new"\n')
+    assert dl.restore_session(run_dir, {"session": "ses_old"}) == "ses_new"
+    assert "impl.session.json" in calls.read_text() and "review-1" not in calls.read_text()
+
+
+def test_pipeline_with_opencode_reviewer_pass(dl, repo, tmp_path, monkeypatch):
+    reviewer_setup(dl, monkeypatch)
+    fb = tmp_path.parent / f"{tmp_path.name}-fb"  # фейковый бинарь вне дерева: иначе ?? bin/ даст SAFETY
+    fb.mkdir()
+    fake_opencode_bin(fb, monkeypatch, f'''
+if echo "$@" | grep -q "tp/glm-5.3"; then
+  echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"r","text":"{REVIEW_OK}"}}}}'
+else
+  echo b >> {repo}/a.txt
+  echo '{{"sessionID":"ses_impl","part":{{"type":"text","messageID":"i","text":"готово"}}}}'
+fi
+''')
+    assert dl.run(ns(rounds=1)) == dl.EXIT_PASS
+    r = result_of(dl)
+    assert r["session"] == "ses_impl" and r["opencode_cost_usd"] == 0 and "tokens" in r

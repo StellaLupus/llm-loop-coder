@@ -75,7 +75,10 @@ DEFAULTS = {
     "impl_model": "opencode-go/deepseek-v4.1-flash",
     "escalate_model": "",                           # модель для раундов ≥2; пусто — та же, что impl_model
     "review_model": "claude-sonnet-5-5",
-    "review_budget_usd": 3.0,                       # потолок на один вызов claude -p
+    # Транспорт ревьюера/валидатора: "claude" — claude -p на подписке; "opencode" — opencode run с read-only
+    # конфигом, review_model тогда провайдер/модель (например alibaba-token-plan/glm-5.3).
+    "review_transport": "claude",
+    "review_budget_usd": 3.0,                       # потолок на один вызов claude -p (только транспорт claude)
     "review_skill": "code-review-and-quality",      # skill ревьюера и валидатора (в ~/.claude/skills)
     "respond_skill": "receiving-code-review",       # skill исполнителя при ответе на ревью
     "turn_timeout": 3000,                           # секунд на один ход opencode
@@ -459,13 +462,29 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=()):
     return {"permission": perm}
 
 
+def reviewer_config(mcp=()):
+    """Запреты ревьюера в opencode (review_transport=opencode): только чтение. Правки запрещены целиком,
+    shell — только git diff/log/show/status (побеждает последнее совпавшее правило); MCP, execute, question,
+    subagent и сеть закрыты — ревьюер не спрашивает пользователя и не запускает пишущих субагентов.
+    Как и у исполнителя, окончательная защита — check_guards вокруг хода, а не доверие к промпту."""
+    perm = {"bash": {"*": "deny", "git diff*": "allow", "git log*": "allow", "git show*": "allow",
+                     "git status*": "allow"},
+            "edit": {"*": "deny"}}
+    for name in sorted(mcp):
+        perm[f"{name}_*"] = "deny"
+    for tool in ("execute", "question", "subagent", "task", "webfetch", "websearch",
+                 "opencode_worktree_*", "opencode_session_*"):
+        perm[tool] = "deny"
+    return {"permission": perm}
+
+
 def apply_config(cfg, discover_mcp=True):
     """Раскладывает настройки по глобальным переменным (их же подменяют тесты). discover_mcp — читать ли
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
-    global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY
+    global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
@@ -481,6 +500,8 @@ def apply_config(cfg, discover_mcp=True):
     EXECUTOR_MCP = mcp_server_names() - set(cfg["executor_mcp_allow"]) if discover_mcp else set()
     EXECUTOR_DENY = list(cfg["executor_deny"])
     EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN)  # --unlock — в pipeline
+    REVIEW_TRANSPORT = cfg["review_transport"]
+    REVIEWER_CONFIG = reviewer_config(EXECUTOR_MCP)
 
 
 def load_config():
@@ -515,6 +536,10 @@ def load_config():
         usage("check_fix_turns: нужно целое число ходов, не меньше 0")
     if cfg["epic_endpoint"] not in ("", "token-plan"):
         usage("epic_endpoint: допустимы '' (обычный Claude Code) или 'token-plan'")
+    if cfg["review_transport"] not in ("claude", "opencode"):
+        usage("review_transport: допустимы 'claude' или 'opencode'")
+    if cfg["review_transport"] == "opencode" and "/" not in cfg["review_model"]:
+        usage("review_model для review_transport=opencode: провайдер/модель (например alibaba-token-plan/glm-5.3)")
     return cfg
 
 
@@ -522,7 +547,9 @@ apply_config(DEFAULTS, discover_mcp=False)
 
 
 def fresh_run():
-    return {"cost_usd": 0.0, "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
+    return {"cost_usd": 0.0, "opencode_cost_usd": 0.0,
+            "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0},
+            "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
             "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False,
             "background": [], "started": time.monotonic(), "timings": {}, "check_fixes": 0, "retries": 0,
             "diff_bytes": 0, "executor": {"shell_s": 0.0, "full_checks": 0, "full_checks_s": 0.0},
@@ -803,14 +830,18 @@ def started_background(part):
     return inp.get("background") is True or str(state.get("output", "")).lstrip().startswith(BACKGROUND_MARK)
 
 
-def opencode(prompt, out_dir, tag, model, session=None, title=None):
-    """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl."""
+def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None, timeout=None, executor=True):
+    """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl.
+    executor=False — ход ревьюера: свой конфиг и таймаут, всегда --standalone (в общем сервисе запретов нет),
+    сессия и метрики исполнителя не записываются, сессия создаётся архивной."""
     mark = uuid.uuid4().hex
     cmd, env = ["opencode", "run"], child_env(**{TURN_MARK: mark})
-    if not SHARED_SERVICE:
+    if not SHARED_SERVICE or not executor:
         cmd.append("--standalone")
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(EXECUTOR_CONFIG)
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(EXECUTOR_CONFIG if config is None else config)
     cmd += ["--auto", "--format", "json", "-m", model]
+    if not executor:
+        cmd.append("--archived")
     if session:
         cmd += ["--session", session]
     if title:
@@ -821,11 +852,12 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
     shells = {}  # id вызова → (команда, секунды): события одного вызова повторяются, берём последнее
     sid = session
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
+    turn_timeout = TURN_TIMEOUT if timeout is None else timeout
     with timed(kind), open(out_dir / f"{tag}.jsonl", "w") as raw:
         # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                                 env=env, start_new_session=True)
-        timer = threading.Timer(TURN_TIMEOUT, lambda: (timed_out.append(1), kill_group(proc)))
+        timer = threading.Timer(turn_timeout, lambda: (timed_out.append(1), kill_group(proc)))
         timer.start()
         last, done = [time.monotonic()], threading.Event()
 
@@ -851,7 +883,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                 if not isinstance(ev, dict):
                     continue
                 sid = ev.get("sessionID", sid)
-                RUN["session"] = sid
+                if executor:
+                    RUN["session"] = sid
                 part = ev.get("part") or {}
                 if ev.get("type") == "error":
                     kill_group(proc)
@@ -861,11 +894,20 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
                     raise Transient(f"opencode: {err.get('message', err) if isinstance(err, dict) else err}", sid)
                 if part.get("type") == "text":
                     texts[part.get("messageID")] = part.get("text", "")
+                elif part.get("type") == "step-finish":
+                    # Стоимость и токены каждого шага: у подписочных провайдеров cost=0, токены — реальный расход.
+                    RUN["opencode_cost_usd"] += part.get("cost", 0) or 0
+                    t, tok = part.get("tokens") or {}, RUN["tokens"]
+                    cache = t.get("cache") or {}
+                    for key in ("input", "output", "reasoning"):
+                        tok[key] += t.get(key, 0) or 0
+                    tok["cache_read"] += cache.get("read", 0) or 0
+                    tok["cache_write"] += cache.get("write", 0) or 0
                 elif part.get("type") == "tool":
                     if part.get("id") not in seen:
                         seen.add(part.get("id"))
                         log(tool_line(part))
-                    if started_background(part) and tag not in RUN["background"]:
+                    if executor and started_background(part) and tag not in RUN["background"]:
                         RUN["background"].append(tag)
                     state = part.get("state") if isinstance(part.get("state"), dict) else {}
                     span = state.get("time") if isinstance(state.get("time"), dict) else {}
@@ -882,14 +924,16 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None):
             kill_marked(mark)
             if not finished and sid and not kept:
                 retire_session(sid, out_dir, tag)
-            ex = RUN["executor"]
-            for command, sec in shells.values():
-                ex["shell_s"] = round(ex["shell_s"] + sec, 1)
-                if is_full_check(command):
-                    ex["full_checks"] += 1
-                    ex["full_checks_s"] = round(ex["full_checks_s"] + sec, 1)
+            if executor:
+                ex = RUN["executor"]
+                for command, sec in shells.values():
+                    ex["shell_s"] = round(ex["shell_s"] + sec, 1)
+                    if is_full_check(command):
+                        ex["full_checks"] += 1
+                        ex["full_checks_s"] = round(ex["full_checks_s"] + sec, 1)
     if timed_out:
-        raise Stop(EXIT_INFRA, f"opencode: ход не уложился в {TURN_TIMEOUT} с (turn_timeout), процесс убит")
+        raise Stop(EXIT_INFRA, f"opencode: ход не уложился в {turn_timeout} с "
+                               f"({'turn_timeout' if executor else 'claude_timeout'}), процесс убит")
     if proc.returncode != 0:  # ранний текст («сейчас внесу правки») — не отчёт, если процесс упал позже
         raise Stop(EXIT_INFRA, f"opencode завершился с кодом {proc.returncode} (см. {tag}.jsonl)")
     if not texts:
@@ -939,7 +983,45 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
         check_guards(head, before, out_dir)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
 
 
+REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых строк формата. Закончи строго в формате:
+для ревью — третья с конца строка `COVERAGE: full` или `COVERAGE: partial — <что не просмотрено>`,
+предпоследняя `NONBLOCKING: F3,F5` или `NONBLOCKING: none`, последняя `VERDICT: APPROVE` или `VERDICT: CHANGES_REQUESTED`;
+для валидации — предпоследняя `OPEN_FINDINGS: F1,F2` или `OPEN_FINDINGS: none`, последняя `VERDICT: PASS` или `VERDICT: FAIL`.
+"""
+
+
+def review_opencode(prompt, out_dir, tag):
+    """Ход ревьюера в opencode под охраной: read-only держим проверкой результата (check_guards), как у
+    исполнителя. Сбой связи — INFRA с удалением прерванной сессии (фоновый сервис не должен доделывать её
+    без запретов). Не-Claude модели могут забыть итоговые строки — один догон за форматом в той же сессии."""
+    head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+
+    def call(p, t, s=None):
+        try:
+            return opencode(p, out_dir, t, REVIEW_MODEL, session=s, config=REVIEWER_CONFIG,
+                            timeout=CLAUDE_TIMEOUT, executor=False, title="llm-loop: ревью")
+        except Transient as e:
+            if e.sid:
+                retire_session(e.sid, out_dir, t)
+            raise Stop(EXIT_INFRA, f"ревью: {e.reason}")
+
+    try:
+        sid, text = call(prompt, tag)
+        if last_verdict(text) is None or (tag.startswith("review")
+                                          and not re.search(r"^[\W_]*COVERAGE[\s*`_]*:", text, re.M | re.I)):
+            log(f"  opencode: в ответе {tag} нет итоговых строк, прошу формат")
+            _, listing = call(REVIEW_FMT_NUDGE, f"{tag}-fmt", sid)
+            text = f"{text}\n\n{listing}"
+        return text
+    finally:
+        check_guards(head, before, out_dir)
+
+
 def claude(prompt, out_dir, tag):
+    """Ревью и валидация: claude -p на подписке пользователя (review_transport=claude) либо opencode
+    с read-only конфигом (review_transport=opencode, review_model — провайдер/модель)."""
+    if REVIEW_TRANSPORT == "opencode":
+        return review_opencode(prompt, out_dir, tag)
     # --setting-sources user --strict-mcp-config: ревьюер не наследует allow-правила проекта
     # (иначе ему доступны opencode run, git commit/push, gh) и хуки/MCP проекта. Skills ревьюера — в ~/.claude.
     cmd = ["claude", "-p", "--model", REVIEW_MODEL, "--output-format", "json",
@@ -1150,7 +1232,8 @@ def finish(out_dir, task, code, reason):
         "status": status, "exit_code": code, "reason": reason,
         "task": task.strip().splitlines()[0][:120] if task.strip() else "",
         "run_dir": str(out_dir), "session": RUN.get("session"), "rounds": RUN["rounds"],
-        "cost_usd": round(RUN["cost_usd"], 3), "verdicts": RUN["verdicts"],
+        "cost_usd": round(RUN["cost_usd"], 3), "opencode_cost_usd": round(RUN["opencode_cost_usd"], 3),
+        "tokens": RUN["tokens"], "verdicts": RUN["verdicts"],
         "open_findings": RUN["open_findings"], "leftover_findings": RUN["leftover_findings"],
         "responses": RUN["responses"], "checks_rc": RUN["checks_rc"], "allow_dirty": RUN["allow_dirty"],
         "review_only": RUN["review_only"], "background_turns": RUN["background"],
@@ -1175,6 +1258,7 @@ def finish(out_dir, task, code, reason):
     RUNS.mkdir(parents=True, exist_ok=True)
     with open(RUNS / "ledger.jsonl", "a") as f:
         f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
+                                                     "opencode_cost_usd", "tokens",
                                                      "session", "run_dir", "review_only", "timings", "executor",
                                                      "check_fixes", "retries", "diff_bytes",
                                                      "checks_reused_from", "checks_load", "impl_models",
@@ -1319,7 +1403,9 @@ def gate_source(args):
 def restore_session(prev_dir, prev):
     """Сессия opencode для --continue. Прерванный ход свою сессию сохранил в файл и удалил (retire_session):
     импортируем её обратно. Не вышло — None: ход начнётся в новой сессии, с полным заданием."""
-    saved = sorted(prev_dir.glob("*.session.json"), key=lambda f: f.stat().st_mtime)
+    saved = sorted((f for f in prev_dir.glob("*.session.json")
+                    if not f.name.startswith(("review-", "validate-"))),  # сессии ревьюера — не исполнителя
+                   key=lambda f: f.stat().st_mtime)
     if not saved:
         return prev.get("session")  # ход закончился нормально (SAFETY, OPEN): сессия на месте
     cmd = ["opencode", "session", "import", str(saved[-1])] + ([] if SHARED_SERVICE else ["--standalone"])
@@ -1630,7 +1716,9 @@ def migrate(args):
 
 def spent(args):
     rows = ledger_rows(args.since)
-    print(f"запусков: {len(rows)}, потрачено на Claude: ${sum(r.get('cost_usd', 0) for r in rows):.2f}")
+    print(f"запусков: {len(rows)}, потрачено на Claude: ${sum(r.get('cost_usd', 0) for r in rows):.2f}, "
+          f"opencode: ${sum(r.get('opencode_cost_usd', 0) for r in rows):.2f} "
+          f"(у подписки cost=0; токены output: {sum((r.get('tokens') or {}).get('output', 0) for r in rows)})")
     return 0
 
 
@@ -1647,7 +1735,8 @@ def stats(args):
 
     print(f"запусков: {len(rows)} ({by_status(rows)}); из них гейтов: {len(gates)} ({by_status(gates)})")
     print(f"потрачено на Claude: ${sum(r.get('cost_usd', 0) for r in rows):.2f}, "
-          f"из них гейты: ${sum(r.get('cost_usd', 0) for r in gates):.2f}")
+          f"из них гейты: ${sum(r.get('cost_usd', 0) for r in gates):.2f}; "
+          f"opencode: ${sum(r.get('opencode_cost_usd', 0) for r in rows):.2f}")
     timed_rows = [r for r in rows if r.get("timings")]
     if not timed_rows:
         print("длительностей шагов в ledger нет (запуски старой версии)")
@@ -1774,7 +1863,9 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # impl_model = "opencode-go/deepseek-v4.1-flash"   # исполнитель, провайдер/модель opencode
 # escalate_model = ""                              # модель для раундов ≥2 (пусто — та же)
 # review_model = "claude-sonnet-5-5"               # ревьюер и валидатор
-# review_budget_usd = 3.0                          # потолок на один вызов claude -p
+# review_transport = "opencode"                    # ревьюер через opencode: review_model = провайдер/модель
+                                                   # (например alibaba-token-plan/glm-5.3); read-only конфиг
+# review_budget_usd = 3.0                          # потолок на один вызов claude -p (транспорт claude)
 # check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
 # check_timeout_retries = 1                        # повторов проверок после таймаута до INFRA (0 — сразу INFRA)
 # epic_compact_window = "200k"                     # порог автосжатия сессии llm-loop epic ("" — не задавать)

@@ -11,7 +11,9 @@
 ```
 
 - **Исполнитель** — [opencode](https://opencode.ai), любая модель (`провайдер/модель`).
-- **Ревьюер и валидатор** — Claude (`claude -p`), по умолчанию Sonnet; не наследует права проекта и ничего не пишет.
+- **Ревьюер и валидатор** — Claude (`claude -p`, транспорт `claude`, по умолчанию Sonnet) или opencode
+  с read-only конфигом (транспорт `opencode`, `review_model` = провайдер/модель, например
+  `alibaba-token-plan/glm-5.3` — другое семейство, чем исполнитель). Не наследует права проекта и ничего не пишет.
 - **Проверки** — команда проекта (`check_cmd`: lint + тесты); PASS невозможен при красных проверках.
   Конвейер гоняет их сам сразу после хода исполнителя, до ревью: красный лог возвращается исполнителю в ту же
   сессию (до `check_fix_turns` ходов, без вызова Claude), а ревьюер смотрит уже зелёное дерево. Исполнителю
@@ -65,7 +67,7 @@ llm-loop run --review-only --base <коммит> --after <гейт>   # повт
 llm-loop run --review-only ... --note "F3: не делать — причина"     # гейт не повторяет решённые находки
 llm-loop stats [--since ISO]        # статусы, время шагов, причины остановок
 llm-loop leftovers [--since ISO] [ЗАПУСК ...]   # находки, оставшиеся после PASS, текстом
-llm-loop spent [--since ISO]        # расход на Claude
+llm-loop spent [--since ISO]        # расходы конвейера: Claude + opencode (у подписки cost=0, видны токены)
 ```
 
 **Продолжение** (`--continue`) берёт из прежнего запуска задачу, базу diff, `--scope` и `--unlock` (новые
@@ -121,6 +123,15 @@ Claude у ревьюера: собственный `ANTHROPIC_API_KEY` поль�
 ещё нет в каталоге models.dev, объявите её в `~/.config/opencode/opencode.json` →
 `providers["alibaba-token-plan"].models` (лимиты 1M/262144).
 
+**Ревьюер на модели провайдера** (`review_transport = "opencode"`, `review_model = "провайдер/модель"`,
+например `alibaba-token-plan/glm-5.3`): ревью и валидация идут через `opencode run --standalone`
+с read-only конфигом (правки запрещены, shell — только `git diff/log/show/status`, MCP/execute/question/
+subagent/сеть закрыты), ход под охраной `check_guards`, прерванная сессия удаляется. Берите модель
+**другого семейства, чем исполнитель** (qwen-исполнитель + glm-ревьюер): одно семейство — общие слепые
+зоны и предвзятость. Не-Claude модели могут забыть итоговые строки — конвейер один раз догоняет за форматом
+в той же сессии; честный `COVERAGE: partial` догона не получает. Расход подписки в `spent`/`stats` — токены
+(cost=0). Качество ревью на не-Claude моделях проверяйте A/B (`tools/ab_replay.py`) перед боевым эпиком.
+
 ## Настройки: `.llm-loop.toml`
 
 Приоритет: умолчания < `.llm-loop.toml` < переменные `LLM_LOOP_<КЛЮЧ>` (для скалярных ключей).
@@ -131,8 +142,9 @@ Claude у ревьюера: собственный `ANTHROPIC_API_KEY` поль�
 | `check_cmd` | — (обязателен) | Проверки для PASS: lint + тесты |
 | `impl_model` | `opencode-go/deepseek-v4.1-flash` | Исполнитель, `провайдер/модель` opencode |
 | `escalate_model` | пусто (= `impl_model`) | Модель для раундов ≥2. Смена модели внутри сессии работает; что «сильнее» — проверяйте сами |
-| `review_model` | `claude-sonnet-5-5` | Ревьюер и валидатор |
-| `review_budget_usd` | `3.0` | Потолок на один вызов `claude -p` |
+| `review_model` | `claude-sonnet-5-5` | Ревьюер и валидатор; при `review_transport = "opencode"` — провайдер/модель |
+| `review_transport` | `claude` | Транспорт ревьюера: `claude` — `claude -p` на подписке; `opencode` — `opencode run` с read-only конфигом (always `--standalone`) |
+| `review_budget_usd` | `3.0` | Потолок на один вызов `claude -p` (только транспорт `claude`; у opencode потолок — `claude_timeout`) |
 | `review_skill`, `respond_skill` | `code-review-and-quality`, `receiving-code-review` | Skills, которые просят загрузить ревьюера/исполнителя |
 | `turn_timeout`, `claude_timeout`, `check_timeout` | 3000, 1200, 1800 с | Дедлайны; превышение — INFRA |
 | `check_timeout_retries` | 1 | Повторов проверок после таймаута до INFRA. При таймауте пишутся `checks-N.timeout.txt` (снимок процессов: топ по CPU, число по именам) и `checks-N.timeout1.log` (лог зависшего прогона); 0 — сразу INFRA |
@@ -189,8 +201,11 @@ forbidden_extra = ["openspec/specs/*"]
    Последнее важно: Code Mode (`execute` + `search`) находит и вызывает MCP-инструменты лениво, даже когда
    в списке инструментов их нет, — проверено на реальном проекте. Запретов в shell можно обойти косвенно,
    поэтому окончательная защита — п. 3.
-5. **Ревьюер**: `--setting-sources user --strict-mcp-config`, только `Read/Grep/Glob/Skill` и `git diff/log/show/status`.
-   Без этого он унаследовал бы `allow`-правила проекта (в том числе `opencode run`, `git commit`).
+5. **Ревьюер**: транспорт `claude` — `--setting-sources user --strict-mcp-config`, только `Read/Grep/Glob/Skill`
+   и `git diff/log/show/status`. Транспорт `opencode` — `--standalone` с deny-конфигом (правки запрещены,
+   shell только `git diff/log/show/status`, MCP/execute/question/subagent/сеть закрыты) и охраной
+   `check_guards` вокруг хода; прерванная сессия удаляется. Без этого он унаследовал бы `allow`-правила
+   проекта (в том числе `opencode run`, `git commit`).
 6. **Область правок**: `forbidden` и `--scope` проверяются по diff после каждого хода. Те же списки исполнитель
    получает в промпте вместе с правилом «отказ инструмента не обходить, а писать „нужно решение“» — на tasklerq
    он обходил отказ в правке через `python3` в shell. Запрещённое без `--unlock` — SAFETY. Выход за `--scope` —
@@ -232,7 +247,8 @@ forbidden_extra = ["openspec/specs/*"]
 `<журнал>/<время>/` (журнал — `llm-loop home`): `task.md`, `impl.jsonl` (сырой поток opencode), `impl.md`, `checks-N.log`,
 `checks-N-fixK.jsonl/.md/.log` (ход исправления красных проверок и их повтор), `diff-N.patch`, `delta-0.patch`
 (повторный гейт: изменения после прошлого), `review-1.md`, `respond-N.md`, `validate-N.md`, `result.json`,
-`summary.md`; `<журнал>/ledger.jsonl` — журнал запусков (для `llm-loop spent` и `stats`).
+`summary.md`; сырой ответ ревьюера — `review-1.raw.json` (транспорт claude) или `review-1.jsonl` (opencode);
+`<журнал>/ledger.jsonl` — журнал запусков (для `llm-loop spent` и `stats`).
 Журнал лежит вне проекта: `$LLM_LOOP_HOME`, иначе `$XDG_STATE_HOME/llm-loop`, иначе `~/.local/state/llm-loop`, в подкаталоге
 `<имя репозитория>-<хеш пути>`. Артефакты не попадают в снимки дерева и diff, исполнитель не видит чужие ревью, а у всех
 worktree одного репозитория журнал общий (в `result.json` и ledger поле `worktree`; `.llm-loop.toml` в worktree берётся
@@ -247,7 +263,10 @@ worktree одного репозитория журнал общий (в `result
 машина ждала память и диск по PSI, load average и swap до и после — чтобы медленные проверки можно было
 отличить от перегруженной машины; сводка — в `llm-loop stats`), `impl_models` (какие модели исполнителя
 реально работали в запуске; `stats` сводит запуски по моделям), `check_timeouts` (сколько прогонов проверок убито
-по таймауту и повторено), а также `head` и `args` — по ним работает `--continue`. Сессию opencode можно открыть и продолжить руками: `opencode -s <id>`.
+по таймауту и повторено), а также `head` и `args` — по ним работает `--continue`. Расходы: `cost_usd` —
+ревьюер claude -p, `opencode_cost_usd` и `tokens` (input/output/reasoning/cache) — все ходы opencode
+из событий `step-finish`; у подписочных провайдеров cost=0, реальный расход — токены и кредиты в консоли
+провайдера. Сессию opencode можно открыть и продолжить руками: `opencode -s <id>`.
 В stderr запуска видно, чем занят исполнитель (`opencode: edit src/x.rs`, `opencode: shell make test`); после
 5 минут без событий пишется `нет событий N с` — процесс жив, модель думает или идёт долгая команда.
 
