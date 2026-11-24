@@ -1843,3 +1843,205 @@ def test_epic_passes_args_after_dashes_and_resume_sends_no_new_message(repo, tmp
     assert (window, args) == ("200k on", [*ON, "--continue", "--permission-mode", "auto"])
     _, _, args = epic_launch(repo, tmp_path, "дальше", "--", "--resume", "abc")
     assert args == [*ON, "--resume", "abc", "/llm-loop-epic дальше"]
+
+
+# ---------- epic_endpoint: оркестратор на Alibaba Token Plan ----------
+
+TOKEN_PLAN_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
+# ANTHROPIC_* фильтруются по префиксу отдельно; здесь — остальные чувствительные переменные раннера.
+SANITIZED_VARS = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+                  "TOKEN_PLAN_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
+def epic_env_launch(repo, tmp_path, *argv, env=None, expect_rc=0):
+    """llm-loop epic с поддельным claude, который пишет своё окружение и аргументы в отдельные файлы."""
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir(exist_ok=True)
+    exe = bindir / "claude"
+    exe.write_text(f'#!/bin/sh\nenv > {tmp_path}/claude.env\nprintf "%s\\n" "$@" > {tmp_path}/claude.args\n')
+    exe.chmod(0o755)
+    run_env = {k: v for k, v in os.environ.items()
+               if k not in SANITIZED_VARS and not k.startswith("ANTHROPIC_")
+               and k not in ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "LLM_LOOP_EPIC_AUTOCOMPACT")}
+    run_env.update(PATH=f"{bindir}:{os.environ['PATH']}", **(env or {}))
+    p = subprocess.run([str(SCRIPT), "epic", *argv], cwd=repo, env=run_env, capture_output=True, text=True)
+    assert p.returncode == expect_rc, p.stderr
+    if expect_rc != 0:
+        return p
+    environ = dict(line.split("=", 1) for line in (tmp_path / "claude.env").read_text().splitlines() if "=" in line)
+    args = [a for a in (tmp_path / "claude.args").read_text().splitlines() if not a.startswith("--add-dir=")]
+    return environ, args
+
+
+def test_epic_token_plan_profile_and_opus_alias(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    environ, args = epic_env_launch(repo, tmp_path, "задание", env={"TOKEN_PLAN_API_KEY": "test-key-123"})
+    assert environ["ANTHROPIC_BASE_URL"] == TOKEN_PLAN_URL
+    assert environ["ANTHROPIC_AUTH_TOKEN"] == "test-key-123"
+    assert environ["ANTHROPIC_MODEL"] == "auto"
+    assert environ["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "qwen4-max"
+    assert environ["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "983616"
+    assert environ["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "131072"
+    assert environ["CLAUDE_CODE_SUBAGENT_MODEL"] == "auto"
+    assert environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "200k"  # порог автосжатия работает как раньше
+    assert args == ["--model", "opus", *ON, "/llm-loop-epic задание"]
+
+
+def test_epic_token_plan_model_from_config_and_flag(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\nepic_model = "qwen3.8-max"\n')
+    environ, args = epic_env_launch(repo, tmp_path, "задание", env={"TOKEN_PLAN_API_KEY": "k"})
+    assert environ["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "qwen3.8-max" and args[:2] == ["--model", "opus"]
+    environ, _ = epic_env_launch(repo, tmp_path, "--model", "glm-5.3", "задание", env={"TOKEN_PLAN_API_KEY": "k"})
+    assert environ["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "glm-5.3"
+
+
+def make_opencode_store(base, rows):
+    """Фейковый opencode.db с таблицей credential; rows — (integration_id, value, active, time_updated).
+    Возвращает XDG_DATA_HOME. Схема зеркалит реальную (контракт запроса — 4 колонки)."""
+    import sqlite3
+    data = base / "opencode"
+    data.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(data / "opencode.db")
+    con.execute("create table credential (id text, integration_id text, label text, value text,"
+                " connector_id text, method_id text, active integer, time_created integer, time_updated integer)")
+    for i, (integration, value, active, updated) in enumerate(rows):
+        con.execute("insert into credential values (?, ?, 'x', ?, null, null, ?, 0, ?)",
+                    (f"c{i}", integration, value, active, updated))
+    con.commit()
+    con.close()
+    return str(base)
+
+
+def test_epic_token_plan_key_from_opencode_store(repo, tmp_path):
+    xdg = make_opencode_store(tmp_path / "data",
+                              [("alibaba-token-plan", json.dumps({"type": "key", "key": "store-key-456"}), 1, 0)])
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    environ, _ = epic_env_launch(repo, tmp_path, "задание", env={"XDG_DATA_HOME": xdg})
+    assert environ["ANTHROPIC_AUTH_TOKEN"] == "store-key-456"
+    environ, _ = epic_env_launch(repo, tmp_path, "задание",  # ключ из env важнее хранилища
+                                 env={"XDG_DATA_HOME": xdg, "TOKEN_PLAN_API_KEY": "env-key"})
+    assert environ["ANTHROPIC_AUTH_TOKEN"] == "env-key"
+
+
+def test_epic_token_plan_store_active_and_latest(repo, tmp_path):
+    xdg = make_opencode_store(tmp_path / "data", [
+        ("alibaba-token-plan", json.dumps({"type": "key", "key": "inactive"}), 0, 99),
+        ("alibaba-token-plan", json.dumps({"type": "key", "key": "old"}), 1, 10),
+        ("alibaba-token-plan", json.dumps({"type": "key", "key": "new"}), 1, 30),
+        ("opencode", json.dumps({"type": "key", "key": "other-provider"}), 1, 99),
+    ])
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    environ, _ = epic_env_launch(repo, tmp_path, "задание", env={"XDG_DATA_HOME": xdg})
+    assert environ["ANTHROPIC_AUTH_TOKEN"] == "new"  # активная и самая свежая строка своего провайдера
+
+
+def test_epic_token_plan_store_invalid_value_is_usage_error(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    for i, value in enumerate(("null", "[]", '"строка"', '{"type":"key","key":123}', '{"type":"key","key":""}')):
+        xdg = make_opencode_store(tmp_path / f"bad{i}", [("alibaba-token-plan", value, 1, 0)])
+        p = epic_env_launch(repo, tmp_path, "задание", env={"XDG_DATA_HOME": xdg}, expect_rc=64)
+        assert "TOKEN_PLAN_API_KEY" in p.stderr  # понятная ошибка, а не traceback
+
+
+def test_epic_token_plan_uri_special_chars(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    p = epic_env_launch(repo, tmp_path, "задание", env={"XDG_DATA_HOME": str(tmp_path / "x?y")}, expect_rc=64)
+    assert "TOKEN_PLAN_API_KEY" in p.stderr
+    assert not (tmp_path / "x").exists()  # без percent-encoding URI обрезался бы и создал пустую БД «x»
+
+
+def test_epic_token_plan_continue_reapplies_profile(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    environ, args = epic_env_launch(repo, tmp_path, "--", "--continue", env={"TOKEN_PLAN_API_KEY": "k"})
+    assert environ["ANTHROPIC_BASE_URL"] == TOKEN_PLAN_URL  # профиль пересобирается при продолжении
+    assert args == ["--model", "opus", *ON, "--continue"]  # новое сообщение продолженной сессии не шлётся
+
+
+def test_epic_endpoint_env_override(repo, tmp_path):
+    environ, args = epic_env_launch(repo, tmp_path, "задание",
+                                    env={"LLM_LOOP_EPIC_ENDPOINT": "token-plan", "TOKEN_PLAN_API_KEY": "k"})
+    assert environ["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "qwen4-max" and args[:2] == ["--model", "opus"]
+    p = epic_env_launch(repo, tmp_path, "задание", env={"LLM_LOOP_EPIC_ENDPOINT": "bogus"}, expect_rc=64)
+    assert "epic_endpoint" in p.stderr
+
+
+def test_epic_token_plan_without_key_is_usage_error(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    p = epic_env_launch(repo, tmp_path, "задание", env={"XDG_DATA_HOME": str(tmp_path / "empty")}, expect_rc=64)
+    assert "TOKEN_PLAN_API_KEY" in p.stderr
+
+
+def test_epic_endpoint_unknown_value_is_usage_error(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "bogus"\n')
+    p = epic_env_launch(repo, tmp_path, "задание", expect_rc=64)
+    assert "epic_endpoint" in p.stderr
+
+
+def test_epic_token_plan_bedrock_vertex_conflict_is_usage_error(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    for var in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"):
+        p = epic_env_launch(repo, tmp_path, "задание",
+                            env={"TOKEN_PLAN_API_KEY": "k", var: "1"}, expect_rc=64)
+        assert var in p.stderr
+
+
+def test_reviewer_does_not_inherit_token_plan_profile(dl, repo, tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    exe = bindir / "claude"
+    exe.write_text('#!/bin/sh\ncat >/dev/null\nprintf \'{"result": "auth=%s base=%s opus=%s ctx=%s key=%s sub=%s", "total_cost_usd": 0}\' '
+                   '"${ANTHROPIC_AUTH_TOKEN:-unset}" "${ANTHROPIC_BASE_URL:-unset}" '
+                   '"${ANTHROPIC_DEFAULT_OPUS_MODEL:-unset}" "${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-unset}" '
+                   '"${TOKEN_PLAN_API_KEY:-unset}" "${CLAUDE_CODE_SUBAGENT_MODEL:-unset}"\n')
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.setattr(dl, "EPIC_ENDPOINT", "token-plan")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "orchestrator-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", TOKEN_PLAN_URL)
+    monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", "qwen4-max")
+    monkeypatch.setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "983616")
+    monkeypatch.setenv("CLAUDE_CODE_SUBAGENT_MODEL", "auto")
+    monkeypatch.setenv("TOKEN_PLAN_API_KEY", "orchestrator-key")
+    out = tmp_path / "out"
+    out.mkdir()
+    assert dl.claude("ревью", out, "review-1") == "auth=unset base=unset opus=unset ctx=unset key=unset sub=unset"
+
+
+def test_executor_does_not_inherit_token_plan_profile(dl, repo, tmp_path, monkeypatch):
+    out = tmp_path / "env.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+echo "auth=${{ANTHROPIC_AUTH_TOKEN:-unset}} base=${{ANTHROPIC_BASE_URL:-unset}} key=${{TOKEN_PLAN_API_KEY:-unset}}" > {out}
+echo '{{"sessionID":"s","part":{{"type":"text","messageID":"m","text":"ок"}}}}'
+''')
+    monkeypatch.setattr(dl, "EPIC_ENDPOINT", "token-plan")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "orchestrator-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", TOKEN_PLAN_URL)
+    monkeypatch.setenv("TOKEN_PLAN_API_KEY", "orchestrator-key")
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("задача", run_dir, "impl", "p/m")
+    assert out.read_text().strip() == "auth=unset base=unset key=unset"
+
+
+def test_child_env_strips_profile_only_with_endpoint(dl, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "user-key")
+    monkeypatch.setenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "131072")
+    monkeypatch.setenv("TOKEN_PLAN_API_KEY", "user-token-plan-key")
+    assert dl.child_env()["ANTHROPIC_API_KEY"] == "user-key"  # без эндпоинта поведение прежнее
+    monkeypatch.setattr(dl, "EPIC_ENDPOINT", "token-plan")
+    env = dl.child_env()
+    assert "ANTHROPIC_API_KEY" not in env and "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in env
+    assert "TOKEN_PLAN_API_KEY" not in env
+    assert env["PWD"] == str(dl.ROOT)
+
+
+def test_child_env_detects_profile_without_config(dl, monkeypatch):
+    # Worktree со своим конфигом без epic_endpoint: профиль оркестратора в окружении всё равно снимается.
+    monkeypatch.setattr(dl, "EPIC_ENDPOINT", "")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", TOKEN_PLAN_URL)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "orchestrator-key")
+    monkeypatch.setenv("TOKEN_PLAN_API_KEY", "orchestrator-key")
+    env = dl.child_env()
+    assert "ANTHROPIC_AUTH_TOKEN" not in env and "TOKEN_PLAN_API_KEY" not in env
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://other-gateway.example/v1")
+    assert dl.child_env()["ANTHROPIC_AUTH_TOKEN"] == "orchestrator-key"  # чужой эндпоинт не трогаем
