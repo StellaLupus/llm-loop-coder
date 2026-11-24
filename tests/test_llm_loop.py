@@ -596,6 +596,40 @@ def test_run_requires_check_cmd(dl, monkeypatch):
     assert e.value.code == 64
 
 
+def write_global(dl, text):
+    dl.GLOBAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    dl.GLOBAL_CONFIG.write_text(text)
+
+
+def test_global_config_applies_and_repo_overrides(dl, repo):
+    write_global(dl, 'review_transport = "dual"\nreview_models = ["k/a", "t/b"]\n'
+                     'claude_timeout = 2400\nimpl_model = "p/global"\n')
+    (repo / ".llm-loop.toml").write_text('check_cmd = "pytest"\nclaude_timeout = 1800\n')
+    cfg = dl.load_config()
+    assert cfg["review_transport"] == "dual" and cfg["review_models"] == ["k/a", "t/b"]  # из глобального
+    assert cfg["impl_model"] == "p/global"
+    assert cfg["claude_timeout"] == 1800 and cfg["check_cmd"] == "pytest"  # репо перекрывает глобальный
+
+
+def test_global_config_alone_without_repo_file(dl, repo):
+    write_global(dl, 'check_cmd = "true"\nreview_transport = "dual"\nreview_models = ["k/a", "t/b"]\n')
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.CHECK_CMD == "true" and dl.REVIEW_TRANSPORT == "dual"
+
+
+def test_global_config_env_overrides(dl, repo, monkeypatch):
+    write_global(dl, "claude_timeout = 2400\n")
+    monkeypatch.setenv("LLM_LOOP_CLAUDE_TIMEOUT", "999")
+    assert dl.load_config()["claude_timeout"] == 999
+
+
+def test_global_config_unknown_key_is_usage_error(dl, repo):
+    write_global(dl, 'bogus_key = "x"\n')
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == 64
+
+
 def test_journal_lives_outside_project(dl, repo, monkeypatch):
     (repo / ".gitignore").write_text("opencode.json\n.env\n.claude/\n")  # .llm-loop/ больше не нужен в .gitignore
     sh(repo, "git", "commit", "-qam", "gitignore")

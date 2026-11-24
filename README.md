@@ -148,8 +148,23 @@ merged — `review-1.md`; в `result.json` — `review_sides` (кто что с�
 
 ## Настройки: `.llm-loop.toml`
 
-Приоритет: умолчания < `.llm-loop.toml` < переменные `LLM_LOOP_<КЛЮЧ>` (для скалярных ключей).
-Опечатка в ключе — ошибка запуска (код 64), а не молчаливое игнорирование.
+Приоритет: умолчания < **глобальный `~/.config/llm-loop.toml`** < `.llm-loop.toml` репозитория <
+переменные `LLM_LOOP_<КЛЮЧ>` (для скалярных ключей). Опечатка в ключе — ошибка запуска (код 64),
+а не молчаливое игнорирование.
+
+**Глобальный конфиг** (`~/.config/llm-loop.toml`, или `$XDG_CONFIG_HOME/llm-loop.toml`) — подписочная
+настройка один раз на машину: `review_transport`/`review_models`, `impl_model`, `epic_endpoint`,
+таймауты, `impl_rules`. В репозитории тогда достаточно проектного `check_cmd` (pytest/cargo/make —
+он у каждого проекта свой). Репозиторный конфиг перекрывает глобальный, env — оба. Пример глобального:
+
+```toml
+impl_model = "alibaba-token-plan/qwen4-max"
+epic_endpoint = "token-plan"
+review_transport = "dual"
+review_models = ["kimi-code-plan-global/k3.1-pro", "alibaba-token-plan/glm-5.3"]
+claude_timeout = 2400
+impl_rules = ["Для изменения поведения сначала тест (skill test-driven-development)."]
+```
 
 | Ключ | По умолчанию | Смысл |
 |---|---|---|

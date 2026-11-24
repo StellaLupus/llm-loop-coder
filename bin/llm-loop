@@ -386,6 +386,9 @@ LEGACY_RUNS = MAIN_ROOT / ".llm-loop"
 CONFIG_FILE = ROOT / ".llm-loop.toml"
 if not CONFIG_FILE.exists() and (MAIN_ROOT / ".llm-loop.toml").exists():
     CONFIG_FILE = MAIN_ROOT / ".llm-loop.toml"
+# Глобальный конфиг пользователя: подписочная настройка (ревьюер/исполнитель/эндпоинт) один раз на машину,
+# в репо остаётся только проектный check_cmd. Приоритет: DEFAULTS < глобальный < репо < LLM_LOOP_<КЛЮЧ>.
+GLOBAL_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-loop.toml"
 
 
 def loads_jsonc(text):
@@ -508,18 +511,25 @@ def apply_config(cfg, discover_mcp=True):
     REVIEWER_CONFIG = reviewer_config(EXECUTOR_MCP)
 
 
+def merge_config_file(cfg, path):
+    """Подмешивает TOML-файл в cfg; опечатки в ключах — ошибка, а не тишина."""
+    if not path.exists():
+        return
+    try:
+        from_file = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as e:
+        usage(f"{path.name}: {e}")
+    unknown = sorted(set(from_file) - set(DEFAULTS))
+    if unknown:
+        usage(f"{path.name}: неизвестные ключи {unknown}; допустимы {sorted(DEFAULTS)}")
+    cfg.update(from_file)
+
+
 def load_config():
-    """Умолчания < .llm-loop.toml < переменные LLM_LOOP_<КЛЮЧ>. Опечатки в ключах — ошибка, а не тишина."""
+    """Умолчания < глобальный ~/.config/llm-loop.toml < репо .llm-loop.toml < переменные LLM_LOOP_<КЛЮЧ>."""
     cfg = {k: list(v) if isinstance(v, list) else v for k, v in DEFAULTS.items()}
-    if CONFIG_FILE.exists():
-        try:
-            from_file = tomllib.loads(CONFIG_FILE.read_text())
-        except tomllib.TOMLDecodeError as e:
-            usage(f"{CONFIG_FILE.name}: {e}")
-        unknown = sorted(set(from_file) - set(DEFAULTS))
-        if unknown:
-            usage(f"{CONFIG_FILE.name}: неизвестные ключи {unknown}; допустимы {sorted(DEFAULTS)}")
-        cfg.update(from_file)
+    merge_config_file(cfg, GLOBAL_CONFIG)
+    merge_config_file(cfg, CONFIG_FILE)
     for key, default in DEFAULTS.items():
         env = os.environ.get("LLM_LOOP_" + key.upper())
         if env is None or isinstance(default, list):
@@ -535,7 +545,7 @@ def load_config():
               else isinstance(v, (int, float)) and not isinstance(v, bool) if isinstance(default, (int, float))
               else isinstance(v, str))
         if not ok:
-            usage(f"{CONFIG_FILE.name}: ключ {key} должен быть типа {type(default).__name__}")
+            usage(f"ключ {key} должен быть типа {type(default).__name__}")
     if not isinstance(cfg["check_fix_turns"], int) or cfg["check_fix_turns"] < 0:
         usage("check_fix_turns: нужно целое число ходов, не меньше 0")
     if cfg["epic_endpoint"] not in ("", "token-plan"):
