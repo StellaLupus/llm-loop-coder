@@ -2009,7 +2009,7 @@ def test_epic_passes_args_after_dashes_and_resume_sends_no_new_message(repo, tmp
 TOKEN_PLAN_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
 # ANTHROPIC_* фильтруются по префиксу отдельно; здесь — остальные чувствительные переменные раннера.
 SANITIZED_VARS = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-                  "TOKEN_PLAN_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+                  "CLAUDE_CODE_MODEL_CAPABILITIES", "TOKEN_PLAN_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
 
 
 def epic_env_launch(repo, tmp_path, *argv, env=None, expect_rc=0):
@@ -2042,6 +2042,9 @@ def test_epic_token_plan_profile_and_opus_alias(repo, tmp_path):
     assert environ["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "983616"
     assert environ["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "131072"
     assert environ["CLAUDE_CODE_SUBAGENT_MODEL"] == "auto"
+    # Эндпоинт Alibaba отвечает 400 «Request body format invalid» на tool_addition — блоки добавления
+    # инструментов посреди сессии (beta mid-conversation-tool-changes) отключаем для всех моделей профиля.
+    assert environ["CLAUDE_CODE_MODEL_CAPABILITIES"] == "*=-mid_conv_tool_change"
     assert environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "200k"  # порог автосжатия работает как раньше
     assert args == ["--model", "opus", *ON, "/llm-loop-epic задание"]
 
@@ -2148,10 +2151,11 @@ def test_reviewer_does_not_inherit_token_plan_profile(dl, repo, tmp_path, monkey
     bindir = tmp_path / "bin"
     bindir.mkdir()
     exe = bindir / "claude"
-    exe.write_text('#!/bin/sh\ncat >/dev/null\nprintf \'{"result": "auth=%s base=%s opus=%s ctx=%s key=%s sub=%s", "total_cost_usd": 0}\' '
+    exe.write_text('#!/bin/sh\ncat >/dev/null\nprintf \'{"result": "auth=%s base=%s opus=%s ctx=%s key=%s sub=%s caps=%s", "total_cost_usd": 0}\' '
                    '"${ANTHROPIC_AUTH_TOKEN:-unset}" "${ANTHROPIC_BASE_URL:-unset}" '
                    '"${ANTHROPIC_DEFAULT_OPUS_MODEL:-unset}" "${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-unset}" '
-                   '"${TOKEN_PLAN_API_KEY:-unset}" "${CLAUDE_CODE_SUBAGENT_MODEL:-unset}"\n')
+                   '"${TOKEN_PLAN_API_KEY:-unset}" "${CLAUDE_CODE_SUBAGENT_MODEL:-unset}" '
+                   '"${CLAUDE_CODE_MODEL_CAPABILITIES:-unset}"\n')
     exe.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
     monkeypatch.setattr(dl, "EPIC_ENDPOINT", "token-plan")
@@ -2160,26 +2164,28 @@ def test_reviewer_does_not_inherit_token_plan_profile(dl, repo, tmp_path, monkey
     monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", "qwen4-max")
     monkeypatch.setenv("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "983616")
     monkeypatch.setenv("CLAUDE_CODE_SUBAGENT_MODEL", "auto")
+    monkeypatch.setenv("CLAUDE_CODE_MODEL_CAPABILITIES", "*=-mid_conv_tool_change")
     monkeypatch.setenv("TOKEN_PLAN_API_KEY", "orchestrator-key")
     out = tmp_path / "out"
     out.mkdir()
-    assert dl.claude("ревью", out, "review-1") == "auth=unset base=unset opus=unset ctx=unset key=unset sub=unset"
+    assert dl.claude("ревью", out, "review-1") == "auth=unset base=unset opus=unset ctx=unset key=unset sub=unset caps=unset"
 
 
 def test_executor_does_not_inherit_token_plan_profile(dl, repo, tmp_path, monkeypatch):
     out = tmp_path / "env.txt"
     fake_opencode_bin(tmp_path, monkeypatch, f'''
-echo "auth=${{ANTHROPIC_AUTH_TOKEN:-unset}} base=${{ANTHROPIC_BASE_URL:-unset}} key=${{TOKEN_PLAN_API_KEY:-unset}}" > {out}
+echo "auth=${{ANTHROPIC_AUTH_TOKEN:-unset}} base=${{ANTHROPIC_BASE_URL:-unset}} key=${{TOKEN_PLAN_API_KEY:-unset}} caps=${{CLAUDE_CODE_MODEL_CAPABILITIES:-unset}}" > {out}
 echo '{{"sessionID":"s","part":{{"type":"text","messageID":"m","text":"ок"}}}}'
 ''')
     monkeypatch.setattr(dl, "EPIC_ENDPOINT", "token-plan")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "orchestrator-key")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", TOKEN_PLAN_URL)
     monkeypatch.setenv("TOKEN_PLAN_API_KEY", "orchestrator-key")
+    monkeypatch.setenv("CLAUDE_CODE_MODEL_CAPABILITIES", "*=-mid_conv_tool_change")
     run_dir = repo / ".llm-loop" / "r"
     run_dir.mkdir(parents=True)
     dl.opencode("задача", run_dir, "impl", "p/m")
-    assert out.read_text().strip() == "auth=unset base=unset key=unset"
+    assert out.read_text().strip() == "auth=unset base=unset key=unset caps=unset"
 
 
 def test_child_env_strips_profile_only_with_endpoint(dl, monkeypatch):

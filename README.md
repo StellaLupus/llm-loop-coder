@@ -117,7 +117,11 @@ Claude у ревьюера: собственный `ANTHROPIC_API_KEY` поль�
 `ANTHROPIC_*` снимается с дочерних процессов при включённом эндпоинте, а без него доходит до ревьюера,
 как и раньше. С `shared_service = true` запускайте общий сервис opencode вне сессии оркестратора:
 его окружение от профиля не очищается. Ограничения: конфигурация не поддерживается Anthropic (может
-сломаться на обновлении CC); телефонный PushNotification недоступен (Notification hook с ntfy или desktop);
+сломаться на обновлении CC); Claude Code добавляет MCP-инструменты посреди сессии блоками `tool_addition`
+(beta `mid-conversation-tool-changes`), а Anthropic-совместимый слой Alibaba отвечает на них
+`400 Request body format invalid` — профиль отключает эту бету через `CLAUDE_CODE_MODEL_CAPABILITIES`,
+поэтому оркестратору доступны только инструменты, бывшие при старте сессии; телефонный PushNotification
+недоступен (Notification hook с ntfy или desktop);
 `/usage` показывает фантомные $ — реальный расход в кредитах смотрите в консоли Token Plan; GA-модель
 `qwen4-max` тратит кредиты по полной ставке (preview тратил 20%). Для исполнителя на qwen4-max: если модели
 ещё нет в каталоге models.dev, объявите её в `~/.config/opencode/opencode.json` →
@@ -169,7 +173,7 @@ impl_rules = ["Для изменения поведения сначала те�
 | Ключ | По умолчанию | Смысл |
 |---|---|---|
 | `check_cmd` | — (обязателен) | Проверки для PASS: lint + тесты |
-| `impl_model` | `opencode-go/deepseek-v4.1-flash` | Исполнитель, `провайдер/модель` opencode |
+| `impl_model` | `alibaba-token-plan/deepseek-v4.1-flash-1017` | Исполнитель, `провайдер/модель` opencode |
 | `escalate_model` | пусто (= `impl_model`) | Модель для раундов ≥2. Смена модели внутри сессии работает; что «сильнее» — проверяйте сами |
 | `review_model` | `claude-sonnet-5-5` | Ревьюер и валидатор; при `review_transport = "opencode"` — провайдер/модель |
 | `review_models` | `[]` | Для `review_transport = "dual"`: ровно две различные модели провайдер/модель (парное ревью) |

@@ -72,7 +72,7 @@ EXIT_PASS, EXIT_OPEN, EXIT_INFRA, EXIT_SAFETY, EXIT_USAGE = 0, 1, 2, 3, 64
 
 DEFAULTS = {
     "check_cmd": "",                                # команда проверок проекта, обязательна (llm-loop init подскажет)
-    "impl_model": "opencode-go/deepseek-v4.1-flash",
+    "impl_model": "alibaba-token-plan/deepseek-v4.1-flash-1017",
     "escalate_model": "",                           # модель для раундов ≥2; пусто — та же, что impl_model
     "review_model": "claude-sonnet-5-5",
     # Транспорт ревьюера/валидатора: "claude" — claude -p на подписке; "opencode" — opencode run с read-only
@@ -136,7 +136,7 @@ EPIC_COMPACT_MARK = "LLM_LOOP_EPIC_AUTOCOMPACT"  # llm-loop epic включил 
 TOKEN_PLAN_BASE_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
 # Переменные профиля и ключа (помимо ANTHROPIC_*), которые не должны доставаться дочерним процессам.
 EPIC_PROFILE_ENV = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-                    "TOKEN_PLAN_API_KEY")
+                    "CLAUDE_CODE_MODEL_CAPABILITIES", "TOKEN_PLAN_API_KEY")
 TURN_MARK = "LLM_LOOP_TURN"  # метка в окружении процессов хода: по ней находим и убиваем отсоединённые shell
 
 # Ревьюер читает, но не пишет и не собирает: сборка и тесты — шаг проверки.
@@ -2032,7 +2032,7 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # Проверки, которые должны быть зелёными для PASS (lint + тесты).
 {check_line}
 
-# impl_model = "opencode-go/deepseek-v4.1-flash"   # исполнитель, провайдер/модель opencode
+# impl_model = "alibaba-token-plan/deepseek-v4.1-flash-1017"   # исполнитель, провайдер/модель opencode
 # escalate_model = ""                              # модель для раундов ≥2 (пусто — та же)
 # review_model = "claude-sonnet-5-5"               # ревьюер и валидатор
 # review_transport = "opencode"                    # ревьюер через opencode: review_model = провайдер/модель
@@ -2114,6 +2114,10 @@ def token_plan_env(model, key):
         "ANTHROPIC_DEFAULT_SONNET_MODEL": "qwen3.8-flash",
         "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
         "CLAUDE_CODE_SUBAGENT_MODEL": "auto",
+        # Anthropic-совместимый слой Alibaba отвергает блоки tool_addition («400 Request body format
+        # invalid»): бета mid-conversation-tool-changes добавляет инструменты (MCP) прямо в сообщение.
+        # Отключаем её для всех моделей профиля — инструменты остаются те, что были при старте сессии.
+        "CLAUDE_CODE_MODEL_CAPABILITIES": "*=-mid_conv_tool_change",
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "983616",
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "131072",
     }
