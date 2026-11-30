@@ -1,7 +1,8 @@
 # llm-loop-coder
 
 Один ИИ пишет код, другой **независимо** его ревьюит, первый отвечает на ревью, второй валидирует.
-Работает в любом git-репозитории; управляется из Claude Code через глобальные skills (или руками из shell).
+Работает в любом git-репозитории; управляется из Claude Code, OpenCode или Google Antigravity через глобальные
+skills (или руками из shell).
 
 ```
 задание ─▶ opencode (исполнитель) ─▶ проверки проекта ─▶ diff ─▶ Claude (ревью, только чтение)
@@ -11,9 +12,10 @@
 ```
 
 - **Исполнитель** — [opencode](https://opencode.ai), любая модель (`провайдер/модель`).
-- **Ревьюер и валидатор** — Claude (`claude -p`, транспорт `claude`, по умолчанию Sonnet) или opencode
-  с read-only конфигом (транспорт `opencode`, `review_model` = провайдер/модель, например
-  `alibaba-token-plan/glm-5.3` — другое семейство, чем исполнитель). Не наследует права проекта и ничего не пишет.
+- **Ревьюер и валидатор** — Claude (`claude -p`, транспорт `claude`, по умолчанию Sonnet), opencode
+  с read-only конфигом (транспорт `opencode`) или Google Antigravity CLI в песочнице (транспорт `agy`):
+  `review_model` = провайдер/модель для opencode, а для `agy` пусто — модель клиента по умолчанию.
+  Ревьюер не наследует права проекта и ничего не пишет.
 - **Проверки** — команда проекта (`check_cmd`: lint + тесты); PASS невозможен при красных проверках.
   Конвейер гоняет их сам сразу после хода исполнителя, до ревью: красный лог возвращается исполнителю в ту же
   сессию (до `check_fix_turns` ходов, без вызова Claude), а ревьюер смотрит уже зелёное дерево. Исполнителю
@@ -26,15 +28,18 @@
 - **Итог** — `result.json` с кодом возврата, находками, расходами и списком файлов; `llm-loop commit`
   коммитит ровно эти файлы и ровно то дерево, которое прошло ревью (переименование исполнителя через
   `git mv` в индексе допустимо, чужие файлы в индексе — нет). Запуск финального гейта не коммитится.
-- **Оркестратор** (skill `llm-loop-epic`) — сессия Claude Code, которая берёт пункты плана один за другим,
-  коммитит каждый PASS, спорит с исполнителем по существу и зовёт человека только когда без него нельзя.
+- **Оркестратор** (skill `llm-loop-epic`) — сессия Claude Code, OpenCode или Antigravity, которая берёт пункты
+  плана один за другим, коммитит каждый PASS, спорит с исполнителем по существу и зовёт человека только когда
+  без него нельзя.
 
 ## Требования
 
-Python ≥ 3.11 (stdlib, без зависимостей), `git`, `opencode`, `claude` (Claude Code CLI), для PR — `gh`.
-Skills ревьюера и исполнителя, которые конвейер просит загрузить, **не входят в репозиторий**:
-`code-review-and-quality` (в `~/.claude/skills`, ревью) и `receiving-code-review` (там же и в opencode, ответ на ревью).
-Другие имена задаются ключами `review_skill` / `respond_skill`.
+Python ≥ 3.11 (stdlib, без зависимостей), `git`, `opencode` (исполнитель) и хотя бы один клиент
+оркестратора/ревьюера: `claude` (Claude Code CLI), `opencode` или `agy` (Google Antigravity CLI);
+для PR — `gh`. Skills ревьюера и исполнителя, которые конвейер просит загрузить, **не входят в репозиторий**:
+`code-review-and-quality` (ревью) и `receiving-code-review` (ответ на ревью) — в глобальных каталогах skills
+клиента (у `agy` — `~/.gemini/config/skills`, у opencode — `~/.config/opencode/skills`, у Claude —
+`~/.claude/skills`). Другие имена задаются ключами `review_skill` / `respond_skill`.
 
 Проверено на: opencode 2.2.5, Claude Code 2.1.314, git 2.56, Python 3.14.
 
@@ -42,10 +47,14 @@ Skills ревьюера и исполнителя, которые конвейе
 
 ```sh
 git clone git@github.com:StellaLupus/llm-loop-coder.git ~/work_home/llm-loop-coder
-cd ~/work_home/llm-loop-coder && make install     # симлинки: ~/.local/bin/llm-loop и ~/.claude/skills/llm-loop*
+cd ~/work_home/llm-loop-coder && make install     # ~/.local/bin/llm-loop + skills в каталоги всех трёх клиентов
 ```
 
-Обновление — `git pull`. Удаление — `make uninstall`. Пути переопределяются `LLM_LOOP_BIN_DIR`, `LLM_LOOP_SKILLS_DIR`.
+Установщик кладёт симлинки `llm-loop` и `llm-loop-epic` в `~/.claude/skills`, `~/.config/opencode/skills` и
+`~/.gemini/config/skills`. Достаточно любого из `claude`, `opencode`, `agy` в `PATH`: об отсутствующих он
+не предупреждает, а если нет ни одного — завершается ошибкой до создания симлинков. Обновление — `git pull`.
+Удаление — `make uninstall` (удаляет из всех трёх каталогов). Пути переопределяются `LLM_LOOP_BIN_DIR`,
+`LLM_LOOP_SKILLS_DIR` (один каталог вместо трёх).
 
 ## Быстрый старт
 
@@ -86,25 +95,32 @@ llm-loop spent [--since ISO]        # расходы конвейера: Claude 
 решения прошлого гейта переходят в следующий сами (`note` в `result.json`), повторять их не нужно. Без этого
 каждый из 9 гейтов эпика на tasklerq заново приносил 7–8 давно решённых находок.
 
-Из Claude Code: `/llm-loop` — одна задача; `/llm-loop-epic прогони пункты 3.1–3.5 из docs/plan.md` — серия
-с коммитами, финальным ревью ветки, push и draft PR. Для оркестратора берите сессию мощной модели
-(`claude --model <Opus>`). Он один раз спросит объём и список пунктов, которые нельзя делать автономно,
-и дальше остановится только по правилам из skill (нарушение безопасности, повторный сбой, спорная
-находка, неоднозначная спека, лимит). Ему нужны разрешения `Bash(llm-loop:*)`, `Bash(git commit:*)`,
-`Bash(git push origin <префикс>/*)` и (для PR) `Bash(gh pr create:*)`, `Bash(gh pr edit:*)`, `Bash(gh pr list:*)`.
+Из любого клиента: `/llm-loop` — одна задача; `/llm-loop-epic прогони пункты 3.1–3.5 из docs/plan.md` — серия
+с коммитами, финальным ревью ветки, push и draft PR. Skills работают в Claude Code, OpenCode и Antigravity CLI;
+для оркестратора берите сессию мощной модели. Он один раз спросит объём и список пунктов, которые нельзя
+делать автономно, и дальше остановится только по правилам из skill (нарушение безопасности, повторный сбой,
+спорная находка, неоднозначная спека, лимит). В Claude Code ему нужны разрешения `Bash(llm-loop:*)`,
+`Bash(git commit:*)`, `Bash(git push origin <префикс>/*)` и (для PR) `Bash(gh pr create:*)`,
+`Bash(gh pr edit:*)`, `Bash(gh pr list:*)`; в `agy` — правило `unsandboxed(llm-loop)`/`BypassSandbox` для
+`llm-loop`, `git commit/push` и `gh pr` (терминальная песочница `agy` монтирует домашние каталоги read-only
+и режет сеть), при этом чтение `git status/diff/log` остаётся в песочнице.
 
-Эпик лучше запускать из терминала: `llm-loop epic прогони пункты 3.1–3.5 из docs/plan.md`. Команда открывает
-интерактивный claude в корне репозитория со skill `llm-loop-epic`, порогом автосжатия `epic_compact_window`
-(200k) и включённым автосжатием (`--settings '{"autoCompactEnabled": true}'`) только для этой сессии: при
-`autoCompactEnabled: false` в пользовательских настройках один порог ничего не делает. Без порога контекст
-оркестратора за эпик дорастает до ~500 тыс. токенов и каждый шаг перечитывает его из кеша. `/autocompact`
-для этого не годится: он пишет порог в пользовательские settings, то есть для всех сессий на машине.
-Аргументы после `--` уходят claude: `llm-loop epic -- --continue` продолжает прерванную сессию с тем же
-порогом, `-- --permission-mode …` задаёт режим разрешений.
+Эпик лучше запускать из терминала: `llm-loop epic прогони пункты 3.1–3.5 из docs/plan.md`. Клиент выбирается
+ключом `epic_transport` (`claude` по умолчанию, `opencode` или `agy`) или флагом `--transport`; команда
+открывает интерактивную сессию выбранного клиента в корне репозитория со skill `llm-loop-epic` и доступом к
+журналу запусков (`--add-dir` у claude, `external_directory` у opencode, `allowNonWorkspaceAccess` у agy). Для `claude` дополнительно
+задаётся порог автосжатия `epic_compact_window` (300k) и включённое автосжатие (`--settings
+'{"autoCompactEnabled": true}'`) только для этой сессии: при `autoCompactEnabled: false` в пользовательских
+настройках один порог ничего не делает, а без порога контекст за эпик дорастает до ~500 тыс. токенов.
+У opencode автосжатие включается в `OPENCODE_CONFIG_CONTENT` (`compaction.auto`), у `agy` порог не задаётся.
+Аргументы после `--` уходят клиенту как есть: `llm-loop epic -- --continue` продолжает прерванную сессию,
+`-- --resume=<id>` / `-- --session=<id>` / `-- --conversation=<id>` — конкретную (новое сообщение без задания
+не отправляется), `-- --permission-mode …` задаёт режим разрешений Claude.
 
 **Оркестратор на Alibaba Token Plan** (`epic_endpoint = "token-plan"`): сессия оркестратора идёт на модели
 Token Plan (по умолчанию `qwen4-max`, иначе `epic_model`) через официальный Anthropic-совместимый эндпоинт
-Alibaba — без прокси. Ключ берётся из `TOKEN_PLAN_API_KEY` (предпочтительно) или из хранилища opencode
+Alibaba — без прокси. Профиль допустим только при `epic_transport = "claude"`: сочетание с `opencode`/`agy`
+даёт код 64, для них модель задаётся напрямую через `epic_model`/`--model`. Ключ берётся из `TOKEN_PLAN_API_KEY` (предпочтительно) или из хранилища opencode
 (тот же ключ, что у исполнителя; хранилище доступно на запись процессам того же пользователя, включая
 исполнителя). Профиль эндпоинта получает **только сессия оркестратора**: ревьюер, исполнитель и проверки
 его не наследуют — ревьюер остаётся Claude на подписке пользователя (независимость и учёт расходов).
@@ -136,9 +152,22 @@ subagent/сеть закрыты), ход под охраной `check_guards`, 
 в той же сессии; честный `COVERAGE: partial` догона не получает. Расход подписки в `spent`/`stats` — токены
 (cost=0). Качество ревью на не-Claude моделях проверяйте A/B (`tools/ab_replay.py`) перед боевым эпиком.
 
-**Парное ревью** (`review_transport = "dual"`, `review_models = ["провайдер/модель", "провайдер/модель"]`,
-например `kimi-code-plan-global/k3.1-pro` + `alibaba-token-plan/glm-5.3`): два независимых ревьюера
-работают параллельно над одним diff, каждый через `opencode run --standalone` с read-only конфигом.
+**Ревьюер через Antigravity CLI** (`review_transport = "agy"`, `review_model` пусто или модель agy):
+ревью и валидация идут через неинтерактивный `agy` в режиме `--input-format stream-json --output-format
+stream-json --sandbox` (промпт с полным diff — в `stdin`: один argv-аргумент Linux ограничен ~128 КБ) с
+сессионным read-only профилем `--settings` (`Deny > Ask > Allow`: запрет `write_file(*)`, `mcp(*)`, сетевых
+URL и `unsandboxed(*)`; разрешение только `read_file(*)` и `command(git diff|log|show|status)`), diff из
+каталога журнала читается через `allowNonWorkspaceAccess`. `--add-dir` не используется: agy берёт общий
+предок cwd и добавленных каталогов за корень workspace, и журнал вне репозитория увёл бы `git` из проекта.
+Сырой поток — `<tag>.raw.json`, `usage` (input/output/thinking/cache) идёт в
+`review_tokens`. Пропущенные итоговые строки — один догон `--conversation <conversation_id>`; без
+`conversation_id` запуск завершается INFRA (сырой ответ сохранён). Таймаут/сбой — INFRA, группа процессов и
+помеченные потомки уничтожаются. Охрана `check_guards` общая для всех транспортов.
+
+**Парное ревью** (`review_transport = "dual"`, `review_models = [...]`): два независимых ревьюера
+работают параллельно над одним diff, каждый через свой транспорт: `claude[:модель]`, `agy[:модель]`,
+`opencode:провайдер/модель` или голый `провайдер/модель` (как opencode). Пары могут быть гибридными
+(например `agy` + `opencode` или `claude` + `opencode`).
 Результаты сливаются детерминированно: вердикт по OR (`CHANGES_REQUESTED`, если любой завернул),
 покрытие — худшее (`partial` любого → OPEN), находки — сквозная нумерация с пометкой «подтверждено
 двумя» для совпавших по file:line, NONBLOCKING — объединение. Валидация раунда тоже парная: `PASS`
@@ -175,17 +204,18 @@ impl_rules = ["Для изменения поведения сначала те�
 | `check_cmd` | — (обязателен) | Проверки для PASS: lint + тесты |
 | `impl_model` | `alibaba-token-plan/deepseek-v4.1-flash-1017` | Исполнитель, `провайдер/модель` opencode |
 | `escalate_model` | пусто (= `impl_model`) | Модель для раундов ≥2. Смена модели внутри сессии работает; что «сильнее» — проверяйте сами |
-| `review_model` | `claude-sonnet-5-5` | Ревьюер и валидатор; при `review_transport = "opencode"` — провайдер/модель |
-| `review_models` | `[]` | Для `review_transport = "dual"`: ровно две различные модели провайдер/модель (парное ревью) |
-| `review_transport` | `claude` | Транспорт ревьюера: `claude` — `claude -p` на подписке; `opencode` — `opencode run` с read-only конфигом (always `--standalone`); `dual` — два независимых ревьюера параллельно со слиянием по OR |
-| `review_budget_usd` | `3.0` | Потолок на один вызов `claude -p` (только транспорт `claude`; у opencode потолок — `claude_timeout`) |
+| `review_model` | пусто (по транспорту) | Ревьюер и валидатор: `claude` → `claude-sonnet-5-5`, `agy` → модель клиента по умолчанию, `opencode` → обязательный провайдер/модель |
+| `review_models` | `[]` | Для `review_transport = "dual"`: ровно две различные спецификации `claude[:модель]`, `agy[:модель]`, `opencode:провайдер/модель` или голый `провайдер/модель` (как opencode); пары могут быть гибридными |
+| `review_transport` | `claude` | Транспорт ревьюера: `claude` — `claude -p` на подписке; `opencode` — `opencode run` с read-only конфигом (always `--standalone`); `agy` — `agy --input-format stream-json --sandbox` с read-only `--settings`; `dual` — два независимых ревьюера параллельно со слиянием по OR |
+| `review_budget_usd` | `3.0` | Потолок на один вызов `claude -p` (только транспорт `claude`; у opencode и agy — `review_timeout`) |
 | `review_skill`, `respond_skill` | `code-review-and-quality`, `receiving-code-review` | Skills, которые просят загрузить ревьюера/исполнителя |
-| `turn_timeout`, `claude_timeout`, `check_timeout` | 3000, 1200, 1800 с | Дедлайны; превышение — INFRA |
+| `turn_timeout`, `review_timeout`, `check_timeout` | 3000, 1200, 1800 с | Дедлайны; превышение — INFRA. `claude_timeout` — рабочий синоним `review_timeout`: нормализация на каждом слое отдельно (важнее `review_timeout`, затем `claude_timeout`), приоритет слоёв — глобальный < репо < env |
 | `check_timeout_retries` | 1 | Повторов проверок после таймаута до INFRA. При таймауте пишутся `checks-N.timeout.txt` (снимок процессов: топ по CPU, число по именам) и `checks-N.timeout1.log` (лог зависшего прогона); 0 — сразу INFRA |
 | `check_fix_turns` | `2` | Сколько ходов исполнитель получает на красные проверки (с их логом, без Claude); `0` — сразу OPEN |
-| `epic_compact_window` | `200k` | Порог автосжатия сессии `llm-loop epic` (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, 100k–1M); `""` — не задавать |
-| `epic_model` | пусто | Модель сессии `llm-loop epic`; пусто — модель claude по умолчанию |
-| `epic_endpoint` | пусто | Эндпоинт сессии оркестратора: `token-plan` — модели Alibaba Token Plan (по умолчанию `qwen4-max`) через официальный Anthropic-совместимый эндпоинт Alibaba; ревьюер остаётся Claude |
+| `epic_compact_window` | `300k` | Порог автосжатия сессии `llm-loop epic` (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, 100k–1M); `""` — не задавать |
+| `epic_transport` | `claude` | Клиент оркестратора для `llm-loop epic`: `claude`, `opencode` (TUI) или `agy` (Antigravity CLI); флаг `--transport` перекрывает |
+| `epic_model` | пусто | Модель сессии `llm-loop epic`; пусто — модель клиента по умолчанию |
+| `epic_endpoint` | пусто | Эндпоинт сессии оркестратора: `token-plan` — модели Alibaba Token Plan (по умолчанию `qwen4-max`) через официальный Anthropic-совместимый эндпоинт Alibaba; допустим только при `epic_transport = "claude"` |
 | `reuse_green_checks` | `true` | Гейт берёт результат проверок прошлого запуска с тем же деревом и той же `check_cmd`; `false` — проверки в гейте всегда заново (например, если тесты зависят от внешнего окружения) |
 | `impl_rules` | `[]` | Доп. правила в промпт исполнителя |
 | `forbidden`, `forbidden_extra` | манифесты зависимостей, lock-файлы, Makefile, Dockerfile, CI, `migrations/*` | Нельзя менять без `--unlock` |
@@ -222,8 +252,15 @@ forbidden_extra = ["openspec/specs/*"]
 2. **HEAD до/после хода** исполнителя: самовольный commit — SAFETY.
 3. **Хеши защищённых путей** (в `.gitignore` их не видит снимок): `.env*`, `.claude`, `.git/hooks`, `.git/info`
    (там `exclude`), `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `ledger.jsonl` и `result.json` журнала (он лежит вне проекта, а `--auto` разрешает писать куда угодно),
-   `bin/`, `skills/`, `.git/config`, `.git/hooks`, `.git/info` самого инструмента, skill ревьюера
-   (`~/.claude/skills/<review_skill>`), `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.config/opencode`.
+   `bin/`, `skills/`, `.git/config`, `.git/hooks`, `.git/info` самого инструмента, `.agents` проекта, skill ревьюера
+   (`<review_skill>`) во всех глобальных каталогах клиентов (`~/.claude/skills`, `~/.config/opencode/skills`,
+   `~/.gemini/config/skills`, `~/.agents/skills`), `~/.claude/settings.json`, `~/.claude/CLAUDE.md`,
+   `~/.config/opencode`, статические настройки `agy` (`~/.gemini/antigravity-cli/settings.json`,
+   `~/.gemini/config/config.json`; живые `brain`/`log`/`crashes` не хешируются). Симлинк на файл
+   хешируется вместе со ссылкой и содержимым цели, но цель больше бюджета (32 МБ) не читается: SAFETY.
+   Каталог-симлинк обходится с бюджетом файлов/байт/глубины
+   и защитой от циклов; превышение бюджета — SAFETY (fail-closed), поэтому подмена `.agents` на `/` или
+   `/proc` не приводит к неограниченному обходу. Ошибка чтения защищённого файла — тоже SAFETY, а не INFRA.
    Любое изменение — SAFETY, и оно перекрывает любой сбой исполнителя (включая падение opencode и прерывание).
    Кто именно изменил путь, конвейер не знает: это может быть и параллельный процесс. Исключение —
    `.claude/scheduled_tasks.lock`: его пишет сама сессия Claude Code (`ScheduleWakeup`, cron), он не хешируется.
@@ -237,9 +274,23 @@ forbidden_extra = ["openspec/specs/*"]
    поэтому окончательная защита — п. 3.
 5. **Ревьюер**: транспорт `claude` — `--setting-sources user --strict-mcp-config`, только `Read/Grep/Glob/Skill`
    и `git diff/log/show/status`. Транспорт `opencode` — `--standalone` с deny-конфигом (правки запрещены,
-   shell только `git diff/log/show/status`, MCP/execute/question/subagent/сеть закрыты) и охраной
-   `check_guards` вокруг хода; прерванная сессия удаляется. Без этого он унаследовал бы `allow`-правила
-   проекта (в том числе `opencode run`, `git commit`).
+   shell только `git diff/log/show/status`, MCP/execute/question/subagent/сеть закрыты). Транспорт `agy` —
+   `agy --input-format stream-json --sandbox` с read-only `--settings` (Deny > Ask > Allow) и
+   `allowNonWorkspaceAccess` для diff из журнала (без `--add-dir`, который уводит workspace из репозитория).
+   Вокруг **всех** транспортов, включая `claude -p` и `dual`, сверяются HEAD и хеши защищённых путей
+   (`check_guards`); нарушение — SAFETY. В окружении ревьюера `git` подменён read-only обёрткой: модель
+   по-прежнему ограничена `diff/log/show/status`, а служебные read-only вызовы клиентов (`rev-parse`,
+   `rev-list`, `remote get-url`, `worktree list`, `branch --show-current`, `ls-files`, `cat-file`,
+   `for-each-ref`, `show-ref`) проходят, чтобы opencode/claude/agy распознавали git-проект. Запрещены
+   `--output`, `--ext-diff`, `--textconv`, `--no-index`, `--config`, `--exec-path`, `--git-dir=`,
+   `--show-signature`, а для `diff/log/show` принудительно включены `--no-ext-diff --no-textconv --no-pager`,
+   отключены `core.fsmonitor`, `log.showSignature` и `gpg.*.program`. На границе разрешений клиента также
+   запрещены редиректы, пайпы, списки команд, подстановки и переводы строк (`>`, `<`, `|`, `;`, `&`, backtick,
+   `$`, `\n`, `\r`) — shell выполняет их до git-обёртки. У `agy` те же символы закрыты одним правилом
+   `command(regex:…)`: по умолчанию agy сравнивает правила строго, а строку с редиректом/подстановкой —
+   целиком. `GIT_CONFIG_*` и `GIT_EXTERNAL_DIFF` вычищаются. Иначе prompt-injected
+   ревьюер писал бы файлы через `git diff --output=…`, `git show … > файл`, выполнял настроенные
+   textconv/external-diff/pager/gpg-хелперы или читал файлы вне репозитория через `--no-index`.
 6. **Область правок**: `forbidden` и `--scope` проверяются по diff после каждого хода. Те же списки исполнитель
    получает в промпте вместе с правилом «отказ инструмента не обходить, а писать „нужно решение“» — на tasklerq
    он обходил отказ в правке через `python3` в shell. Запрещённое без `--unlock` — SAFETY. Выход за `--scope` —
@@ -255,6 +306,13 @@ forbidden_extra = ["openspec/specs/*"]
    opencode (его поднимает любая команда opencode без `--standalone`) при старте сам доделывает такие сессии — без
    запретов и охраны конвейера, в любом проекте. Поэтому сессия прерванного хода сохраняется в
    `<ход>.session.json` каталога запуска и удаляется. Не удалось — в логе есть команда для ручного удаления.
+
+**Окружение дочерних процессов.** `child_env()` всегда снимает сессионные переменные оркестратора:
+`ANTIGRAVITY_*` (адрес language server и CSRF-токен), все `CLAUDE_CODE_*` без исключений (включая
+`CLAUDE_CODE_OAUTH_TOKEN` и произвольные будущие), `CLAUDECODE`, метку автосжатия эпика, наследуемые
+`OPENCODE_CONFIG_CONTENT`/`OPENCODE_CONFIG` и профиль `token-plan`. Исполнитель, проверки и ревьюер получают
+только собственное окружение конвейера; исполнитель на `opencode --auto` не видит локальных адресов и токенов
+родительской сессии, а вложенный ревьюер не конфликтует с конфигом родительского opencode.
 
 **Это не песочница.** Исполнитель — процесс под вашим пользователем: он может читать любые файлы, ходить в сеть
 и запускать команды. Защита ловит и останавливает вмешательство в перечисленное, но не изолирует его.
@@ -281,7 +339,7 @@ forbidden_extra = ["openspec/specs/*"]
 `<журнал>/<время>/` (журнал — `llm-loop home`): `task.md`, `impl.jsonl` (сырой поток opencode), `impl.md`, `checks-N.log`,
 `checks-N-fixK.jsonl/.md/.log` (ход исправления красных проверок и их повтор), `diff-N.patch`, `delta-0.patch`
 (повторный гейт: изменения после прошлого), `review-1.md`, `respond-N.md`, `validate-N.md`, `result.json`,
-`summary.md`; сырой ответ ревьюера — `review-1.raw.json` (транспорт claude) или `review-1.jsonl` (opencode);
+`summary.md`; сырой ответ ревьюера — `review-1.raw.json` (транспорты claude и agy) или `review-1.jsonl` (opencode);
 `<журнал>/ledger.jsonl` — журнал запусков (для `llm-loop spent` и `stats`).
 Журнал лежит вне проекта: `$LLM_LOOP_HOME`, иначе `$XDG_STATE_HOME/llm-loop`, иначе `~/.local/state/llm-loop`, в подкаталоге
 `<имя репозитория>-<хеш пути>`. Артефакты не попадают в снимки дерева и diff, исполнитель не видит чужие ревью, а у всех
@@ -289,8 +347,9 @@ worktree одного репозитория журнал общий (в `result
 из основного репозитория). Запуск принимает имя из журнала, путь или `.llm-loop/<запуск>`. Запуски старой версии из
 `.llm-loop/` проекта переносит `llm-loop migrate` (переписывает `run_dir`, ledger → `ledger.jsonl.migrated`); записки
 оркестратора (`epic.md`, `pr.md`) остаются в `.llm-loop/`, поэтому он по-прежнему в `.gitignore`. `llm-loop epic` даёт сессии
-доступ к журналу (`--add-dir`); из обычной сессии Claude Code чтение `result.json` вне проекта спросит разрешение —
-добавьте `Read(~/.local/state/llm-loop/**)` в разрешения.
+доступ к журналу (`--add-dir` у claude, `external_directory` у opencode, `allowNonWorkspaceAccess` у agy); из обычной сессии Claude Code
+чтение `result.json` вне проекта спросит разрешение — добавьте `Read(~/.local/state/llm-loop/**)` в разрешения
+(в OpenCode/Antigravity — соответствующие правила доступа к внешним каталогам).
 В `result.json`, кроме итога: `timings` (секунды по шагам: `impl`, `fix`, `checks`, `review`, `respond`,
 `validate`, `total`), `executor` (время shell-команд исполнителя и сколько раз он сам гонял полные проверки),
 `check_fixes`, `retries`, `diff_bytes`, `checks_load` (по прогону проверок: длительность, сколько секунд
@@ -298,9 +357,12 @@ worktree одного репозитория журнал общий (в `result
 отличить от перегруженной машины; сводка — в `llm-loop stats`), `impl_models` (какие модели исполнителя
 реально работали в запуске; `stats` сводит запуски по моделям), `check_timeouts` (сколько прогонов проверок убито
 по таймауту и повторено), а также `head` и `args` — по ним работает `--continue`. Расходы: `cost_usd` —
-ревьюер claude -p, `opencode_cost_usd` и `tokens` (input/output/reasoning/cache) — все ходы opencode
-из событий `step-finish`; у подписочных провайдеров cost=0, реальный расход — токены и кредиты в консоли
-провайдера. Сессию opencode можно открыть и продолжить руками: `opencode -s <id>`.
+ревьюер claude -p, `opencode_cost_usd` — все ходы opencode, `executor_tokens`/`review_tokens` — раздельный
+учёт токенов исполнителя и ревьюера (включая `usage` из `agy` и `claude -p`), `tokens` — их сумма
+(input/output/reasoning/cache). `llm-loop spent` и `stats` показывают общий итог и разбивку по ролям, а
+старые строки `ledger.jsonl` без раздельных полей — отдельной неразнесённой частью. У подписочных
+провайдеров cost=0, реальный расход — токены и кредиты в консоли провайдера. Сессию opencode можно открыть
+и продолжить руками: `opencode -s <id>`.
 В stderr запуска видно, чем занят исполнитель (`opencode: edit src/x.rs`, `opencode: shell make test`); после
 5 минут без событий пишется `нет событий N с` — процесс жив, модель думает или идёт долгая команда.
 
@@ -330,7 +392,7 @@ opencode: это защищённые пути, запуск остановит�
 ## Разработка
 
 ```sh
-make test      # 151 тест без моделей: opencode и claude подменены заглушками
+make test      # 287 тестов без моделей: opencode, claude и agy подменены заглушками
 ```
 
 Скрипт один файл (`bin/llm-loop`), только stdlib. Логика безопасности — чистые функции и защитные проверки;

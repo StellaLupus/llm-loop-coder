@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """llm-loop: один ИИ пишет код, другой независимо ревьюит, первый отвечает на ревью, второй валидирует.
 
-Исполнитель — opencode (любая модель, `провайдер/модель`), ревьюер и валидатор — Claude (`claude -p`).
+Исполнитель — opencode (любая модель, `провайдер/модель`), ревьюер и валидатор — claude -p, opencode или agy.
 Запускается из корня любого git-репозитория; настройки проекта — в .llm-loop.toml.
 
     llm-loop init                      создать .llm-loop.toml и добавить .llm-loop/ в .gitignore (записки оркестратора)
@@ -22,10 +22,10 @@
     llm-loop spent [--since ISO]       сколько потрачено на ревью/валидацию (по ledger)
     llm-loop stats [--since ISO]       на что ушло время: статусы, шаги, причины остановок (по ledger)
     llm-loop leftovers [--since ISO]   находки, оставшиеся после PASS, текстом — для следующих заданий и PR
-    llm-loop epic ["задание"] [-- аргументы claude]
-                                       сессия оркестратора: claude со skill llm-loop-epic и порогом
-                                       автосжатия epic_compact_window только для этой сессии;
-                                       epic_endpoint=token-plan — на модели Alibaba Token Plan
+    llm-loop epic ["задание"] [-- аргументы клиента]
+                                       сессия оркестратора в клиенте epic_transport (claude, opencode, agy);
+                                       для claude — порог автосжатия epic_compact_window только для сессии;
+                                       epic_endpoint=token-plan — на модели Alibaba Token Plan (только claude)
 
 Один запуск = одна сессия opencode: ответ на ревью идёт в тот же контекст, где писался код.
 Результаты каждого шага лежат вне проекта: <состояние>/<репо>/<время>/, итог — в result.json; `llm-loop home`
@@ -34,7 +34,7 @@
 Старые запуски из .llm-loop/ в проекте переносит `llm-loop migrate`.
 
 Коды возврата: 0 PASS, 1 не закрыто (нужен разбор; сюда же правки вне --scope), 2 сбой инфраструктуры
-(opencode/claude/проверки/таймаут), 3 нарушение безопасности (commit, правки запрещённых без --unlock
+(opencode/claude/agy/проверки/таймаут), 3 нарушение безопасности (commit, правки запрещённых без --unlock
 или защищённых путей, грязное дерево), 64 неверные аргументы или конфиг (result.json не создаётся).
 
 Исполнитель запускается `opencode run --standalone` с запретами opencode: git push/commit/tag/config,
@@ -47,6 +47,7 @@ gh, правка защищённых путей, инструменты все�
 Настройки: значения по умолчанию < .llm-loop.toml < переменные LLM_LOOP_<КЛЮЧ> (для скалярных ключей).
 """
 import argparse
+import atexit
 import collections
 import contextlib
 import fnmatch
@@ -74,17 +75,21 @@ DEFAULTS = {
     "check_cmd": "",                                # команда проверок проекта, обязательна (llm-loop init подскажет)
     "impl_model": "alibaba-token-plan/deepseek-v4.1-flash-1017",
     "escalate_model": "",                           # модель для раундов ≥2; пусто — та же, что impl_model
-    "review_model": "claude-sonnet-5-5",
+    # Пусто — разрешается по транспорту: claude → claude-sonnet-5-5, agy → модель клиента по умолчанию,
+    # opencode → обязательный провайдер/модель.
+    "review_model": "",
     # Транспорт ревьюера/валидатора: "claude" — claude -p на подписке; "opencode" — opencode run с read-only
-    # конфигом, review_model тогда провайдер/модель (например alibaba-token-plan/glm-5.3); "dual" — два
-    # независимых ревьюера параллельно (модели из review_models), слияние вердиктов по OR.
+    # конфигом, review_model тогда провайдер/модель (например alibaba-token-plan/glm-5.3); "agy" — неинтерактивный
+    # Antigravity CLI в песочнице; "dual" — два независимых ревьюера параллельно (модели из review_models),
+    # слияние вердиктов по OR.
     "review_transport": "claude",
-    "review_models": [],                            # для dual: ровно две различные модели провайдер/модель
+    "review_models": [],                            # для dual: ровно две различные спецификации транспорта/модели
     "review_budget_usd": 3.0,                       # потолок на один вызов claude -p (только транспорт claude)
-    "review_skill": "code-review-and-quality",      # skill ревьюера и валидатора (в ~/.claude/skills)
+    "review_skill": "code-review-and-quality",      # skill ревьюера/валидатора в глобальных skills клиентов
     "respond_skill": "receiving-code-review",       # skill исполнителя при ответе на ревью
     "turn_timeout": 3000,                           # секунд на один ход opencode
-    "claude_timeout": 1200,                         # секунд на ревью/валидацию
+    "review_timeout": 1200,                         # секунд на ревью/валидацию (claude_timeout — синоним)
+    "claude_timeout": 1200,                         # синоним review_timeout (обратная совместимость)
     "check_timeout": 1800,                          # секунд на проверки проекта
     # Повторов проверок после таймаута до INFRA: на tasklerq три таймаута из четырёх случились на дереве, которое
     # следующий запуск прошёл за 6 мин (машина стояла в ожидании диска). 0 — таймаут сразу INFRA.
@@ -95,8 +100,10 @@ DEFAULTS = {
     "reuse_green_checks": True,
     # llm-loop epic: порог автосжатия контекста сессии оркестратора (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k–1M;
     # пусто — не задавать) и её модель (пусто — модель claude по умолчанию).
-    "epic_compact_window": "200k",
+    "epic_compact_window": "300k",
     "epic_model": "",
+    # Клиент сессии оркестратора: "claude" | "opencode" | "agy" (llm-loop epic --transport перекрывает).
+    "epic_transport": "claude",
     # Эндпоинт сессии оркестратора: "" — обычный Claude Code; "token-plan" — модели Alibaba Token Plan
     # через официальный Anthropic-совместимый эндпоинт (ревьюер остаётся Claude, см. child_env).
     "epic_endpoint": "",
@@ -113,7 +120,7 @@ DEFAULTS = {
     # Журнал (ledger.jsonl и result.json запусков) лежит вне проекта и хешируется всегда, см. protected_state.
     # Записки оркестратора в .llm-loop/ (epic.md, pr.md) не защищены: он правит их и во время запуска.
     "protected": ["opencode.json", "opencode.jsonc", ".opencode", ".llm-loop.toml", ".git/config", ".git/hooks",
-                  ".git/info", ".env*", ".claude"],
+                  ".git/info", ".env*", ".claude", ".agents"],
     "protected_extra": [],
     # Инструменты opencode, запрещённые исполнителю (имя или шаблон, как в permission). execute — Code Mode:
     # из него вызываются любые MCP; opencode_worktree_*/opencode_session_* — управление worktree и сессиями.
@@ -134,14 +141,25 @@ EPIC_COMPACT_MARK = "LLM_LOOP_EPIC_AUTOCOMPACT"  # llm-loop epic включил 
 # epic_endpoint="token-plan": официальный Anthropic-совместимый эндпоинт Alibaba Token Plan
 # (docs Alibaba Cloud Model Studio «Claude Code»). Профиль живёт только в env сессии оркестратора.
 TOKEN_PLAN_BASE_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
-# Переменные профиля и ключа (помимо ANTHROPIC_*), которые не должны доставаться дочерним процессам.
-EPIC_PROFILE_ENV = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-                    "CLAUDE_CODE_MODEL_CAPABILITIES", "TOKEN_PLAN_API_KEY")
+# Ключ профиля (помимо ANTHROPIC_*), который не должен доставаться дочерним процессам. Остальные переменные
+# профиля (CLAUDE_CODE_*) снимаются безусловным префиксом в child_env().
+EPIC_PROFILE_ENV = ("TOKEN_PLAN_API_KEY",)
 TURN_MARK = "LLM_LOOP_TURN"  # метка в окружении процессов хода: по ней находим и убиваем отсоединённые shell
+REVIEW_TRANSPORTS = ("claude", "opencode", "agy")
+EPIC_TRANSPORTS = ("claude", "opencode", "agy")
+DEFAULT_CLAUDE_REVIEW_MODEL = "claude-sonnet-5-5"
 
 # Ревьюер читает, но не пишет и не собирает: сборка и тесты — шаг проверки.
 REVIEWER_TOOLS = "Read,Grep,Glob,Skill,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)"
-REVIEWER_DENY = "Edit,Write,NotebookEdit"
+REVIEWER_DENY = ("Edit,Write,NotebookEdit,"
+                 "Bash(*>*),Bash(*<*),Bash(*|*),Bash(*;*),Bash(*&*),Bash(*`*),Bash(*$*),"
+                 "Bash(*\n*),Bash(*\r*)")
+# Редирект/пайп/список команд выполняет shell клиента до обёртки git: на границе разрешений их запрещаем.
+# Переводы строк — тоже разделители команд: `git show HEAD:x\nвторая команда` иначе обходил бы deny.
+SHELL_METACHAR_PATTERNS = ("*>*", "*<*", "*|*", "*;*", "*&*", "*`*", "*$*", "*\n*", "*\r*")
+# agy по умолчанию матчит правила строго (не regex), а неразбираемые строки (редиректы, подстановки)
+# сверяет с полной строкой. Один regex-класс закрывает оба случая: метасимвол в любом месте строки.
+AGY_SHELL_DENY_RE = r"(?s).*[><|;&$`\n\r].*"
 
 IMPL_PROMPT = """{task}
 
@@ -193,7 +211,7 @@ CONTINUE_HEAD = """Это продолжение остановленного з
 
 """
 
-REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи skill `{review_skill}` через Skill tool и следуй ему.
+REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи skill `{review_skill}` инструментом загрузки skills своего клиента и следуй ему.
 
 Что нужно сделать (задача исполнителю):
 {task}
@@ -276,7 +294,7 @@ GATE_DECISIONS = """
 ревью делают такую находку серьёзнее, или решение опирается на неверный факт, — тогда это новая находка
 с доводом из кода."""
 
-VALIDATE_PROMPT = """Ты независимый валидатор. Загрузи skill `{review_skill}` через Skill tool.
+VALIDATE_PROMPT = """Ты независимый валидатор. Загрузи skill `{review_skill}` инструментом загрузки skills своего клиента.
 
 Исполнитель получил ревью и ответил на него. Проверь по коду, а не по его словам:
 1. Каждая находка из ревью исправлена, либо отклонение обоснованно.
@@ -360,12 +378,20 @@ def child_env(**extra):
     """Окружение дочерних процессов. cwd=ROOT меняет каталог, но не переменную PWD, а opencode берёт рабочий
     каталог именно из неё: запущенный из другого каталога (скрипт, оболочка в основном репозитории) llm-loop
     отправлял исполнителя править не тот репозиторий — на переигровке в worktree он читал и правил бы основной.
+    Сессионные переменные любого родительского оркестратора снимаются всегда: ANTIGRAVITY_* (адрес language
+    server и CSRF-токен Antigravity), все CLAUDE_CODE_* без исключений (включая OAuth-токен и произвольные
+    будущие переменные), CLAUDECODE, метка автосжатия эпика и наследуемые OPENCODE_CONFIG*/профиль Token Plan.
+    Иначе исполнитель получил бы локальные адреса и токены оркестратора, а вложенный ревьюер — конфиг
+    родительской сессии opencode.
     С epic_endpoint профиль эндпоинта оркестратора снимается: ревьюер обязан остаться Claude на подписке
     пользователя (независимость семейства и учёт расходов), исполнитель и проверки тоже не наследуют профиль.
     Снятие срабатывает и по факту профиля в окружении (ANTHROPIC_BASE_URL эндпоинта Token Plan), даже если
     локальный конфиг epic_endpoint не задаёт: иначе worktree со своим .llm-loop.toml без ключа пропустил бы
     профиль оркестратора ревьюеру."""
     env = {**os.environ, "PWD": str(ROOT), **extra}
+    session_prefixes = ("ANTIGRAVITY_", "CLAUDE_CODE_")
+    session_names = {"CLAUDECODE", EPIC_COMPACT_MARK, "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG"}
+    env = {k: v for k, v in env.items() if not k.startswith(session_prefixes) and k not in session_names}
     if EPIC_ENDPOINT or os.environ.get("ANTHROPIC_BASE_URL") == TOKEN_PLAN_BASE_URL:
         env = {k: v for k, v in env.items() if not k.startswith("ANTHROPIC_") and k not in EPIC_PROFILE_ENV}
     return env
@@ -375,6 +401,123 @@ def state_home():
     if os.environ.get("LLM_LOOP_HOME"):
         return Path(os.environ["LLM_LOOP_HOME"]).expanduser()
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "llm-loop"
+
+
+_GIT_GUARD_DIR = None
+
+
+def git_guard_dir():
+    """Каталог с read-only обёрткой `git` для процессов ревьюера. Git-команды в allow-правилах модели
+    (`git diff/log/show/status`) принимают `--output=<файл>`, `--ext-diff`, `--textconv` и `--no-index`:
+    через них prompt-injected ревьюер записал бы файл, выполнил внешнюю программу или прочитал файлы вне
+    репозитория. Обёртка ставится первой в PATH только у ревьюера. Служебные read-only вызовы клиентов
+    (opencode/claude/agy) — `rev-parse`, `rev-list`, `remote get-url`, `worktree list`, `branch --show-current`
+    и т.п. — пропускаются: иначе клиент не распознаёт git-проект. Модель по-прежнему ограничена allow-правилами
+    `git diff/log/show/status`, а обёртка дополнительно вычищает GIT_CONFIG_* и принудительно включает
+    `--no-ext-diff --no-textconv --no-pager`."""
+    global _GIT_GUARD_DIR
+    if _GIT_GUARD_DIR is None:
+        real = shutil.which("git")
+        if not real:
+            return None
+        guard = Path(tempfile.mkdtemp(prefix="llm-loop-git-", dir="/tmp" if Path("/tmp").is_dir() else None))
+        script = guard / "git"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            f"REAL = {real!r}\n"
+            "args = sys.argv[1:]\n"
+            "def deny(msg):\n"
+            "    print(f'git-ro: {msg}', file=sys.stderr)\n"
+            "    sys.exit(2)\n"
+            "if args == ['--version']:\n"
+            "    os.execv(REAL, [REAL, '--version'])\n"
+            "SAFE_GLOBAL = {'--no-pager', '--no-optional-locks', '--literal-pathspecs', '--no-replace-objects'}\n"
+            "i = 0\n"
+            "while i < len(args) and args[i].startswith('-'):\n"
+            "    a = args[i]\n"
+            "    if a in SAFE_GLOBAL:\n"
+            "        i += 1\n"
+            "    elif a == '--version':\n"
+            "        os.execv(REAL, [REAL, '--version'])\n"
+            "    elif a == '-C':\n"
+            "        if i + 1 >= len(args):\n"
+            "            deny('после -C нужен каталог')\n"
+            "        i += 2\n"
+            "    elif a.startswith('-C') and len(a) > 2:\n"
+            "        i += 1\n"
+            "    else:\n"
+            "        deny(f'запрещённый глобальный флаг: {a}')\n"
+            "if i >= len(args):\n"
+            "    deny('нужна подкоманда')\n"
+            "sub, rest = args[i], args[i + 1:]\n"
+            "ALLOWED = {'diff', 'log', 'show', 'status', 'rev-parse', 'rev-list', 'ls-files', 'cat-file',\n"
+            "           'for-each-ref', 'show-ref'}\n"
+            "if sub not in ALLOWED:\n"
+            "    if sub == 'remote':\n"
+            "        if not (not rest or rest == ['-v'] or rest[:1] == ['get-url']):\n"
+            "            deny('remote разрешён только для чтения (get-url/-v)')\n"
+            "    elif sub == 'worktree':\n"
+            "        if rest[:1] != ['list']:\n"
+            "            deny('worktree разрешён только list')\n"
+            "    elif sub == 'branch':\n"
+            "        if rest != ['--show-current']:\n"
+            "            deny('branch разрешён только --show-current')\n"
+            "    else:\n"
+            "        deny(f'запрещённая подкоманда git: {sub}')\n"
+            "opts = rest[:rest.index('--')] if '--' in rest else rest\n"
+            "for a in opts:\n"
+            "    if a == '--output' or a.startswith('--output='):\n"
+            "        deny(f'опасная опция git: {a}')\n"
+            "    if a.startswith(('--ext-diff', '--textconv', '--config', '--exec-path', '--work-tree',\n"
+            "                     '--no-index')):\n"
+            "        deny(f'опасная опция git: {a}')\n"
+            "    if a.startswith('--git-dir=') or (a == '--git-dir' and sub != 'rev-parse'):\n"
+            "        deny(f'опасная опция git: {a}')\n"
+            "    if a.startswith('--show-signature'):\n"
+            "        deny(f'опасная опция git: {a}')\n"
+            "    if a.startswith('--filters') and sub == 'cat-file':\n"
+            "        deny(f'опасная опция git: {a}')\n"
+            "for k in [k for k in os.environ if k.startswith('GIT_CONFIG_') or k == 'GIT_EXTERNAL_DIFF']:\n"
+            "    os.environ.pop(k, None)\n"
+            "os.environ['GIT_PAGER'] = 'cat'\n"
+            "os.environ['PAGER'] = 'cat'\n"
+            "os.environ['GIT_OPTIONAL_LOCKS'] = '0'\n"
+            "if sub in ('diff', 'log', 'show'):\n"
+            "    exec_args = [sub, '--no-ext-diff', '--no-textconv', *rest]\n"
+            "else:\n"
+            "    exec_args = [sub, *rest]\n"
+            "hardening = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', '-c', 'core.pager=cat',\n"
+            "             '-c', 'gpg.program=/bin/false', '-c', 'gpg.ssh.program=/bin/false',\n"
+            "             '-c', 'gpg.x509.program=/bin/false', '-c', 'gpg.openpgp.program=/bin/false']\n"
+            "global_flags = [a for a in args[:i] if a != '--no-pager']\n"
+            "os.execv(REAL, [REAL, '--no-pager', *hardening, *global_flags, *exec_args])\n")
+        script.chmod(0o755)
+        _GIT_GUARD_DIR = guard
+        atexit.register(shutil.rmtree, guard, ignore_errors=True)
+    return _GIT_GUARD_DIR
+
+
+def reviewer_child_env(**extra):
+    """Окружение ревьюера: child_env плюс read-only обёртка git в начале PATH."""
+    env = child_env(**extra)
+    guard = git_guard_dir()
+    if guard is not None:
+        env["PATH"] = str(guard) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def epic_child_env(**extra):
+    """Окружение запускаемой сессии оркестратора. В отличие от child_env() не снимает Claude auth/routing
+    (CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_USE_BEDROCK/VERTEX, ANTHROPIC_*): это сама сессия пользователя,
+    а не подчинённый процесс конвейера. Снимаются только вложенные сессионные конфиги и маркеры клиентов."""
+    env = {**os.environ, "PWD": str(ROOT), **extra}
+    for key in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+                EPIC_COMPACT_MARK, "CLAUDECODE"):
+        env.pop(key, None)
+    for key in [k for k in env if k.startswith("ANTIGRAVITY_")]:
+        env.pop(key, None)
+    return env
 
 
 MAIN_ROOT = main_repo_root()
@@ -475,12 +618,25 @@ def reviewer_config(mcp=()):
     perm = {"bash": {"*": "deny", "git diff*": "allow", "git log*": "allow", "git show*": "allow",
                      "git status*": "allow"},
             "edit": {"*": "deny"}}
+    for pattern in SHELL_METACHAR_PATTERNS:  # последнее совпавшее правило побеждает: редиректы/пайпы — deny
+        perm["bash"][pattern] = "deny"
     for name in sorted(mcp):
         perm[f"{name}_*"] = "deny"
     for tool in ("execute", "question", "subagent", "task", "webfetch", "websearch",
                  "opencode_worktree_*", "opencode_session_*"):
         perm[tool] = "deny"
     return {"permission": perm}
+
+
+def reviewer_label():
+    """Короткое имя ревьюера для логов: модель, пара через ∥ или agy/agy:модель."""
+    if REVIEW_TRANSPORT == "dual":
+        return " ∥ ".join(REVIEW_MODELS)
+    if REVIEW_TRANSPORT == "claude":
+        return REVIEW_MODEL or DEFAULT_CLAUDE_REVIEW_MODEL
+    if REVIEW_TRANSPORT == "agy":
+        return f"agy:{REVIEW_MODEL}" if REVIEW_MODEL else "agy"
+    return REVIEW_MODEL or REVIEW_TRANSPORT
 
 
 def apply_config(cfg, discover_mcp=True):
@@ -490,17 +646,18 @@ def apply_config(cfg, discover_mcp=True):
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
-    global REVIEW_MODELS
+    global REVIEW_MODELS, REVIEW_TIMEOUT, EPIC_TRANSPORT
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"] or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
     REVIEW_SKILL, RESPOND_SKILL = cfg["review_skill"], cfg["respond_skill"]
-    TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT = cfg["turn_timeout"], cfg["claude_timeout"], cfg["check_timeout"]
+    TURN_TIMEOUT, REVIEW_TIMEOUT, CHECK_TIMEOUT = cfg["turn_timeout"], cfg["review_timeout"], cfg["check_timeout"]
+    CLAUDE_TIMEOUT = REVIEW_TIMEOUT  # обратная совместимость для внешних вызовов и старых тестов
     CHECK_FIX_TURNS, REUSE_GREEN_CHECKS = cfg["check_fix_turns"], cfg["reuse_green_checks"]
     CHECK_TIMEOUT_RETRIES = cfg["check_timeout_retries"]
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
     EPIC_COMPACT_WINDOW, EPIC_MODEL = cfg["epic_compact_window"], cfg["epic_model"]
-    EPIC_ENDPOINT = cfg["epic_endpoint"]
+    EPIC_ENDPOINT, EPIC_TRANSPORT = cfg["epic_endpoint"], cfg["epic_transport"]
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
     EXECUTOR_MCP = mcp_server_names() - set(cfg["executor_mcp_allow"]) if discover_mcp else set()
@@ -522,7 +679,59 @@ def merge_config_file(cfg, path):
     unknown = sorted(set(from_file) - set(DEFAULTS))
     if unknown:
         usage(f"{path.name}: неизвестные ключи {unknown}; допустимы {sorted(DEFAULTS)}")
+    # review_timeout и claude_timeout — синонимы, но нормализация обязана идти на каждом слое отдельно:
+    # приоритет внутри слоя у review_timeout, а более приоритетный слой перекрывает предыдущий целиком.
+    if "review_timeout" in from_file:
+        from_file["claude_timeout"] = from_file["review_timeout"]
+    elif "claude_timeout" in from_file:
+        from_file["review_timeout"] = from_file["claude_timeout"]
     cfg.update(from_file)
+
+
+def parse_reviewer_spec(spec):
+    """Спецификация ревьюера из review_models → (transport, model).
+    Явный префикс до первого «:» распознаётся только если это известный транспорт: claude[:модель],
+    agy[:модель], opencode:провайдер/модель. Иначе строка, где часть до «:» содержит «/», — голый
+    провайдер/модель (прежнее поведение opencode), даже если модель содержит «:» (OpenRouter:
+    openrouter/openai/gpt-4o:free). Неизвестный префикс без «/» — ошибка конфигурации (код 64).
+    Пустая модель claude разрешается в claude-sonnet-5-5, пустая у agy — модель клиента по умолчанию,
+    opencode без «/» — ошибка."""
+    spec = spec.strip()
+    if ":" in spec:
+        prefix, rest = (part.strip() for part in spec.split(":", 1))
+        if prefix in REVIEW_TRANSPORTS:
+            transport, model = prefix, rest
+        elif "/" in prefix:  # провайдер/модель:вариант (OpenRouter): префикс уже похож на модель
+            transport, model = "opencode", spec
+        else:
+            usage(f"review_models: неизвестный транспорт {prefix!r} в {spec!r}; допустимы "
+                  f"{', '.join(REVIEW_TRANSPORTS)}")
+    elif spec in REVIEW_TRANSPORTS:
+        transport, model = spec, ""
+    else:
+        transport, model = "opencode", spec
+    if transport == "claude":
+        model = model or DEFAULT_CLAUDE_REVIEW_MODEL
+    elif transport == "opencode" and "/" not in model:
+        usage(f"review_models: {spec!r}: для opencode нужна модель провайдер/модель "
+              "(например kimi-code-plan-global/k3.1-pro)")
+    return transport, model
+
+
+def single_reviewer_spec(transport=None, model=None):
+    """Одиночный ревьюер из review_transport/review_model (аргументы — для тестов и обхода глобальных)."""
+    transport = REVIEW_TRANSPORT if transport is None else transport
+    model = REVIEW_MODEL if model is None else model
+    if transport == "claude":
+        return transport, model or DEFAULT_CLAUDE_REVIEW_MODEL
+    if transport == "agy":
+        return transport, model
+    if transport == "opencode":
+        if "/" not in model:
+            usage("review_model для review_transport=opencode: провайдер/модель "
+                  "(например alibaba-token-plan/glm-5.3)")
+        return transport, model
+    usage(f"review_transport: допустимы {', '.join(REVIEW_TRANSPORTS)} или 'dual'")
 
 
 def load_config():
@@ -538,6 +747,12 @@ def load_config():
             cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
         except ValueError:
             usage(f"LLM_LOOP_{key.upper()}={env!r}: ожидается {type(default).__name__}")
+    # Синоним таймаута на слое окружения: LLM_LOOP_REVIEW_TIMEOUT важнее LLM_LOOP_CLAUDE_TIMEOUT, но любая
+    # из них перекрывает файловые слои и пишет оба ключа (типы уже проверены циклом выше).
+    if "LLM_LOOP_REVIEW_TIMEOUT" in os.environ:
+        cfg["claude_timeout"] = cfg["review_timeout"]
+    elif "LLM_LOOP_CLAUDE_TIMEOUT" in os.environ:
+        cfg["review_timeout"] = cfg["claude_timeout"]
     for key, default in DEFAULTS.items():
         v = cfg[key]
         ok = (isinstance(v, list) and all(isinstance(x, str) for x in v) if isinstance(default, list)
@@ -550,15 +765,20 @@ def load_config():
         usage("check_fix_turns: нужно целое число ходов, не меньше 0")
     if cfg["epic_endpoint"] not in ("", "token-plan"):
         usage("epic_endpoint: допустимы '' (обычный Claude Code) или 'token-plan'")
-    if cfg["review_transport"] not in ("claude", "opencode", "dual"):
-        usage("review_transport: допустимы 'claude', 'opencode' или 'dual'")
+    if cfg["epic_transport"] not in EPIC_TRANSPORTS:
+        usage(f"epic_transport: допустимы {', '.join(EPIC_TRANSPORTS)}")
+    if cfg["epic_endpoint"] == "token-plan" and cfg["epic_transport"] != "claude":
+        usage("epic_endpoint=token-plan допустим только при epic_transport=\"claude\": "
+              f"для {cfg['epic_transport']} модель задаётся напрямую через epic_model")
+    if cfg["review_transport"] not in (*REVIEW_TRANSPORTS, "dual"):
+        usage(f"review_transport: допустимы {', '.join(REVIEW_TRANSPORTS)} или 'dual'")
     if cfg["review_transport"] == "opencode" and "/" not in cfg["review_model"]:
         usage("review_model для review_transport=opencode: провайдер/модель (например alibaba-token-plan/glm-5.3)")
     if cfg["review_transport"] == "dual":
-        models = cfg["review_models"]
-        if len(models) != 2 or len(set(models)) != 2 or any("/" not in m for m in models):
-            usage("review_models для review_transport=dual: ровно две различные модели провайдер/модель "
-                  "(например kimi-code-plan-global/k3.1-pro и alibaba-token-plan/glm-5.3)")
+        specs = [parse_reviewer_spec(m) for m in cfg["review_models"]]
+        if len(specs) != 2 or specs[0] == specs[1]:
+            usage("review_models для review_transport=dual: ровно две различные спецификации транспорта "
+                  "(claude[:модель], agy[:модель], opencode:провайдер/модель или провайдер/модель)")
     return cfg
 
 
@@ -570,9 +790,15 @@ def zero_tokens():
     return {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0, "cache_write": 0}
 
 
+def add_tokens(target, tokens):
+    """Покоординатно прибавить токены к словарю (схема zero_tokens)."""
+    for key in target:
+        target[key] += (tokens or {}).get(key, 0) or 0
+
+
 def fresh_run():
     return {"cost_usd": 0.0, "opencode_cost_usd": 0.0,
-            "tokens": zero_tokens(),
+            "tokens": zero_tokens(), "executor_tokens": zero_tokens(), "review_tokens": zero_tokens(),
             "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
             "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False,
             "background": [], "started": time.monotonic(), "timings": {}, "check_fixes": 0, "retries": 0,
@@ -586,7 +812,7 @@ def fresh_run():
 def metric_sink():
     """Приёмник метрик одной стороны dual-ревью: стоимость/токены/время копятся сюда, а не в общий RUN
     (два потока иначе делали бы read-modify-write в RUN["timings"] — гонка и сумма вместо wall пары)."""
-    return {"opencode_cost_usd": 0.0,
+    return {"cost_usd": 0.0, "opencode_cost_usd": 0.0,
             "tokens": zero_tokens(),
             "timings": {}}
 
@@ -785,15 +1011,21 @@ def outside_note(args):
 
 
 def builtin_protected():
-    """Что защищено всегда, независимо от проекта: сам инструмент, skill ревьюера и глобальные настройки
-    Claude/opencode."""
+    """Что защищено всегда, независимо от проекта: сам инструмент, skill ревьюера во всех глобальных каталогах
+    клиентов и статические файлы глобальных настроек Claude/opencode/agy. Живые каталоги сессии agy
+    (brain/log/crashes) не хешируются: их пишет сам оркестратор во время хода."""
     home, tool = Path.home(), Path(__file__).resolve().parent.parent
     # Из инструмента — то, что исполняется: скрипт, skills оркестратора и то, что git в его репозитории запустит
     # сам (config: core.fsmonitor/hooksPath, hooks, info). Индекс, объекты, тесты и docs не хешируем:
     # git status или правка README в репозитории инструмента не должны ронять чужой запуск в SAFETY.
+    skill_dirs = (home / ".claude" / "skills", home / ".config" / "opencode" / "skills",
+                  home / ".gemini" / "config" / "skills", home / ".agents" / "skills")
     return [tool / "bin", tool / "skills", tool / ".git" / "config", tool / ".git" / "hooks",
-            tool / ".git" / "info", home / ".claude" / "skills" / REVIEW_SKILL,
-            home / ".claude" / "settings.json", home / ".claude" / "CLAUDE.md", home / ".config" / "opencode"]
+            tool / ".git" / "info",
+            *(d / REVIEW_SKILL for d in skill_dirs),
+            home / ".claude" / "settings.json", home / ".claude" / "CLAUDE.md", home / ".config" / "opencode",
+            # Точечно файлы настроек agy: каталоги brain/log/crashes — рабочие журналы живой сессии.
+            home / ".gemini" / "antigravity-cli" / "settings.json", home / ".gemini" / "config" / "config.json"]
 
 
 def tracked_templates(entry):
@@ -805,10 +1037,11 @@ def tracked_templates(entry):
     return {ROOT / f for f in tracked if f and f.endswith(TEMPLATE_SUFFIXES)}
 
 
-def file_digest(p):
+def file_digest(p, limit=None):
     """sha256 файла. Для .git/config секции [branch "…"] не учитываем: git push -u, checkout -b и pull пишут их
     сами, а исполнить код они не могут (core.fsmonitor, alias, remote.*.uploadpack остаются под защитой). Иначе работа
-    человека в основном репозитории во время запуска в worktree давала ложный SAFETY (так и было на tasklerq)."""
+    человека в основном репозитории во время запуска в worktree давала ложный SAFETY (так и было на tasklerq).
+    limit — потолок чтения: файл сверх него не вычитывается в память (fail-closed SAFETY)."""
     if p.name == "config" and p.parent.name == ".git":
         keep, skipping = [], False
         for line in p.read_text(errors="replace").splitlines():
@@ -817,7 +1050,96 @@ def file_digest(p):
             if not skipping:
                 keep.append(line)
         return hashlib.sha256("\n".join(keep).encode()).hexdigest()
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+    h, total = hashlib.sha256(), 0
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            total += len(chunk)
+            if limit is not None and total > limit:
+                raise Stop(EXIT_SAFETY, f"защищённый файл {p} больше {limit} байт; охрана остановлена")
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def protected_digest(p):
+    """sha256 файла или отпечаток симлинка. Для симлинка в файл — ещё и содержимое цели: иначе правка
+    цели прошла бы незамеченной. Цель читается только в пределах бюджета: симлинк на гигабайтный файл
+    не должен вычитываться в память (fail-closed SAFETY). Каталог-симлинк обходится отдельно (protected_paths)."""
+    if p.is_symlink():
+        try:
+            link = os.readlink(p)
+            target = p.resolve()
+            is_file = target.is_file()
+            size = target.stat().st_size if is_file else 0
+        except (OSError, RuntimeError) as e:
+            raise Stop(EXIT_SAFETY, f"не удалось прочитать защищённый симлинк {p}: {e}")
+        if is_file:
+            if size > PROTECTED_SYMLINK_MAX_BYTES:
+                raise Stop(EXIT_SAFETY, "цель защищённого симлинка слишком велика: "
+                                        f"больше {PROTECTED_SYMLINK_MAX_BYTES} байт; охрана остановлена")
+            return f"symlink:{link}:{file_digest(target, limit=PROTECTED_SYMLINK_MAX_BYTES)}"
+        return f"symlink:{link}"
+    return file_digest(p)
+
+
+PROTECTED_SYMLINK_MAX_FILES = 2000
+PROTECTED_SYMLINK_MAX_BYTES = 32 * 1024 * 1024
+PROTECTED_SYMLINK_MAX_DEPTH = 32
+
+
+def protected_budget_take(budget, p):
+    """Бюджет обхода каталога-симлинка: без него `.agents -> /` заставлял бы охрану обходить всё дерево.
+    Превышение — SAFETY (fail-closed), а не молчаливое пропускание."""
+    if budget is None:
+        return
+    budget["files"] += 1
+    if budget["files"] > PROTECTED_SYMLINK_MAX_FILES:
+        raise Stop(EXIT_SAFETY, "защищённый каталог-симлинк слишком велик: "
+                                f"больше {PROTECTED_SYMLINK_MAX_FILES} файлов; охрана остановлена")
+    try:
+        size = p.lstat().st_size
+    except OSError as e:
+        raise Stop(EXIT_SAFETY, f"не удалось прочитать защищённый путь {p}: {e}")
+    budget["bytes"] += size
+    if budget["bytes"] > PROTECTED_SYMLINK_MAX_BYTES:
+        raise Stop(EXIT_SAFETY, "защищённый каталог-симлинк слишком велик: "
+                                f"больше {PROTECTED_SYMLINK_MAX_BYTES} байт; охрана остановлена")
+
+
+def protected_paths(root, seen=None, budget=None, depth=0):
+    """Все файлы и симлинки под защищённым путём. Каталог-симлинк (в т.ч. `~/.claude/skills/<skill>`)
+    обходится с бюджетом файлов/байт/глубины и защитой от циклов; превышение бюджета — SAFETY.
+    Обычные каталоги — как раньше."""
+    seen = set() if seen is None else seen
+    if budget is not None:
+        if depth > PROTECTED_SYMLINK_MAX_DEPTH:
+            raise Stop(EXIT_SAFETY, "защищённый каталог-симлинк слишком глубок; охрана остановлена")
+        protected_budget_take(budget, root)
+    try:
+        if root.is_symlink():
+            yield root
+            target = root.resolve()
+            if target.is_dir():
+                if target in seen:
+                    return
+                seen.add(target)
+                sub = budget if budget is not None else {"files": 0, "bytes": 0}
+                for child in sorted(target.iterdir()):
+                    yield from protected_paths(child, seen, sub, depth + 1)
+            return
+        if root.is_file():
+            yield root
+            return
+        if root.is_dir():
+            real = root.resolve()
+            if real in seen:
+                return
+            seen.add(real)
+            for child in sorted(root.iterdir()):
+                yield from protected_paths(child, seen, budget, depth + 1)
+    except OSError as e:
+        raise Stop(EXIT_SAFETY, f"не удалось обойти защищённый путь {root}: {e}")
+    except RuntimeError as e:
+        raise Stop(EXIT_SAFETY, f"петля симлинков в защищённом пути {root}: {e}")
 
 
 def protected_state(skip=None):
@@ -837,11 +1159,13 @@ def protected_state(skip=None):
     if MAIN_ROOT != ROOT:  # в worktree .git — файл: config, hooks и info общие и лежат в основном репозитории
         roots += [MAIN_ROOT / ".git" / name for name in ("config", "hooks", "info")]
     files = []
+    seen = set()
     for r in roots:
-        files += [r] if r.is_file() else sorted(r.rglob("*")) if r.is_dir() else []
+        files += list(protected_paths(r, seen))
     state = {}
     for p in files:
-        if not p.is_file() or any(part in KEEP_OUT for part in p.parts) or (skip and skip in p.parents):
+        if not (p.is_file() or p.is_symlink()) or any(part in KEEP_OUT for part in p.parts) \
+                or (skip and skip in p.parents):
             continue
         try:
             key = str(p.relative_to(ROOT))
@@ -849,7 +1173,10 @@ def protected_state(skip=None):
             key = str(p)
         if key in ORCHESTRATOR_FILES:
             continue
-        state[key] = file_digest(p)
+        try:
+            state[key] = protected_digest(p)
+        except (OSError, RuntimeError) as e:
+            raise Stop(EXIT_SAFETY, f"не удалось прочитать защищённый путь {key}: {e}")
     return state
 
 
@@ -933,7 +1260,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
     mark = uuid.uuid4().hex
     if sink is not None:
         sink["mark"] = mark  # review_dual гасит стороны по метке при KeyboardInterrupt
-    cmd, env = ["opencode", "run"], child_env(**{TURN_MARK: mark})
+    cmd, env = ["opencode", "run"], (child_env(**{TURN_MARK: mark}) if executor
+                                      else reviewer_child_env(**{TURN_MARK: mark}))
     if not SHARED_SERVICE or not executor:
         cmd.append("--standalone")
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(EXECUTOR_CONFIG if config is None else config)
@@ -997,11 +1325,19 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
                     # Стоимость и токены каждого шага: у подписочных провайдеров cost=0, токены — реальный расход.
                     metrics["opencode_cost_usd"] += part.get("cost", 0) or 0
                     t, tok = part.get("tokens") or {}, metrics["tokens"]
+                    role = (RUN["executor_tokens"] if executor else RUN["review_tokens"]) if sink is None else None
                     cache = t.get("cache") or {}
                     for key in ("input", "output", "reasoning"):
-                        tok[key] += t.get(key, 0) or 0
-                    tok["cache_read"] += cache.get("read", 0) or 0
-                    tok["cache_write"] += cache.get("write", 0) or 0
+                        amount = t.get(key, 0) or 0
+                        tok[key] += amount
+                        if role is not None:
+                            role[key] += amount
+                    cache_read, cache_write = cache.get("read", 0) or 0, cache.get("write", 0) or 0
+                    tok["cache_read"] += cache_read
+                    tok["cache_write"] += cache_write
+                    if role is not None:
+                        role["cache_read"] += cache_read
+                        role["cache_write"] += cache_write
                 elif part.get("type") == "tool":
                     if part.get("id") not in seen:
                         seen.add(part.get("id"))
@@ -1032,7 +1368,7 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
                         ex["full_checks_s"] = round(ex["full_checks_s"] + sec, 1)
     if timed_out:
         raise Stop(EXIT_INFRA, f"opencode: ход не уложился в {turn_timeout} с "
-                               f"({'turn_timeout' if executor else 'claude_timeout'}), процесс убит")
+                               f"({'turn_timeout' if executor else 'review_timeout'}), процесс убит")
     if proc.returncode != 0:  # ранний текст («сейчас внесу правки») — не отчёт, если процесс упал позже
         raise Stop(EXIT_INFRA, f"opencode завершился с кодом {proc.returncode} (см. {tag}.jsonl)")
     if not texts:
@@ -1101,7 +1437,7 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
     def call(p, t, s=None):
         try:
             return opencode(p, out_dir, t, model, session=s, config=REVIEWER_CONFIG,
-                            timeout=CLAUDE_TIMEOUT, executor=False, title="llm-loop: ревью", sink=sink)
+                            timeout=REVIEW_TIMEOUT, executor=False, title="llm-loop: ревью", sink=sink)
         except Transient as e:
             if e.sid:
                 retire_session(e.sid, out_dir, t)
@@ -1109,8 +1445,7 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
 
     try:
         sid, text = call(prompt, tag)
-        if last_verdict(text) is None or (tag.startswith("review")
-                                          and not re.search(r"^[\W_]*COVERAGE[\s*`_]*:", text, re.M | re.I)):
+        if needs_format_nudge(text, tag):
             log(f"  opencode: в ответе {tag} нет итоговых строк, прошу формат")
             _, listing = call(REVIEW_FMT_NUDGE, f"{tag}-fmt", sid)
             text = f"{text}\n\n{listing}"
@@ -1118,6 +1453,200 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
     finally:
         if guards:
             check_guards(head, before, out_dir)
+
+
+def reviewer_agy_settings():
+    """Сессионный read-only профиль agy (`Deny > Ask > Allow`): запрет записи/MCP/сети/выхода из песочницы,
+    разрешение только чтения файлов и git diff/log/show/status. Остальные shell-команды попадают в ask и в
+    неинтерактивном режиме отклоняются самим agy, а --sandbox изолирует разрешённые git-вызовы. agy по умолчанию
+    сравнивает правила строго, поэтому regex-класс метасимволов задан явно (`regex:`) и покрывает полную
+    строку с редиректами/подстановками/переводами строк. allowNonWorkspaceAccess нужен, чтобы прочитать
+    diff-N.patch из каталога журнала вне репозитория, не сдвигая workspace через --add-dir."""
+    return {"allowNonWorkspaceAccess": True, "permissions": {
+        "deny": ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)",
+                 f"command(regex:{AGY_SHELL_DENY_RE})"],
+        "allow": ["read_file(*)", "command(git diff)", "command(git log)", "command(git show)",
+                  "command(git status)"]}}
+
+
+def agy_tokens(usage):
+    """usage из события result agy → схема zero_tokens; отсутствие/смена полей не роняет ревью."""
+    if not isinstance(usage, dict):
+        usage = {}
+    return {"input": usage.get("input_tokens", 0) or 0, "output": usage.get("output_tokens", 0) or 0,
+            "reasoning": usage.get("thinking_tokens", 0) or 0,
+            "cache_read": usage.get("cache_read_tokens", 0) or 0,
+            "cache_write": usage.get("cache_write_tokens", 0) or 0}
+
+
+def needs_format_nudge(text, tag):
+    """Пропущены итоговые строки: VERDICT всегда, COVERAGE — только на шаге ревью (у валидации его нет).
+    Общая проверка для opencode и agy."""
+    return (last_verdict(text) is None
+            or (tag.startswith("review") and not re.search(r"^[\W_]*COVERAGE[\s*`_]*:", text, re.M | re.I)))
+
+
+def _run_json_reviewer(cmd, prompt, out_dir, tag, sink, agent):
+    """Один неинтерактивный вызов ревьюера (claude/agy): промпт в stdin, метка хода, своя группа процессов.
+    Прерывание/таймаут гасят группу и помеченных потомков; сырой stdout — <tag>.raw.json.
+    Возвращает (rc, stdout, stderr)."""
+    if sink is not None and sink.get("cancelled"):
+        raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
+    mark = uuid.uuid4().hex
+    if sink is not None:
+        sink["mark"] = mark
+    env = reviewer_child_env(**{TURN_MARK: mark})
+    try:
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+    except FileNotFoundError:
+        raise Stop(EXIT_INFRA, f"{agent} не найден в PATH")
+    with timed(tag.split("-")[0], (RUN if sink is None else sink)["timings"]):
+        try:
+            out, err = proc.communicate(prompt, timeout=REVIEW_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            kill_marked(mark)
+            try:
+                out, err = proc.communicate()
+            except (OSError, ValueError):
+                out, err = "", ""
+            (out_dir / f"{tag}.raw.json").write_text(out or "")  # частичный ответ — для диагностики
+            raise Stop(EXIT_INFRA, f"{agent}: {tag} не уложился в {REVIEW_TIMEOUT} с (review_timeout)")
+        finally:
+            kill_group(proc)
+            kill_marked(mark)
+    (out_dir / f"{tag}.raw.json").write_text(out)
+    return proc.returncode, out, err
+
+
+def _agy_raw(prompt, out_dir, tag, model, extra, sink):
+    """Один неинтерактивный вызов agy в песочнице с read-only --settings. Промпт уходит в stdin
+    user-событием stream-json: review-prompt содержит полный diff (сотни КБ), а один argv-аргумент
+    Linux ограничен ~128 КБ, поэтому `-p <prompt>` не подходит. `--add-dir` не используется: agy берёт
+    общий предок cwd и добавленных каталогов за корень workspace, и каталог журнала вне репозитория
+    увёл бы git из проекта; diff читается через allowNonWorkspaceAccess. Из потока берём последний result.
+    Таймаут/сбой/отсутствие result — INFRA."""
+    cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json",
+           "--sandbox", "--settings", json.dumps(reviewer_agy_settings())]
+    if model:
+        cmd += ["--model", model]
+    cmd += extra
+    payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
+    rc, out, err = _run_json_reviewer(cmd, payload, out_dir, tag, sink, "agy")
+    if rc != 0:
+        raise Stop(EXIT_INFRA, f"agy: {tag} завершился с кодом {rc}: {err.strip()[:500]}")
+    result = None
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            raise Stop(EXIT_INFRA, f"agy: не JSON-событие (rc={rc}): {line[:200]}")
+        if isinstance(event, dict) and event.get("event") == "result":
+            result = event.get("result")
+    if not isinstance(result, dict):
+        raise Stop(EXIT_INFRA, f"agy: в потоке нет результата: {(err or out).strip()[:500]}")
+    return result
+
+
+def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
+    """Ревью/валидация через неинтерактивный agy в песочнице с сессионным read-only профилем.
+    Охрана check_guards вокруг вызова (общая для всех транспортов), сырой поток в <tag>.raw.json, usage в токены
+    роли. Пропущенные итоговые строки — один догон --conversation <conversation_id>; без conversation_id — INFRA
+    (сырой ответ уже сохранён, охрана в finally перекрывает INFRA на SAFETY при нарушении)."""
+    model = REVIEW_MODEL if model is None else model
+    head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
+
+    def record(data):
+        tok = agy_tokens(data.get("usage"))
+        if sink is not None:
+            add_tokens(sink["tokens"], tok)
+        else:
+            add_tokens(RUN["tokens"], tok)
+            add_tokens(RUN["review_tokens"], tok)
+
+    def response_of(data):
+        status, text = data.get("status"), data.get("response")
+        if status != "SUCCESS" or not isinstance(text, str) or not text.strip():
+            raise Stop(EXIT_INFRA, f"agy: {tag}: status={status!r}, пустой ответ")
+        return text
+
+    try:
+        data = _agy_raw(prompt, out_dir, tag, model, [], sink)
+        record(data)
+        text = response_of(data)
+        if needs_format_nudge(text, tag):
+            conversation = data.get("conversation_id")
+            if not conversation:
+                raise Stop(EXIT_INFRA, "agy: нет conversation_id для догона формата")
+            log(f"  agy: в ответе {tag} нет итоговых строк, прошу формат в беседе {conversation}")
+            fmt = _agy_raw(REVIEW_FMT_NUDGE, out_dir, f"{tag}-fmt", model, ["--conversation", conversation], sink)
+            record(fmt)
+            text = f"{text}\n\n{response_of(fmt)}"
+        return text
+    finally:
+        if guards:
+            check_guards(head, before, out_dir)
+
+
+def review_claude(prompt, out_dir, tag, model=None, guards=True, sink=None):
+    """Ревью и валидация через claude -p на подписке пользователя. Охрана check_guards вокруг вызова; usage
+    ответа (если есть) пишется в токены ревьюера."""
+    model = model or DEFAULT_CLAUDE_REVIEW_MODEL
+    head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
+    # --setting-sources user --strict-mcp-config: ревьюер не наследует allow-правила проекта
+    # (иначе ему доступны opencode run, git commit/push, gh) и хуки/MCP проекта. Skills ревьюера — в ~/.claude.
+    cmd = ["claude", "-p", "--model", model, "--output-format", "json",
+           "--permission-mode", "dontAsk", "--no-session-persistence",
+           "--setting-sources", "user", "--strict-mcp-config",
+           "--max-budget-usd", REVIEW_BUDGET_USD,
+           f"--allowedTools={REVIEWER_TOOLS}", f"--disallowedTools={REVIEWER_DENY}"]
+    try:
+        rc, out, err = _run_json_reviewer(cmd, prompt, out_dir, tag, sink, "claude")
+        try:
+            data = json.loads(out)
+        except ValueError:
+            raise Stop(EXIT_INFRA, f"claude: не JSON (rc={rc}): {err[:500]}")
+        if not isinstance(data, dict):
+            raise Stop(EXIT_INFRA, f"claude: ответ не объект JSON: {str(data)[:200]}")
+        cost = data.get("total_cost_usd", 0) or 0
+        if sink is not None:
+            sink["cost_usd"] += cost
+        else:
+            RUN["cost_usd"] += cost
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        tok = {"input": usage.get("input_tokens", 0) or 0, "output": usage.get("output_tokens", 0) or 0,
+               "reasoning": usage.get("reasoning_tokens", 0) or 0,
+               "cache_read": usage.get("cache_read_input_tokens", 0) or 0,
+               "cache_write": usage.get("cache_creation_input_tokens", 0) or 0}
+        if any(tok.values()):
+            if sink is not None:
+                add_tokens(sink["tokens"], tok)
+            else:
+                add_tokens(RUN["tokens"], tok)
+                add_tokens(RUN["review_tokens"], tok)
+        if data.get("is_error") or not data.get("result"):
+            raise Stop(EXIT_INFRA, f"claude: ошибка: {data.get('result') or err[:500]}")
+        log(f"  claude: ${cost:.3f}")
+        return data["result"]
+    finally:
+        if guards:
+            check_guards(head, before, out_dir)
+
+
+def run_reviewer_side(transport, model, prompt, out_dir, tag, guards=True, sink=None):
+    """Единая диспетчеризация стороны ревьюера: claude/opencode/agy. Общая охрана, если guards=True (dual
+    снимает её на пару и проверяет после обеих сторон)."""
+    if transport == "claude":
+        return review_claude(prompt, out_dir, tag, model=model, guards=guards, sink=sink)
+    if transport == "opencode":
+        return review_opencode(prompt, out_dir, tag, model=model, guards=guards, sink=sink)
+    if transport == "agy":
+        return review_agy(prompt, out_dir, tag, model=model, guards=guards, sink=sink)
+    usage(f"неизвестный транспорт ревьюера: {transport!r}")
 
 
 def review_dual(prompt, out_dir, tag):
@@ -1128,13 +1657,15 @@ def review_dual(prompt, out_dir, tag):
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
     mode = "validate" if tag.startswith("validate") else "review"
     kind = tag.split("-")[0]
+    specs = [parse_reviewer_spec(m) for m in REVIEW_MODELS]
     sinks = [metric_sink(), metric_sink()]
     texts, errors = [None, None], [None, None]
 
     def run_side(i):
         try:
-            texts[i] = review_opencode(prompt, out_dir, f"{tag}-{'ab'[i]}", model=REVIEW_MODELS[i],
-                                       guards=False, sink=sinks[i])
+            transport, model = specs[i]
+            texts[i] = run_reviewer_side(transport, model, prompt, out_dir, f"{tag}-{'ab'[i]}",
+                                         guards=False, sink=sinks[i])
         except BaseException as e:  # Stop/Transient: фиксируем, вторая сторона доделывает (не убиваем её)
             errors[i] = e
 
@@ -1160,9 +1691,11 @@ def review_dual(prompt, out_dir, tag):
                 pass
     finally:
         for s in sinks:
+            RUN["cost_usd"] += s.get("cost_usd", 0)
             RUN["opencode_cost_usd"] += s["opencode_cost_usd"]
             for k, v in s["tokens"].items():
                 RUN["tokens"][k] += v
+                RUN["review_tokens"][k] += v
         RUN["timings"][kind] = round(RUN["timings"].get(kind, 0) + time.monotonic() - start, 1)
         check_guards(head, before, out_dir)  # нарушение важнее любого сбоя: перекроет INFRA
     if interrupt is not None:
@@ -1174,7 +1707,8 @@ def review_dual(prompt, out_dir, tag):
     sides = []
     for i, text in enumerate(texts):
         (out_dir / f"{tag}-{'ab'[i]}.md").write_text(text)
-        side = {"side": "AB"[i], "model": REVIEW_MODELS[i], "verdict": last_verdict(text),
+        transport, model = specs[i]
+        side = {"side": "AB"[i], "transport": transport, "model": model, "verdict": last_verdict(text),
                 "time_s": sinks[i]["timings"].get(kind, 0), "tokens": sinks[i]["tokens"]}
         if mode == "review":
             side["coverage"] = "partial" if coverage_gap(text) else "full"
@@ -1184,39 +1718,13 @@ def review_dual(prompt, out_dir, tag):
 
 
 def claude(prompt, out_dir, tag):
-    """Ревью и валидация: claude -p на подписке пользователя (review_transport=claude), opencode
-    с read-only конфигом (review_transport=opencode, review_model — провайдер/модель) либо два
-    независимых ревьюера параллельно со слиянием (review_transport=dual, review_models)."""
+    """Ревью и валидация: одиночный транспорт из review_transport/review_model (claude, opencode, agy) либо
+    dual — два независимых ревьюера параллельно со слиянием (review_models). Сигнатура — входная точка
+    конвейера; тесты подменяют её целиком."""
     if REVIEW_TRANSPORT == "dual":
         return review_dual(prompt, out_dir, tag)
-    if REVIEW_TRANSPORT == "opencode":
-        return review_opencode(prompt, out_dir, tag)
-    # --setting-sources user --strict-mcp-config: ревьюер не наследует allow-правила проекта
-    # (иначе ему доступны opencode run, git commit/push, gh) и хуки/MCP проекта. Skills ревьюера — в ~/.claude.
-    cmd = ["claude", "-p", "--model", REVIEW_MODEL, "--output-format", "json",
-           "--permission-mode", "dontAsk", "--no-session-persistence",
-           "--setting-sources", "user", "--strict-mcp-config",
-           "--max-budget-usd", REVIEW_BUDGET_USD,
-           f"--allowedTools={REVIEWER_TOOLS}", f"--disallowedTools={REVIEWER_DENY}"]
-    # Короткий порог автосжатия, с которым запущена сессия оркестратора, ревьюеру не передаём: diff гейта
-    # бывает больше 100 тыс. токенов, и сжатие посреди ревью потеряло бы его.
-    env = {k: v for k, v in child_env().items() if k != "CLAUDE_CODE_AUTO_COMPACT_WINDOW"}
-    try:
-        with timed(tag.split("-")[0]):
-            res = subprocess.run(cmd, cwd=ROOT, input=prompt, capture_output=True, text=True,
-                                 timeout=CLAUDE_TIMEOUT, env=env)
-    except subprocess.TimeoutExpired:
-        raise Stop(EXIT_INFRA, f"claude: {tag} не уложился в {CLAUDE_TIMEOUT} с (claude_timeout)")
-    (out_dir / f"{tag}.raw.json").write_text(res.stdout)
-    try:
-        data = json.loads(res.stdout)
-    except ValueError:
-        raise Stop(EXIT_INFRA, f"claude: не JSON (rc={res.returncode}): {res.stderr[:500]}")
-    RUN["cost_usd"] += data.get("total_cost_usd", 0) or 0
-    if data.get("is_error") or not data.get("result"):
-        raise Stop(EXIT_INFRA, f"claude: ошибка: {data.get('result') or res.stderr[:500]}")
-    log(f"  claude: ${data.get('total_cost_usd', 0):.3f}")
-    return data["result"]
+    transport, model = single_reviewer_spec()
+    return run_reviewer_side(transport, model, prompt, out_dir, tag)
 
 
 def host_load():
@@ -1397,12 +1905,16 @@ def finish(out_dir, task, code, reason):
             files = changed_files(RUN["base_tree"], tree)
         except subprocess.CalledProcessError:
             tree = None
+    executor_tokens, review_tokens = RUN["executor_tokens"], RUN["review_tokens"]
+    tokens = {k: executor_tokens[k] + review_tokens[k] for k in executor_tokens}
+    RUN["tokens"] = tokens
     result = {
         "status": status, "exit_code": code, "reason": reason,
         "task": task.strip().splitlines()[0][:120] if task.strip() else "",
         "run_dir": str(out_dir), "session": RUN.get("session"), "rounds": RUN["rounds"],
         "cost_usd": round(RUN["cost_usd"], 3), "opencode_cost_usd": round(RUN["opencode_cost_usd"], 3),
-        "tokens": RUN["tokens"], "verdicts": RUN["verdicts"],
+        "tokens": tokens, "executor_tokens": executor_tokens, "review_tokens": review_tokens,
+        "verdicts": RUN["verdicts"],
         "review_sides": RUN.get("review_sides", []),
         "open_findings": RUN["open_findings"], "leftover_findings": RUN["leftover_findings"],
         "responses": RUN["responses"], "checks_rc": RUN["checks_rc"], "allow_dirty": RUN["allow_dirty"],
@@ -1428,7 +1940,8 @@ def finish(out_dir, task, code, reason):
     RUNS.mkdir(parents=True, exist_ok=True)
     with open(RUNS / "ledger.jsonl", "a") as f:
         f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
-                                                     "opencode_cost_usd", "tokens",
+                                                     "opencode_cost_usd", "tokens", "executor_tokens",
+                                                     "review_tokens",
                                                      "session", "run_dir", "review_only", "timings", "executor",
                                                      "check_fixes", "retries", "diff_bytes",
                                                      "checks_reused_from", "checks_load", "impl_models",
@@ -1665,7 +2178,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         raise Stop(EXIT_OPEN, f"проверки красные (код {rc}) после ходов исправления: {len(notes)}; "
                               f"ревью не запускалось, см. checks-0*.log; нужен человек")
 
-    log(f"ревью ({' ∥ '.join(REVIEW_MODELS) if REVIEW_TRANSPORT == 'dual' else REVIEW_MODEL})")
+    log(f"ревью ({reviewer_label()})")
     patch = diff("diff-0")
     stat_from = base
     if args.review_only and args.after:
@@ -1734,7 +2247,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
 
         rc, tail, session, notes = green_checks(args, base, out_dir, f"checks-{rnd}", session, model)
         report += fixed(notes)
-        log(f"валидация ({' ∥ '.join(REVIEW_MODELS) if REVIEW_TRANSPORT == 'dual' else REVIEW_MODEL})")
+        log(f"валидация ({reviewer_label()})")
         val = write(out_dir, f"validate-{rnd}.md", claude(
             VALIDATE_PROMPT.format(review=review, report=report, diff=diff(f"diff-{rnd}"), check_cmd=CHECK_CMD,
                                    check_rc=rc, check_tail=tail, outside=outside_note(args), **skills),
@@ -1884,11 +2397,24 @@ def migrate(args):
     return 0
 
 
+def token_breakdown(rows):
+    """Итог по токенам output: всего, роли новых записей и неразнесённый остаток старых строк ledger
+    (в них было только поле tokens). Остаток = total - executor - review, без потери истории."""
+    def output(tokens):
+        return (tokens or {}).get("output", 0) or 0
+    total = sum(output(r.get("tokens")) for r in rows)
+    executor = sum(output(r.get("executor_tokens")) for r in rows)
+    review = sum(output(r.get("review_tokens")) for r in rows)
+    return total, executor, review, max(total - executor - review, 0)
+
+
 def spent(args):
     rows = ledger_rows(args.since)
+    total, executor, review, legacy = token_breakdown(rows)
     print(f"запусков: {len(rows)}, потрачено на Claude: ${sum(r.get('cost_usd', 0) for r in rows):.2f}, "
           f"opencode: ${sum(r.get('opencode_cost_usd', 0) for r in rows):.2f} "
-          f"(у подписки cost=0; токены output: {sum((r.get('tokens') or {}).get('output', 0) for r in rows)})")
+          f"(у подписки cost=0; токены output: {total} — исполнитель {executor}, ревьюер {review}, "
+          f"до разделения {legacy})")
     return 0
 
 
@@ -1907,6 +2433,9 @@ def stats(args):
     print(f"потрачено на Claude: ${sum(r.get('cost_usd', 0) for r in rows):.2f}, "
           f"из них гейты: ${sum(r.get('cost_usd', 0) for r in gates):.2f}; "
           f"opencode: ${sum(r.get('opencode_cost_usd', 0) for r in rows):.2f}")
+    total_tokens, executor_tokens, review_tokens, legacy_tokens = token_breakdown(rows)
+    print(f"токены output: {total_tokens} — исполнитель {executor_tokens}, ревьюер {review_tokens}, "
+          f"до разделения {legacy_tokens}")
     timed_rows = [r for r in rows if r.get("timings")]
     if not timed_rows:
         print("длительностей шагов в ledger нет (запуски старой версии)")
@@ -2034,16 +2563,23 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 
 # impl_model = "alibaba-token-plan/deepseek-v4.1-flash-1017"   # исполнитель, провайдер/модель opencode
 # escalate_model = ""                              # модель для раундов ≥2 (пусто — та же)
-# review_model = "claude-sonnet-5-5"               # ревьюер и валидатор
+# review_model = ""                                # пусто — по транспорту: claude → claude-sonnet-5-5,
+                                                   # agy → модель клиента, opencode → обязателен провайдер/модель
 # review_transport = "opencode"                    # ревьюер через opencode: review_model = провайдер/модель
                                                    # (например alibaba-token-plan/glm-5.3); read-only конфиг
+# review_transport = "agy"                         # ревьюер через Antigravity CLI: agy -p --sandbox, read-only settings
 # review_transport = "dual"                        # парное ревью: две модели параллельно, слияние вердиктов по OR
-# review_models = ["kimi-code-plan-global/k3.1-pro", "alibaba-token-plan/glm-5.3"]  # ровно две различные модели
+# review_models = ["agy", "opencode:alibaba-token-plan/glm-5.3"]  # ровно две различные спецификации:
+                                                   # claude[:модель], agy[:модель], opencode:провайдер/модель
+                                                   # или голый провайдер/модель (как opencode)
 # review_budget_usd = 3.0                          # потолок на один вызов claude -p (транспорт claude)
+# review_timeout = 1200                            # секунд на ревью/валидацию; claude_timeout — синоним
+# claude_timeout = 1200                            # (на слое важнее review_timeout, окружение важнее файлов)
 # check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
 # check_timeout_retries = 1                        # повторов проверок после таймаута до INFRA (0 — сразу INFRA)
-# epic_compact_window = "200k"                     # порог автосжатия сессии llm-loop epic ("" — не задавать)
-# epic_model = ""                                  # модель сессии llm-loop epic (пусто — по умолчанию claude)
+# epic_transport = "claude"                        # клиент оркестратора: claude | opencode | agy
+# epic_compact_window = "300k"                     # порог автосжатия сессии llm-loop epic ("" — не задавать)
+# epic_model = ""                                  # модель сессии llm-loop epic (пусто — модель клиента по умолчанию)
 # epic_endpoint = "token-plan"                     # оркестратор на модели Alibaba Token Plan (по умолчанию qwen4-max)
                                                    # через официальный Anthropic-эндпоинт; ключ: TOKEN_PLAN_API_KEY
                                                    # или opencode auth; ревьюер остаётся Claude на подписке
@@ -2076,7 +2612,14 @@ def init(args):
     return 0
 
 
-RESUME_FLAGS = ("-c", "--continue", "-r", "--resume")
+RESUME_FLAGS = ("-c", "--continue", "-r", "--resume", "-s", "--session", "--conversation")
+RESUME_PREFIXES = ("--resume=", "--session=", "--conversation=")
+
+
+def epic_resume_flags(extra_args):
+    """Флаги продолжения сессии любого из трёх клиентов: -c/--continue, -r/--resume[=id],
+    -s/--session[=id], --conversation[=id]."""
+    return any(a in RESUME_FLAGS or a.startswith(RESUME_PREFIXES) for a in extra_args)
 
 
 def token_plan_key():
@@ -2124,43 +2667,82 @@ def token_plan_env(model, key):
 
 
 def epic(args):
-    """Сессия оркестратора: интерактивный claude в корне репозитория со skill llm-loop-epic. Порог автосжатия
-    задаётся переменной только этому процессу и его потомкам (ревьюеру claude() её не передаёт), а не через
-    /autocompact, который пишет его в пользовательские settings — для всех сессий на машине.
+    """Сессия оркестратора в выбранном клиенте (epic_transport / --transport): интерактивный claude, opencode TUI
+    или agy в корне репозитория со skill llm-loop-epic. Порог автосжатия принадлежит claude: задаётся переменной
+    только этому процессу и его потомкам (ревьюеру claude() её не передаёт), а не через /autocompact, который
+    пишет его в пользовательские settings — для всех сессий на машине.
     Порог без включённого автосжатия ничего не делает: на tasklerq в settings пользователя стоял
     autoCompactEnabled: false, и контекст оркестратора при ACW=200k дорос до 249k. Поэтому автосжатие
     включается тут же, флагом --settings: он сильнее пользовательских settings и действует только на сессию.
     С epic_endpoint="token-plan" сессия идёт на модели Alibaba Token Plan через официальный Anthropic-эндпоинт
-    (профиль — только этой сессии, child_env() снимает его с дочерних процессов: ревьюер остаётся Claude)."""
-    window = EPIC_COMPACT_WINDOW if args.compact_window is None else args.compact_window
+    (профиль — только этой сессии, child_env() снимает его с дочерних процессов: ревьюер остаётся Claude).
+    Профиль Token Plan допустим только для claude."""
+    transport = args.transport if args.transport is not None else EPIC_TRANSPORT
+    if transport not in EPIC_TRANSPORTS:
+        usage(f"epic_transport/--transport: допустимы {', '.join(EPIC_TRANSPORTS)}")
+    if EPIC_ENDPOINT == "token-plan" and transport != "claude":
+        usage("epic_endpoint=token-plan допустим только при epic_transport=\"claude\": "
+              f"для {transport} модель задаётся напрямую через epic_model/--model")
     model = EPIC_MODEL if args.model is None else args.model
-    env = child_env()
-    flags = ["--model", model] if model else []
-    if EPIC_ENDPOINT == "token-plan":
-        # Bedrock/Vertex маршрутизируют claude мимо ANTHROPIC_BASE_URL: профиль тихо не сработал бы.
-        if os.environ.get("CLAUDE_CODE_USE_BEDROCK") or os.environ.get("CLAUDE_CODE_USE_VERTEX"):
-            usage("epic_endpoint=token-plan: снимите CLAUDE_CODE_USE_BEDROCK/CLAUDE_CODE_USE_VERTEX из окружения — "
-                  "они маршрутизируют claude в Bedrock/Vertex мимо эндпоинта Token Plan")
-        env.update(token_plan_env(model or "qwen4-max", token_plan_key()))
-        flags = ["--model", "opus"]  # алиас opus маппится на модель плана (ANTHROPIC_DEFAULT_OPUS_MODEL)
-    RUNS.mkdir(parents=True, exist_ok=True)
-    # Журнал вне проекта: без этого каждое чтение result.json оркестратором спрашивало бы разрешение.
-    # Форма с «=»: после «--add-dir путь» claude принял бы за каталог и позиционное задание.
-    flags.append(f"--add-dir={RUNS}")
-    if window:
-        env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = window
-        env[EPIC_COMPACT_MARK] = "1"  # skill по нему видит, что автосжатие включено (флаги ему не видны)
-        flags += ["--settings", json.dumps({"autoCompactEnabled": True})]
-    cmd = ["claude", *flags, *args.claude_args]
+    explicit_window = args.compact_window is not None
+    window = EPIC_COMPACT_WINDOW if args.compact_window is None else args.compact_window
+    if transport != "claude":
+        if explicit_window and window:
+            print("llm-loop: --compact-window относится к claude; для "
+                  f"{transport} порог автосжатия не задаётся", file=sys.stderr)
+        window = ""  # настройка порога принадлежит claude; дефолт epic_compact_window не применяем
     task = " ".join(args.task)
-    resuming = any(a in RESUME_FLAGS or a.startswith("--resume=") for a in args.claude_args)
-    if task or not resuming:  # продолженной сессии skill уже загружен, новое сообщение — только с заданием
-        cmd.append(f"/llm-loop-epic {task}".rstrip())
+    resuming = epic_resume_flags(args.claude_args)
+    prompt = f"/llm-loop-epic {task}".rstrip()
+    env = epic_child_env()
+    RUNS.mkdir(parents=True, exist_ok=True)
+    if transport == "claude":
+        flags = ["--model", model] if model else []
+        if EPIC_ENDPOINT == "token-plan":
+            # Bedrock/Vertex маршрутизируют claude мимо ANTHROPIC_BASE_URL: профиль тихо не сработал бы.
+            if os.environ.get("CLAUDE_CODE_USE_BEDROCK") or os.environ.get("CLAUDE_CODE_USE_VERTEX"):
+                usage("epic_endpoint=token-plan: снимите CLAUDE_CODE_USE_BEDROCK/CLAUDE_CODE_USE_VERTEX из окружения — "
+                      "они маршрутизируют claude в Bedrock/Vertex мимо эндпоинта Token Plan")
+            env = {k: v for k, v in env.items()
+                   if not k.startswith("ANTHROPIC_") and k not in EPIC_PROFILE_ENV
+                   and k != "CLAUDE_CODE_OAUTH_TOKEN"}
+            env.update(token_plan_env(model or "qwen4-max", token_plan_key()))
+            flags = ["--model", "opus"]  # алиас opus маппится на модель плана (ANTHROPIC_DEFAULT_OPUS_MODEL)
+        # Журнал вне проекта: без этого каждое чтение result.json оркестратором спрашивало бы разрешение.
+        # Форма с «=»: после «--add-dir путь» claude принял бы за каталог и позиционное задание.
+        flags.append(f"--add-dir={RUNS}")
+        if window:
+            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = window
+            env[EPIC_COMPACT_MARK] = "1"  # skill по нему видит, что автосжатие включено (флаги ему не видны)
+            flags += ["--settings", json.dumps({"autoCompactEnabled": True})]
+        cmd = ["claude", *flags, *args.claude_args]
+        if task or not resuming:  # продолженной сессии skill уже загружен, новое сообщение — только с заданием
+            cmd.append(prompt)
+    elif transport == "opencode":
+        # --standalone: только в приватном сервере opencode читает клиентский OPENCODE_CONFIG_CONTENT (модель,
+        # автосжатие, доступ к журналу); без него TUI подключился бы к общему фоновому сервису без этих правил
+        # и разбудил бы его прерванные сессии. Флага -m у интерактивного opencode нет — модель из конфига.
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+            "compaction": {"auto": True},
+            "permission": {"external_directory": {f"{RUNS}/**": "allow"}},
+            **({"model": model} if model else {})})
+        cmd = ["opencode", "--standalone", *args.claude_args]
+        if task or not resuming:
+            cmd += ["--prompt", prompt]
+    else:  # agy
+        # --add-dir уводит корень workspace к общему предку cwd и каталога журнала (журнал живёт вне
+        # репозитория), поэтому доступ к журналу открываем настройкой, а cwd оставляем корнем проекта.
+        cmd = ["agy", "--settings", json.dumps({"allowNonWorkspaceAccess": True})]
+        if model:
+            cmd += ["--model", model]
+        cmd += [*args.claude_args]
+        if task or not resuming:
+            cmd += ["-i", prompt]
     os.chdir(ROOT)
     try:
         os.execvpe(cmd[0], cmd, env)
     except FileNotFoundError:
-        usage("claude не найден в PATH")
+        usage(f"{transport} не найден в PATH")
 
 
 def main():
@@ -2203,7 +2785,7 @@ def main():
     h.set_defaults(fn=home)
     mg = sub.add_parser("migrate", help="перенести запуски и ledger из .llm-loop/ проекта в журнал вне проекта")
     mg.set_defaults(fn=migrate)
-    s = sub.add_parser("spent", help="сумма расходов на Claude по ledger")
+    s = sub.add_parser("spent", help="расходы и токены по ledger (исполнитель и ревьюер раздельно)")
     s.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
     s.set_defaults(fn=spent)
     t = sub.add_parser("stats", help="статусы, время шагов и причины остановок по ledger")
@@ -2213,16 +2795,18 @@ def main():
     lf.add_argument("runs", nargs="*", metavar="RUN", help="каталоги запусков (по умолчанию все)")
     lf.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
     lf.set_defaults(fn=leftovers)
-    e = sub.add_parser("epic", help="сессия оркестратора: claude со skill llm-loop-epic и порогом автосжатия",
-                       description="Аргументы после -- уходят claude как есть: -- --continue продолжает "
-                                   "прерванную сессию эпика с тем же порогом, -- --permission-mode ... и т.п. "
-                                   "epic_endpoint=token-plan — оркестратор на модели Alibaba Token Plan "
-                                   "(по умолчанию qwen4-max) через официальный Anthropic-эндпоинт.")
+    e = sub.add_parser("epic", help="сессия оркестратора: claude, opencode или agy со skill llm-loop-epic",
+                       description="Клиент — epic_transport или --transport (claude|opencode|agy). Аргументы после -- "
+                                   "уходят клиенту как есть: -- --continue продолжает прерванную сессию эпика, "
+                                   "-- --resume/--session/--conversation=<id> — конкретную; -- --permission-mode ... "
+                                   "и т.п. epic_endpoint=token-plan (только claude) — оркестратор на модели Alibaba "
+                                   "Token Plan (по умолчанию qwen4-max) через официальный Anthropic-эндпоинт.")
     e.add_argument("task", nargs="*", help="задание оркестратору, например: пункты 3.1–3.5 из docs/plan.md")
     e.add_argument("--compact-window", help="порог автосжатия (по умолчанию epic_compact_window); "
                                             "пустая строка — не задавать")
-    e.add_argument("--model", help="модель сессии (по умолчанию epic_model; пусто — модель claude по умолчанию, "
+    e.add_argument("--model", help="модель сессии (по умолчанию epic_model; пусто — модель клиента по умолчанию, "
                                     "с epic_endpoint=token-plan — qwen4-max)")
+    e.add_argument("--transport", help="клиент оркестратора: claude | opencode | agy (по умолчанию epic_transport)")
     e.set_defaults(fn=epic)
     argv, claude_args = sys.argv[1:], []
     if argv[:1] == ["epic"] and "--" in argv:

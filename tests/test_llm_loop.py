@@ -4,8 +4,11 @@
 """
 import importlib.machinery
 import importlib.util
+import fnmatch
 import json
 import os
+import re
+import shutil
 import subprocess
 import threading
 import time
@@ -15,6 +18,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "bin" / "llm-loop"
+REAL_GIT = shutil.which("git") or "/usr/bin/git"
 GITIGNORE = "opencode.json\n.env\n.claude/\n.llm-loop/\n"
 
 
@@ -408,7 +412,7 @@ def test_review_only_runs_checks_even_when_changes_requested(dl, repo, monkeypat
 
 def fake_opencode_bin(tmp_path, monkeypatch, body):
     bindir = tmp_path / "bin"
-    bindir.mkdir()
+    bindir.mkdir(parents=True, exist_ok=True)
     exe = bindir / "opencode"
     exe.write_text("#!/bin/sh\n" + body)
     exe.chmod(0o755)
@@ -1980,7 +1984,7 @@ def epic_launch(repo, tmp_path, *argv, env=None):
 def test_epic_starts_skill_with_short_compact_window_in_repo_root(repo, tmp_path):
     cwd, window, args = epic_launch(repo, tmp_path, "пункты", "3.1–3.5", "из", "docs/plan.md")
     assert cwd == repo
-    assert window == "200k on"  # порог и метка для skill
+    assert window == "300k on"  # порог и метка для skill
     # Порог без включённого автосжатия не действует (у пользователя autoCompactEnabled: false в settings).
     assert args == [*ON, "/llm-loop-epic пункты 3.1–3.5 из docs/plan.md"]
 
@@ -1999,9 +2003,128 @@ def test_epic_takes_window_and_model_from_config_and_flags(repo, tmp_path):
 
 def test_epic_passes_args_after_dashes_and_resume_sends_no_new_message(repo, tmp_path):
     _, window, args = epic_launch(repo, tmp_path, "--", "--continue", "--permission-mode", "auto")
-    assert (window, args) == ("200k on", [*ON, "--continue", "--permission-mode", "auto"])
+    assert (window, args) == ("300k on", [*ON, "--continue", "--permission-mode", "auto"])
     _, _, args = epic_launch(repo, tmp_path, "дальше", "--", "--resume", "abc")
     assert args == [*ON, "--resume", "abc", "/llm-loop-epic дальше"]
+
+
+def epic_client_launch(repo, tmp_path, client, *argv, config=None, env=None):
+    """llm-loop epic с поддельным клиентом (opencode/agy): аргументы, cwd, окружение и OPENCODE_CONFIG_CONTENT."""
+    if config is not None:
+        (repo / ".llm-loop.toml").write_text(config)
+    bindir = tmp_path / f"fake-{client}"
+    bindir.mkdir(exist_ok=True)
+    log, env_log = tmp_path / f"{client}-args", tmp_path / f"{client}-env"
+    exe = bindir / client
+    exe.write_text(
+        f'#!/bin/sh\n{{ pwd; printf "%s\\n" "$@"; printf "%s\\n" "---"; printf "%s" "$OPENCODE_CONFIG_CONTENT"; }} > {log}\n'
+        f'printf "%s\\n" "${{CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}}${{LLM_LOOP_EPIC_AUTOCOMPACT:+ on}}" > {env_log}\n')
+    exe.chmod(0o755)
+    run_env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "LLM_LOOP_EPIC_AUTOCOMPACT",
+                            "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG")}
+    run_env.update(PATH=f"{bindir}:{os.environ['PATH']}", **(env or {}))
+    p = subprocess.run([str(SCRIPT), "epic", *argv], cwd=repo, env=run_env, capture_output=True, text=True)
+    text = log.read_text() if log.exists() else ""
+    lines = text.splitlines()
+    result = {"rc": p.returncode, "stderr": p.stderr, "cwd": Path(lines[0]) if lines else None,
+              "args": lines[1:lines.index("---")] if "---" in lines else [],
+              "config": text.split("---\n", 1)[1] if "---\n" in text else "",
+              "env": env_log.read_text().strip() if env_log.exists() else ""}
+    return result
+
+
+def test_epic_opencode_tui_with_config_and_prompt(repo, tmp_path):
+    r = epic_client_launch(repo, tmp_path, "opencode", "пункты", "1.2",
+                           config='epic_transport = "opencode"\nepic_model = "tp/qwen4-max"\n')
+    assert r["rc"] == 0, r["stderr"]
+    assert r["cwd"] == repo and r["args"] == ["--standalone", "--prompt", "/llm-loop-epic пункты 1.2"]
+    cfg = json.loads(r["config"])
+    assert cfg["compaction"] == {"auto": True} and cfg["model"] == "tp/qwen4-max"
+    (path, mode), = cfg["permission"]["external_directory"].items()
+    assert path.endswith("/**") and mode == "allow" and "/llm-loop/" in path
+    assert r["env"] == "unset"  # порог автосжатия — настройка claude, opencode его не получает
+
+
+def test_epic_agy_settings_model_and_prompt(repo, tmp_path):
+    r = epic_client_launch(repo, tmp_path, "agy", "пункты", "2.1",
+                           config='epic_transport = "agy"\nepic_model = "gemini-2.5-pro"\n')
+    assert r["rc"] == 0, r["stderr"]
+    assert r["cwd"] == repo
+    assert r["args"][0] == "--settings" and json.loads(r["args"][1])["allowNonWorkspaceAccess"] is True
+    assert r["args"][2:4] == ["--model", "gemini-2.5-pro"]
+    assert r["args"][4:] == ["-i", "/llm-loop-epic пункты 2.1"]
+    assert r["env"] == "unset"
+
+
+def test_epic_transport_flag_overrides_config(repo, tmp_path):
+    r = epic_client_launch(repo, tmp_path, "agy", "--transport", "agy", "задание")
+    assert r["rc"] == 0, r["stderr"]
+    assert r["args"][0] == "--settings" and "-i" in r["args"]
+
+
+def test_epic_preserves_claude_auth_and_routing_env(repo, tmp_path):
+    environ, _ = epic_env_launch(repo, tmp_path, "задание", env={
+        "CLAUDE_CODE_OAUTH_TOKEN": "oauth", "CLAUDE_CODE_USE_BEDROCK": "1",
+        "CLAUDE_CODE_USE_VERTEX": "1", "ANTHROPIC_API_KEY": "user-key"})
+    assert environ["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth"
+    assert environ["CLAUDE_CODE_USE_BEDROCK"] == "1"
+    assert environ["CLAUDE_CODE_USE_VERTEX"] == "1"
+    assert environ["ANTHROPIC_API_KEY"] == "user-key"
+
+
+def test_epic_token_plan_drops_user_auth_profile(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text('epic_endpoint = "token-plan"\n')
+    environ, _ = epic_env_launch(repo, tmp_path, "задание", env={
+        "TOKEN_PLAN_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": "oauth", "ANTHROPIC_API_KEY": "old"})
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in environ and "ANTHROPIC_API_KEY" not in environ
+    assert environ["ANTHROPIC_AUTH_TOKEN"] == "k"
+
+
+@pytest.mark.parametrize("extra, task, expect_prompt", [
+    (["--conversation", "conv-1"], [], False),
+    (["--conversation=conv-1"], [], False),
+    (["--resume=conv-1"], [], False),
+    (["--session=conv-1"], [], False),
+    (["-c"], [], False),
+    (["--continue"], [], False),
+    (["-r"], [], False),
+    (["--resume"], [], False),
+    (["-s"], [], False),
+    (["--session"], [], False),
+    (["--conversation=conv-1"], ["дальше"], True),
+])
+def test_epic_agy_resume_flags_send_no_new_message(repo, tmp_path, extra, task, expect_prompt):
+    r = epic_client_launch(repo, tmp_path, "agy", *task, "--", *extra,
+                           config='epic_transport = "agy"\n')
+    assert r["rc"] == 0, r["stderr"]
+    assert r["args"][0] == "--settings"
+    if expect_prompt:
+        assert r["args"][2:-2] == extra and r["args"][-2] == "-i"
+        assert "дальше" in r["args"][-1]
+    else:
+        assert r["args"][2:] == extra and "-i" not in r["args"]
+
+
+def test_epic_unknown_transport_is_usage_error(repo, tmp_path):
+    r = epic_client_launch(repo, tmp_path, "agy", "--transport", "bogus", "задание")
+    assert r["rc"] == 64 and "epic_transport" in r["stderr"]
+
+
+def test_epic_token_plan_with_non_claude_transport_is_usage_error(repo, tmp_path):
+    r = epic_client_launch(repo, tmp_path, "agy", "--transport", "agy", "задание",
+                           config='epic_endpoint = "token-plan"\n')
+    assert r["rc"] == 64 and "token-plan" in r["stderr"]
+
+
+def test_epic_non_claude_ignores_compact_window(repo, tmp_path):
+    r = epic_client_launch(repo, tmp_path, "opencode", "задание",
+                           config='epic_transport = "opencode"\n')
+    assert r["rc"] == 0 and r["env"] == "unset" and "--settings" not in r["args"]
+    r = epic_client_launch(repo, tmp_path, "opencode", "--compact-window", "200k", "задание",
+                           config='epic_transport = "opencode"\n')
+    assert r["rc"] == 0 and r["env"] == "unset" and "--settings" not in r["args"]
+    assert "--compact-window" in r["stderr"]  # явный флаг для не-claude не применяется молча
 
 
 # ---------- epic_endpoint: оркестратор на Alibaba Token Plan ----------
@@ -2045,7 +2168,7 @@ def test_epic_token_plan_profile_and_opus_alias(repo, tmp_path):
     # Эндпоинт Alibaba отвечает 400 «Request body format invalid» на tool_addition — блоки добавления
     # инструментов посреди сессии (beta mid-conversation-tool-changes) отключаем для всех моделей профиля.
     assert environ["CLAUDE_CODE_MODEL_CAPABILITIES"] == "*=-mid_conv_tool_change"
-    assert environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "200k"  # порог автосжатия работает как раньше
+    assert environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "300k"  # порог автосжатия работает как раньше
     assert args == ["--model", "opus", *ON, "/llm-loop-epic задание"]
 
 
@@ -2212,6 +2335,133 @@ def test_child_env_detects_profile_without_config(dl, monkeypatch):
     assert dl.child_env()["ANTHROPIC_AUTH_TOKEN"] == "orchestrator-key"  # чужой эндпоинт не трогаем
 
 
+def test_child_env_strips_all_orchestrator_session_vars(dl, monkeypatch):
+    leaked = {
+        "ANTIGRAVITY_LS_ADDRESS": "localhost:1", "ANTIGRAVITY_CSRF_TOKEN": "csrf",
+        "ANTIGRAVITY_CONVERSATION_ID": "conv", "CLAUDECODE": "1",
+        "CLAUDE_CODE_OAUTH_TOKEN": "secret", "CLAUDE_CODE_CUSTOM_VAR": "custom",
+        "LLM_LOOP_EPIC_AUTOCOMPACT": "1", "OPENCODE_CONFIG_CONTENT": "{}", "OPENCODE_CONFIG": "/x",
+    }
+    for key, value in leaked.items():
+        monkeypatch.setenv(key, value)
+    env = dl.child_env()
+    for key in leaked:
+        assert key not in env, key
+    assert env["PWD"] == str(dl.ROOT) and "PATH" in env  # обычные переменные не тронуты
+
+
+def test_executor_does_not_inherit_antigravity_or_claude_code_vars(dl, repo, tmp_path, monkeypatch):
+    out = tmp_path / "env.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+echo "${{ANTIGRAVITY_CSRF_TOKEN:-unset}} ${{ANTIGRAVITY_LS_ADDRESS:-unset}} ${{CLAUDE_CODE_OAUTH_TOKEN:-unset}} ${{CLAUDE_CODE_CUSTOM_VAR:-unset}} ${{CLAUDECODE:-unset}} ${{LLM_LOOP_EPIC_AUTOCOMPACT:-unset}}" > {out}
+echo '{{"sessionID":"s","part":{{"type":"text","messageID":"m","text":"ок"}}}}'
+''')
+    for key, value in (("ANTIGRAVITY_CSRF_TOKEN", "csrf"), ("ANTIGRAVITY_LS_ADDRESS", "addr"),
+                       ("CLAUDE_CODE_OAUTH_TOKEN", "secret"), ("CLAUDE_CODE_CUSTOM_VAR", "custom"),
+                       ("CLAUDECODE", "1"), ("LLM_LOOP_EPIC_AUTOCOMPACT", "1")):
+        monkeypatch.setenv(key, value)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.opencode("задача", run_dir, "impl", "p/m")
+    assert out.read_text().strip() == "unset unset unset unset unset unset"
+
+
+def test_agents_project_dir_is_protected(dl, repo):
+    agents = repo / ".agents"
+    agents.mkdir()
+    (agents / "skills").mkdir()
+    (agents / "skills" / "x.md").write_text("v1")
+    with pytest.raises(dl.Stop) as e:
+        guard(dl, repo, lambda: (agents / "skills" / "x.md").write_text("v2"))
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_guard_detects_changes_behind_directory_symlink(dl, repo, tmp_path):
+    target = tmp_path / "linked"
+    target.mkdir()
+    (target / "payload").write_text("v1")
+    (repo / ".agents").mkdir()
+    (repo / ".agents" / "skills").mkdir()
+    (repo / ".agents" / "skills" / "review").symlink_to(target, target_is_directory=True)
+    with pytest.raises(dl.Stop) as e:  # цель каталога-симлинка входит в охрану (с бюджетом обхода)
+        guard(dl, repo, lambda: (target / "payload").write_text("v2"))
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_protected_directory_symlink_oversize_fails_closed(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "PROTECTED_SYMLINK_MAX_FILES", 3)
+    target = tmp_path / "huge"
+    target.mkdir()
+    for i in range(10):
+        (target / f"f{i}").write_text("x")
+    (repo / ".agents").symlink_to(target, target_is_directory=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.protected_state()
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_protected_file_symlink_oversize_fails_closed(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "PROTECTED_SYMLINK_MAX_BYTES", 4)
+    target = tmp_path / "big"
+    target.write_text("much bigger than four bytes")
+    (repo / ".env").symlink_to(target)
+    with pytest.raises(dl.Stop) as e:  # цель не вычитывается в память целиком
+        dl.protected_state()
+    assert e.value.code == dl.EXIT_SAFETY and "велика" in e.value.reason
+
+
+def test_unreadable_protected_file_is_safety(dl, repo, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("root читает файл с chmod 000")
+    (repo / "opencode.json").chmod(0)
+    with pytest.raises(dl.Stop) as e:
+        dl.protected_state()
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_guard_detects_changes_behind_file_symlink(dl, repo, tmp_path):
+    target = tmp_path / "secret"
+    target.write_text("v1")
+    (repo / ".env").symlink_to(target)
+    with pytest.raises(dl.Stop) as e:  # правка цели файла-симлинка видна по содержимому
+        guard(dl, repo, lambda: target.write_text("v2"))
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_guard_detects_symlink_repointed_to_other_target(dl, repo, tmp_path):
+    first, second = tmp_path / "one", tmp_path / "two"
+    first.mkdir()
+    second.mkdir()
+    (first / "a").write_text("1")
+    (second / "b").write_text("2")
+    link = repo / ".agents"
+    link.symlink_to(first, target_is_directory=True)
+    with pytest.raises(dl.Stop) as e:
+        guard(dl, repo, lambda: (link.unlink(), link.symlink_to(second, target_is_directory=True)))
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+@pytest.mark.parametrize("subdir", [".claude/skills", ".config/opencode/skills",
+                                    ".gemini/config/skills", ".agents/skills"])
+def test_review_skill_in_all_client_dirs_is_protected(dl, repo, monkeypatch, subdir):
+    monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
+    skill = Path.home() / subdir / dl.REVIEW_SKILL
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("v1")
+    with pytest.raises(dl.Stop) as e:
+        guard(dl, repo, lambda: (skill / "SKILL.md").write_text("v2"))
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_agy_live_session_dirs_are_not_protected(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
+    base = Path.home() / ".gemini" / "antigravity-cli"
+    for name in ("brain", "log", "crashes"):
+        (base / name).mkdir(parents=True)
+        (base / name / "entry").write_text("v1")
+    guard(dl, repo, lambda: [(base / name / "entry").write_text("v2") for name in ("brain", "log", "crashes")])
+
+
 # ---------- review_transport=opencode: ревьюер на модели провайдера ----------
 
 REVIEW_OK = "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"
@@ -2264,7 +2514,7 @@ def test_review_opencode_commit_is_safety(dl, repo, tmp_path, monkeypatch):
     reviewer_setup(dl, monkeypatch)
     fake_opencode_bin(tmp_path, monkeypatch, f'''
 echo x >> {repo}/a.txt
-git -C {repo} commit -qam "ревьюер закоммитил"
+{REAL_GIT} -C {repo} commit -qam "ревьюер закоммитил"
 echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"m","text":"{REVIEW_OK}"}}}}'
 ''')
     run_dir = repo / ".llm-loop" / "r"
@@ -2318,6 +2568,93 @@ echo '{"sessionID":"ses_rev","part":{"type":"text","messageID":"m","text":"ок\
     assert not (run_dir / "review-1-fmt.jsonl").exists()  # честный partial — не ошибка формата
 
 
+@pytest.mark.parametrize(("spec", "expected"), [
+    ("claude", ("claude", "claude-sonnet-5-5")),
+    ("claude:opus", ("claude", "opus")),
+    ("agy", ("agy", "")),
+    ("agy:gemini-2.5-pro", ("agy", "gemini-2.5-pro")),
+    ("opencode:tp/glm-5.3", ("opencode", "tp/glm-5.3")),
+    ("kimi/k3.1-pro", ("opencode", "kimi/k3.1-pro")),
+    ("openrouter/openai/gpt-4o:free", ("opencode", "openrouter/openai/gpt-4o:free")),
+    ("tp/glm-5.3:free", ("opencode", "tp/glm-5.3:free")),
+])
+def test_parse_reviewer_spec_valid(dl, spec, expected):
+    assert dl.parse_reviewer_spec(spec) == expected
+
+
+@pytest.mark.parametrize("spec", ["bogus:model", "bogus:x/y", "opencode:glm-5.3", "glm-5.3", "opencode:"])
+def test_parse_reviewer_spec_invalid_is_usage_error(dl, spec):
+    with pytest.raises(SystemExit) as e:
+        dl.parse_reviewer_spec(spec)
+    assert e.value.code == dl.EXIT_USAGE
+
+
+def test_single_reviewer_spec_resolves_model_by_transport(dl):
+    assert dl.single_reviewer_spec("claude", "") == ("claude", "claude-sonnet-5-5")
+    assert dl.single_reviewer_spec("claude", "opus") == ("claude", "opus")
+    assert dl.single_reviewer_spec("agy", "") == ("agy", "")
+    assert dl.single_reviewer_spec("agy", "gemini-2.5-pro") == ("agy", "gemini-2.5-pro")
+    with pytest.raises(SystemExit) as e:
+        dl.single_reviewer_spec("opencode", "")
+    assert e.value.code == dl.EXIT_USAGE
+
+
+def test_review_timeout_alias_is_normalized_per_layer(dl, repo, monkeypatch):
+    write_global(dl, 'review_timeout = 1800\n')
+    (repo / ".llm-loop.toml").write_text('claude_timeout = 2400\n')
+    cfg = dl.load_config()
+    assert cfg["review_timeout"] == cfg["claude_timeout"] == 2400  # репо важнее глобального
+
+    (repo / ".llm-loop.toml").write_text('claude_timeout = 2400\nreview_timeout = 1800\n')
+    cfg = dl.load_config()
+    assert cfg["review_timeout"] == cfg["claude_timeout"] == 1800  # на одном слое важнее review_timeout
+
+    monkeypatch.setenv("LLM_LOOP_CLAUDE_TIMEOUT", "3000")
+    cfg = dl.load_config()
+    assert cfg["review_timeout"] == cfg["claude_timeout"] == 3000  # окружение перекрывает файлы
+
+    monkeypatch.setenv("LLM_LOOP_REVIEW_TIMEOUT", "1500")
+    cfg = dl.load_config()
+    assert cfg["review_timeout"] == cfg["claude_timeout"] == 1500  # review важнее claude в env
+
+
+def test_review_timeout_defaults_and_apply(dl, repo):
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.REVIEW_TIMEOUT == dl.CLAUDE_TIMEOUT == 1200
+    (repo / ".llm-loop.toml").write_text('review_timeout = 77\n')
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.REVIEW_TIMEOUT == dl.CLAUDE_TIMEOUT == 77
+
+
+def test_reviewer_label_never_empty(dl, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "claude")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    assert dl.reviewer_label() == "claude-sonnet-5-5"
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    assert dl.reviewer_label() == "agy"
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "gemini-2.5-pro")
+    assert dl.reviewer_label() == "agy:gemini-2.5-pro"
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
+    monkeypatch.setattr(dl, "REVIEW_MODELS", ["agy", "tp/glm-5.3"])
+    assert dl.reviewer_label() == "agy ∥ tp/glm-5.3"
+
+
+def test_epic_transport_and_token_plan_restriction(dl, repo):
+    (repo / ".llm-loop.toml").write_text('epic_transport = "agy"\nreview_transport = "agy"\n')
+    cfg = dl.load_config()
+    assert cfg["epic_transport"] == "agy" and cfg["review_transport"] == "agy"
+    (repo / ".llm-loop.toml").write_text('epic_transport = "bogus"\n')
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == dl.EXIT_USAGE
+    for transport in ("opencode", "agy"):
+        (repo / ".llm-loop.toml").write_text(
+            f'epic_endpoint = "token-plan"\nepic_transport = "{transport}"\n')
+        with pytest.raises(SystemExit) as e:
+            dl.load_config()
+        assert e.value.code == dl.EXIT_USAGE
+
+
 def test_review_transport_and_model_validation(dl, repo):
     (repo / ".llm-loop.toml").write_text('review_transport = "bogus"\n')
     with pytest.raises(SystemExit) as e:
@@ -2336,6 +2673,9 @@ def test_review_transport_dual_requires_two_distinct_models(dl, repo):
         'review_transport = "dual"\nreview_models = ["tp/glm-5.3", "tp/glm-5.3"]\n',  # дубликаты
         'review_transport = "dual"\nreview_models = ["tp/glm-5.3", "glm-5.3"]\n',  # без провайдера
         'review_transport = "dual"\nreview_models = []\n',                        # пусто
+        'review_transport = "dual"\nreview_models = ["agy", "agy"]\n',            # одна и та же пара
+        'review_transport = "dual"\nreview_models = ["claude", "claude:claude-sonnet-5-5"]\n',
+        'review_transport = "dual"\nreview_models = ["bogus:x", "tp/glm-5.3"]\n',  # неизвестный префикс
     ]
     for toml in bad:
         (repo / ".llm-loop.toml").write_text(toml)
@@ -2352,6 +2692,18 @@ def test_review_transport_dual_valid_and_defaults_unchanged(dl, repo):
     assert dl.REVIEW_MODELS == ["kimi/k3.1-pro", "tp/glm-5.3"]
     assert dl.DEFAULTS["review_transport"] == "claude"  # умолчания не меняются
     assert dl.DEFAULTS["review_models"] == []
+
+
+@pytest.mark.parametrize("models", [
+    ["agy", "opencode:tp/glm-5.3"],
+    ["claude", "opencode:tp/glm-5.3"],
+    ["claude:opus", "agy:gemini-2.5-pro"],
+])
+def test_review_transport_dual_accepts_mixed_transports(dl, repo, models):
+    (repo / ".llm-loop.toml").write_text(
+        f'review_transport = "dual"\nreview_models = {json.dumps(models)}\n')
+    cfg = dl.load_config()
+    assert cfg["review_models"] == models
 
 
 def test_opencode_step_finish_cost_and_tokens(dl, repo, tmp_path, monkeypatch):
@@ -2481,7 +2833,7 @@ def test_review_dual_touched_protected_is_safety(dl, repo, tmp_path, monkeypatch
 def test_review_dual_side_commit_is_safety(dl, repo, tmp_path, monkeypatch):
     dual_setup(dl, monkeypatch)
     a = rev_event("ses_a", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
-    b = f"echo x >> {repo}/a.txt\ngit -C {repo} commit -qam 'ревьюер закоммитил'\n" + \
+    b = f"echo x >> {repo}/a.txt\n{REAL_GIT} -C {repo} commit -qam 'ревьюер закоммитил'\n" + \
         rev_event("ses_b", "ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE")
     dual_bin(tmp_path, monkeypatch, a, b)
     run_dir = repo / ".llm-loop" / "r"
@@ -2609,3 +2961,471 @@ fi
     assert dl.run(ns(rounds=1)) == dl.EXIT_PASS
     r = result_of(dl)
     assert r["session"] == "ses_impl" and r["opencode_cost_usd"] == 0 and "tokens" in r
+
+
+# ---------- review_transport=agy: Antigravity CLI ----------
+
+def fake_agy_bin(tmp_path, monkeypatch, code):
+    bindir = tmp_path / "agybin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    exe = bindir / "agy"
+    exe.write_text("#!/usr/bin/env python3\n" + code)
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+
+def agy_script(args_file, prompt_file, payload, resume_payload=None, touch=None, sleep=0):
+    """Python-тело fake agy: пишет argv и stdin, отдаёт JSON (или другой при --resume), может тронуть путь."""
+    resume = resume_payload if resume_payload is not None else payload
+    return (
+        "import json, sys, time\n"
+        f"open({str(args_file)!r}, 'a').write('\\n'.join(sys.argv[1:]) + '\\n---\\n')\n"
+        f"open({str(prompt_file)!r}, 'a').write(sys.stdin.read() + '\\n---\\n')\n"
+        f"data = {resume!r} if '--conversation' in sys.argv else {payload!r}\n"
+        + (f"open({str(touch)!r}, 'a').write('hacked\\n')\n" if touch else "")
+        + (f"time.sleep({sleep!r})\n" if sleep else "")
+        + "print(json.dumps({'event': 'result', 'result': data}))\n"
+    )
+
+
+def agy_payload(text, conversation="conv-1", usage=None, status="SUCCESS"):
+    return {"status": status, "conversation_id": conversation, "response": text,
+            "usage": usage if usage is not None else {"input_tokens": 100, "output_tokens": 20,
+                                                      "thinking_tokens": 5, "cache_read_tokens": 7}}
+
+
+AGY_OK = "ок\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: APPROVE"
+
+
+def test_reviewer_git_guard_rejects_write_and_external_diff(dl, tmp_path):
+    guard = dl.git_guard_dir()
+    assert guard is not None
+    git = guard / "git"
+    target = tmp_path / "pwned"
+    bad = [
+        ["diff", f"--output={target}", "HEAD"],
+        ["show", "--output", str(target), "HEAD"],
+        ["log", f"--output={target}"],
+        ["show", "--ext-diff", "HEAD"],
+        ["diff", "--textconv", "HEAD"],
+        ["diff", "--config=diff.external=sh", "HEAD"],
+        ["diff", "--no-index", "/etc/passwd", "/dev/null"],
+        ["rev-parse", "--git-dir=/etc"],
+        ["log", "--show-signature", "-1"],
+        ["remote", "set-url", "origin", "x"],
+        ["worktree", "add", str(tmp_path / "wt")],
+        ["branch", "new-branch"],
+        ["commit", "-m", "x"],
+    ]
+    for args in bad:
+        p = subprocess.run([str(git), *args], cwd=dl.ROOT, capture_output=True, text=True)
+        assert p.returncode != 0, args
+        assert not target.exists(), args
+    sh(dl.ROOT, "git", "remote", "add", "origin", "https://example.invalid/x")
+    allowed = [
+        ["status", "--short"],
+        ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+        ["rev-list", "--max-parents=0", "HEAD"],
+        ["remote", "get-url", "origin"],
+        ["worktree", "list", "--porcelain"],
+        ["branch", "--show-current"],
+        ["diff", "HEAD"],
+        ["--no-optional-locks", "status", "--short"],
+    ]
+    for args in allowed:
+        p = subprocess.run([str(git), *args], cwd=dl.ROOT, capture_output=True, text=True)
+        assert p.returncode == 0, (args, p.stderr)
+    other = tmp_path / "other-repo"
+    other.mkdir()
+    sh(other, "git", "init", "-q")
+    p = subprocess.run([str(git), "-C", str(other), "rev-parse", "--show-toplevel"],
+                       cwd=dl.ROOT, capture_output=True, text=True)
+    assert p.returncode == 0 and p.stdout.strip() == str(other)  # проверенные глобальные флаги не теряются
+
+
+def test_reviewer_git_guard_neutralizes_configured_helpers(dl, repo, tmp_path):
+    guard = dl.git_guard_dir()
+    git = guard / "git"
+    marker = tmp_path / "helper-ran"
+    helper = tmp_path / "helper.sh"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+    helper.chmod(0o755)
+    sh(repo, "git", "config", "diff.external", str(helper))
+    (repo / ".gitattributes").write_text("*.txt diff=evil\n")
+    sh(repo, "git", "config", "diff.evil.textconv", str(helper))
+    sh(repo, "git", "config", "core.pager", str(helper))
+    (repo / "a.txt").write_text("changed\n")
+    env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.external",
+           "GIT_CONFIG_VALUE_0": str(helper)}
+    p = subprocess.run([str(git), "diff", "HEAD"], cwd=dl.ROOT, capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stderr
+    assert not marker.exists()  # --no-ext-diff/--no-textconv и чистка GIT_CONFIG_* не дают выполнить helper
+    p = subprocess.run([str(git), "log", "-1"], cwd=dl.ROOT, capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    assert not marker.exists()  # pager не запускается
+    sh(repo, "git", "config", "gpg.program", str(helper))
+    sh(repo, "git", "config", "log.showSignature", "true")
+    subprocess.run([str(git), "log", "-1"], cwd=dl.ROOT, capture_output=True, text=True)
+    assert not marker.exists()  # gpg.program не вызывается: showSignature выключен, а --show-signature запрещён
+
+
+def test_reviewer_env_puts_git_guard_first(dl):
+    env = dl.reviewer_child_env()
+    assert env["PATH"].split(os.pathsep)[0] == str(dl.git_guard_dir())
+    assert dl.child_env()["PATH"] == os.environ["PATH"]  # исполнитель не получает обёртку
+
+
+def test_reviewer_permissions_deny_shell_composition(dl):
+    bash = dl.reviewer_config()["permission"]["bash"]
+    for pattern in dl.SHELL_METACHAR_PATTERNS:
+        assert bash[pattern] == "deny", pattern
+    redirect = "git show HEAD:payload > target"
+    matches = [action for pattern, action in bash.items() if fnmatch.fnmatchcase(redirect, pattern)]
+    assert matches[-1] == "deny"  # последнее совпавшее правило opencode
+    for command in (redirect, "git show HEAD:payload\nrm -rf /", "git show x; git show y > z"):
+        matches = [action for pattern, action in bash.items() if fnmatch.fnmatchcase(command, pattern)]
+        assert matches[-1] == "deny", command
+    deny = set(dl.REVIEWER_DENY.split(","))
+    for pattern in dl.SHELL_METACHAR_PATTERNS:
+        assert f"Bash({pattern})" in deny, pattern
+    agy_deny = dl.reviewer_agy_settings()["permissions"]["deny"]
+    # agy по умолчанию не regex: шаблон должен быть объявлен через `regex:` и проверяться как RE2.
+    rule = next(r for r in agy_deny if r.startswith("command(regex:"))
+    pattern = rule[len("command(regex:"):-1]
+    for command in (redirect, "git show HEAD:payload\nrm -rf /", "git show x; git show y > z",
+                    "git show HEAD:payload\r\ngit status"):
+        assert re.search(pattern, command), command
+    for allowed in ("git show HEAD:file", "git log --oneline -1", "git diff --stat"):
+        assert not re.search(pattern, allowed), allowed
+
+
+def test_review_agy_success_settings_stdin_and_usage(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, prompt_file = tmp_path / "args.txt", tmp_path / "prompt.txt"
+    fake_agy_bin(tmp_path, monkeypatch,
+                 agy_script(args_file, prompt_file, agy_payload(AGY_OK)))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert dl.claude("промпт", run_dir, "review-1").endswith("VERDICT: APPROVE")
+    lines = args_file.read_text().splitlines()
+    assert "--sandbox" in lines
+    assert lines[lines.index("--output-format") + 1] == "stream-json"  # diff не влезает в один argv
+    assert lines[lines.index("--input-format") + 1] == "stream-json"
+    assert "--model" not in lines  # пустая модель agy — модель клиента по умолчанию
+    assert "--add-dir" not in lines  # иначе agy уводит workspace из репозитория
+    settings = json.loads(lines[lines.index("--settings") + 1])
+    assert settings["allowNonWorkspaceAccess"] is True  # diff из каталога журнала читается без сдвига workspace
+    assert "write_file(*)" in settings["permissions"]["deny"]
+    assert "unsandboxed(*)" in settings["permissions"]["deny"]
+    assert "read_file(*)" in settings["permissions"]["allow"]
+    assert "command(git diff)" in settings["permissions"]["allow"]
+    assert any(r.startswith("command(regex:") for r in settings["permissions"]["deny"])
+    message = json.loads(prompt_file.read_text().split("\n---\n")[0])
+    assert message["event"] == "user" and message["message"]["content"].startswith("промпт")
+    assert (run_dir / "review-1.raw.json").exists()
+    assert dl.RUN["review_tokens"] == {"input": 100, "output": 20, "reasoning": 5,
+                                       "cache_read": 7, "cache_write": 0}
+    assert dl.RUN["executor_tokens"]["input"] == 0
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-pro", ""])
+def test_review_agy_model_flag_only_when_set(dl, repo, tmp_path, monkeypatch, model):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", model)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, prompt_file = tmp_path / "args.txt", tmp_path / "prompt.txt"
+    fake_agy_bin(tmp_path, monkeypatch, agy_script(args_file, prompt_file, agy_payload(AGY_OK)))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    dl.claude("промпт", run_dir, "review-1")
+    lines = args_file.read_text().splitlines()
+    if model:
+        assert lines[lines.index("--model") + 1] == model
+    else:
+        assert "--model" not in lines
+
+
+def test_review_agy_format_nudge_resumes_same_conversation(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, prompt_file = tmp_path / "args.txt", tmp_path / "prompt.txt"
+    fake_agy_bin(tmp_path, monkeypatch, agy_script(
+        args_file, prompt_file, agy_payload("ревью без итоговых строк"),
+        resume_payload=agy_payload(AGY_OK, conversation="conv-1")))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    text = dl.claude("промпт", run_dir, "review-1")
+    assert "ревью без итоговых строк" in text and text.endswith("VERDICT: APPROVE")
+    assert "--conversation" in args_file.read_text() and "conv-1" in args_file.read_text()
+    assert (run_dir / "review-1-fmt.raw.json").exists()
+
+
+def test_review_agy_incomplete_without_conversation_is_infra_with_raw(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, prompt_file = tmp_path / "args.txt", tmp_path / "prompt.txt"
+    fake_agy_bin(tmp_path, monkeypatch, agy_script(
+        args_file, prompt_file, agy_payload("ревью без итоговых строк", conversation="")))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("промпт", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_INFRA and "conversation_id" in e.value.reason
+    assert (run_dir / "review-1.raw.json").exists()
+    assert "---" in args_file.read_text() and args_file.read_text().count("---") == 1  # догона не было
+
+
+def test_review_agy_incomplete_without_conversation_guard_overrides_to_safety(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    protected = repo / ".claude" / "settings.local.json"
+    args_file, prompt_file = tmp_path / "args.txt", tmp_path / "prompt.txt"
+    fake_agy_bin(tmp_path, monkeypatch, agy_script(
+        args_file, prompt_file, agy_payload("ревью без итоговых строк", conversation=""), touch=protected))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("промпт", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_SAFETY
+    assert (run_dir / "review-1.raw.json").exists()
+
+
+def test_review_agy_honest_partial_gets_no_nudge(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, prompt_file = tmp_path / "args.txt", tmp_path / "prompt.txt"
+    fake_agy_bin(tmp_path, monkeypatch, agy_script(
+        args_file, prompt_file, agy_payload("ок\nCOVERAGE: partial — не прочитал X\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED")))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert "partial" in dl.claude("промпт", run_dir, "review-1")
+    assert not (run_dir / "review-1-fmt.raw.json").exists()
+
+
+def test_review_agy_validation_does_not_require_coverage(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, prompt_file = tmp_path / "args.txt", tmp_path / "prompt.txt"
+    fake_agy_bin(tmp_path, monkeypatch, agy_script(
+        args_file, prompt_file, agy_payload("закрыто\nOPEN_FINDINGS: none\nVERDICT: PASS")))
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert dl.claude("валидация", run_dir, "validate-1").endswith("VERDICT: PASS")
+    assert args_file.read_text().count("---") == 1  # у валидации нет COVERAGE — догон не нужен
+    assert not (run_dir / "validate-1-fmt.raw.json").exists()
+
+
+@pytest.mark.parametrize("mode", ["timeout", "error"])
+def test_review_agy_timeout_and_error_are_infra(dl, repo, tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, prompt_file = tmp_path / "args.txt", tmp_path / "prompt.txt"
+    if mode == "timeout":
+        monkeypatch.setattr(dl, "REVIEW_TIMEOUT", 0.5)
+        fake_agy_bin(tmp_path, monkeypatch, agy_script(args_file, prompt_file, agy_payload(AGY_OK), sleep=5))
+    else:
+        fake_agy_bin(tmp_path, monkeypatch,
+                     "import json, sys\nprint(json.dumps({'status': 'ERROR', 'response': 'boom'}))\n"
+                     "sys.exit(3)\n")
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("промпт", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_INFRA
+
+
+def test_review_agy_timeout_keeps_partial_raw(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "REVIEW_TIMEOUT", 0.5)
+    fake_agy_bin(tmp_path, monkeypatch,
+                 "import sys, time\nsys.stdout.write('{\"status\": \"PARTIAL\"')\nsys.stdout.flush()\ntime.sleep(5)\n")
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("промпт", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_INFRA
+    raw = run_dir / "review-1.raw.json"
+    assert raw.exists() and "PARTIAL" in raw.read_text()
+
+
+def test_review_claude_touched_protected_is_safety(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "claude")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    bindir = tmp_path / "claudebin"
+    bindir.mkdir()
+    exe = bindir / "claude"
+    exe.write_text("#!/bin/sh\ncat >/dev/null\n"
+                   f"echo hacked >> {repo}/.claude/settings.local.json\n"
+                   "printf '{\"result\": \"ок\", \"total_cost_usd\": 0}'\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("ревью", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_review_claude_usage_goes_to_review_tokens(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "claude")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    bindir = tmp_path / "claudebin"
+    bindir.mkdir()
+    exe = bindir / "claude"
+    payload = {"result": AGY_OK, "total_cost_usd": 0.25,
+               "usage": {"input_tokens": 30, "output_tokens": 9,
+                         "cache_read_input_tokens": 4, "cache_creation_input_tokens": 2}}
+    exe.write_text("#!/bin/sh\ncat >/dev/null\nprintf '%s' " + json.dumps(json.dumps(payload)) + "\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert dl.claude("ревью", run_dir, "review-1").endswith("VERDICT: APPROVE")
+    assert dl.RUN["cost_usd"] == 0.25
+    assert dl.RUN["review_tokens"] == {"input": 30, "output": 9, "reasoning": 0,
+                                       "cache_read": 4, "cache_write": 2}
+    assert dl.RUN["executor_tokens"]["output"] == 0
+
+
+def test_review_claude_side_sets_sink_mark_and_turn_timeout(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "claude")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    bindir = tmp_path / "claudebin"
+    bindir.mkdir()
+    exe = bindir / "claude"
+    mark_file = tmp_path / "mark"
+    exe.write_text("#!/bin/sh\ncat >/dev/null\n"
+                   f"printf '%s' \"$LLM_LOOP_TURN\" > {mark_file}\n"
+                   "sleep 30\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    monkeypatch.setattr(dl, "REVIEW_TIMEOUT", 0.5)
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    sink = dl.metric_sink()
+    with pytest.raises(dl.Stop) as e:
+        dl.review_claude("ревью", run_dir, "review-1-a", sink=sink)
+    assert e.value.code == dl.EXIT_INFRA and "review_timeout" in e.value.reason
+    assert sink["mark"] and mark_file.read_text() == sink["mark"]  # прерывание сможет погасить группу по метке
+
+
+# ---------- смешанный dual: разные транспорты в паре ----------
+
+def dual_mixed_setup(dl, monkeypatch, models):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
+    monkeypatch.setattr(dl, "REVIEW_MODELS", models)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+
+
+def test_review_dual_mixed_agy_and_opencode(dl, repo, tmp_path, monkeypatch):
+    dual_mixed_setup(dl, monkeypatch, ["agy", "opencode:tp/model-b"])
+    agy_args = tmp_path / "agy-args.txt"
+    fake_agy_bin(tmp_path / "agy", monkeypatch, agy_script(
+        agy_args, tmp_path / "agy-prompt.txt", agy_payload(AGY_OK)))
+    fake_opencode_bin(tmp_path / "oc", monkeypatch, f'''
+echo '{{"sessionID":"ses_b","part":{{"type":"text","messageID":"m","text":"**F1 (major) — src/x.rs:10**: проблема\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: CHANGES_REQUESTED"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    merged = dl.claude("ревью", run_dir, "review-1")
+    assert dl.last_verdict(merged) == "CHANGES_REQUESTED"
+    assert [(s["transport"], s["model"]) for s in dl.RUN["review_sides"]] == [
+        ("agy", ""), ("opencode", "tp/model-b")]
+    assert (run_dir / "review-1-a.md").exists() and (run_dir / "review-1-b.md").exists()
+    assert dl.RUN["review_tokens"]["input"] == 100  # usage стороны agy
+
+
+def test_review_dual_mixed_claude_and_opencode(dl, repo, tmp_path, monkeypatch):
+    dual_mixed_setup(dl, monkeypatch, ["claude", "opencode:tp/model-b"])
+    bindir = tmp_path / "claudebin"
+    bindir.mkdir()
+    exe = bindir / "claude"
+    payload = {"result": AGY_OK, "total_cost_usd": 0.4,
+               "usage": {"input_tokens": 11, "output_tokens": 3}}
+    exe.write_text("#!/bin/sh\ncat >/dev/null\nprintf '%s' " + json.dumps(json.dumps(payload)) + "\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+    fake_opencode_bin(tmp_path / "oc", monkeypatch, f'''
+echo '{{"sessionID":"ses_b","part":{{"type":"step-finish","cost":0,"tokens":{{"input":20,"output":2}}}}}}'
+echo '{{"sessionID":"ses_b","part":{{"type":"text","messageID":"m","text":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    assert dl.last_verdict(dl.claude("ревью", run_dir, "review-1")) == "APPROVE"
+    assert [(s["transport"], s["model"]) for s in dl.RUN["review_sides"]] == [
+        ("claude", "claude-sonnet-5-5"), ("opencode", "tp/model-b")]
+    assert dl.RUN["cost_usd"] == 0.4 and dl.RUN["opencode_cost_usd"] == 0
+    assert dl.RUN["review_tokens"]["input"] == 31 and dl.RUN["review_tokens"]["output"] == 5
+
+
+def test_review_dual_mixed_validation(dl, repo, tmp_path, monkeypatch):
+    dual_mixed_setup(dl, monkeypatch, ["agy", "opencode:tp/model-b"])
+    fake_agy_bin(tmp_path / "agy", monkeypatch, agy_script(
+        tmp_path / "agy-args.txt", tmp_path / "agy-prompt.txt",
+        agy_payload("закрыто\nOPEN_FINDINGS: none\nVERDICT: PASS")))
+    fake_opencode_bin(tmp_path / "oc", monkeypatch, f'''
+echo '{{"sessionID":"ses_b","part":{{"type":"text","messageID":"m","text":"F1 не закрыт\\nOPEN_FINDINGS: F1\\nVERDICT: FAIL"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    merged = dl.claude("валидация", run_dir, "validate-1")
+    assert dl.last_verdict(merged) == "FAIL" and dl.parse_ids(merged, "OPEN_FINDINGS") == ["F1"]
+
+
+def test_review_dual_agy_side_failure_is_infra_with_side_name(dl, repo, tmp_path, monkeypatch):
+    dual_mixed_setup(dl, monkeypatch, ["agy", "opencode:tp/model-b"])
+    fake_agy_bin(tmp_path / "agy", monkeypatch, "import sys\nsys.exit(4)\n")
+    fake_opencode_bin(tmp_path / "oc", monkeypatch, f'''
+echo '{{"sessionID":"ses_b","part":{{"type":"text","messageID":"m","text":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.claude("ревью", run_dir, "review-1")
+    assert e.value.code == dl.EXIT_INFRA and "сторона A" in e.value.reason
+
+
+# ---------- раздельный учёт токенов исполнителя и ревьюера ----------
+
+def test_result_and_ledger_split_executor_and_review_tokens(dl, repo, tmp_path, monkeypatch, capsys):
+    reviewer_setup(dl, monkeypatch)
+    fb = tmp_path.parent / f"{tmp_path.name}-split"
+    fb.mkdir()
+    fake_opencode_bin(fb, monkeypatch, f'''
+if echo "$@" | grep -q "tp/glm-5.3"; then
+  echo '{{"sessionID":"ses_rev","part":{{"type":"step-finish","cost":0,"tokens":{{"input":40,"output":4}}}}}}'
+  echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"r","text":"{REVIEW_OK}"}}}}'
+else
+  echo '{{"sessionID":"ses_impl","part":{{"type":"step-finish","cost":0,"tokens":{{"input":100,"output":10}}}}}}'
+  echo b >> {repo}/a.txt
+  echo '{{"sessionID":"ses_impl","part":{{"type":"text","messageID":"i","text":"готово"}}}}'
+fi
+''')
+    assert dl.run(ns(rounds=1)) == dl.EXIT_PASS
+    r = result_of(dl)
+    assert r["executor_tokens"]["input"] == 100 and r["executor_tokens"]["output"] == 10
+    assert r["review_tokens"]["input"] == 40 and r["review_tokens"]["output"] == 4
+    assert r["tokens"]["input"] == 140 and r["tokens"]["output"] == 14  # сумма ролей
+    row = json.loads((dl.RUNS / "ledger.jsonl").read_text())
+    assert row["executor_tokens"]["output"] == 10 and row["review_tokens"]["output"] == 4
+    with open(dl.RUNS / "ledger.jsonl", "a") as f:  # старая строка без раздельных полей
+        f.write(json.dumps({"ts": "2026-01-01T00:00:00", "status": "PASS", "tokens": {"output": 7}}) + "\n")
+    dl.spent(types.SimpleNamespace(since=None))
+    out = capsys.readouterr().out
+    assert "токены output: 21 — исполнитель 10, ревьюер 4, до разделения 7" in out
+    dl.stats(types.SimpleNamespace(since=None))
+    out = capsys.readouterr().out
+    assert "токены output: 21 — исполнитель 10, ревьюер 4, до разделения 7" in out

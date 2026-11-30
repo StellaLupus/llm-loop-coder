@@ -1,6 +1,6 @@
 ---
 name: llm-loop
-description: Отправить одну задачу в opencode, прогнать результат через независимое ревью Claude, вернуть ревью в opencode (receiving-code-review) и провалидировать. Используй, когда пользователь просит сделать задачу через конвейер opencode+claude, llm-loop или «через ревью другой моделью». Для нескольких пунктов подряд с коммитами и PR — skill llm-loop-epic.
+description: Отправить одну задачу в opencode, прогнать результат через независимое ревью (Claude, OpenCode или Antigravity CLI), вернуть ревью в opencode (receiving-code-review) и провалидировать. Используй, когда пользователь просит сделать задачу через конвейер opencode+claude, llm-loop или «через ревью другой моделью». Для нескольких пунктов подряд с коммитами и PR — skill llm-loop-epic.
 ---
 
 # llm-loop
@@ -36,7 +36,7 @@ description: Отправить одну задачу в opencode, прогна�
    Логи запуска пиши вне репозитория (в scratchpad), иначе они попадут в diff ревью.
 3. Не поллить. По завершении прочитай `result.json` из каталога запуска (путь печатает сам запуск; журнал — `llm-loop home`) (статус, причина, открытые
    находки, ответы исполнителя, `leftover_findings`) и при необходимости `review-*.md` / `validate-*.md`.
-   Коды: 0 PASS, 1 не закрыто, 2 сбой opencode/claude или таймаут, 3 нарушение безопасности,
+   Коды: 0 PASS, 1 не закрыто, 2 сбой opencode/claude/agy или таймаут, 3 нарушение безопасности,
    64 неверные аргументы или конфиг.
 4. Отчёт пользователю: вердикт, что нашёл ревьюер, что исполнитель исправил и что отклонил, состояние
    проверок. Текст находок, оставшихся после PASS, — `llm-loop leftovers <каталог запуска>`.
@@ -55,19 +55,26 @@ description: Отправить одну задачу в opencode, прогна�
 - Ревьюер видит только чтение и `git diff/log/show/status` и не наследует разрешения проекта.
   Транспорт — `claude -p` (`review_transport = "claude"`), opencode с read-only конфигом
   (`review_transport = "opencode"`, `review_model = провайдер/модель`, например `alibaba-token-plan/glm-5.3` —
-  другое семейство, чем исполнитель) или парное ревью (`review_transport = "dual"`,
-  `review_models = [модель1, модель2]` другого семейства, чем исполнитель): два независимых ревьюера
-  параллельно, вердикт по OR, покрытие худшее, находки сквозняком с пометкой «подтверждено двумя»;
-  валидация PASS = оба PASS. Отказ стороны — INFRA с именем стороны, без тихой деградации до одного
-  ревьюера. Исполнитель получает merged-ревью (`review-1.md`); стороны — `review-1-a/b.md`,
+  другое семейство, чем исполнитель), Antigravity CLI в песочнице (`review_transport = "agy"`,
+  `review_model` пусто — модель клиента) или парное ревью (`review_transport = "dual"`,
+  `review_models = [спецификация1, спецификация2]` другого семейства, чем исполнитель; спецификации
+  `claude[:модель]`, `agy[:модель]`, `opencode:провайдер/модель` или голый `провайдер/модель`): два
+  независимых ревьюера параллельно, вердикт по OR, покрытие худшее, находки сквозняком с пометкой
+  «подтверждено двумя»; валидация PASS = оба PASS. Отказ стороны — INFRA с именем стороны, без тихой
+  деградации до одного ревьюера. Исполнитель получает merged-ревью (`review-1.md`); стороны — `review-1-a/b.md`,
   `review_sides` в result.json.
-- Защищённые пути (`.env*`, `.claude`, `.git/hooks`, `.git/info`, `opencode.json`, `.opencode`, `.llm-loop.toml`, сам инструмент, глобальные настройки
-  Claude и opencode) сверяются по sha256 до и после хода исполнителя; нарушение — код 3.
+- **Песочница `agy`.** В сессии Antigravity терминальная песочница монтирует домашние каталоги read-only
+  (`EROFS`) и режет сеть. Запускай `llm-loop`, `git commit/push` и `gh pr` вне песочницы (`BypassSandbox: true`
+  или правило `unsandboxed(llm-loop)`); чтение `git status/diff/log` можно оставить в песочнице.
+- Защищённые пути (`.env*`, `.claude`, `.agents`, `.git/hooks`, `.git/info`, `opencode.json`, `.opencode`, `.llm-loop.toml`, сам инструмент, глобальные настройки
+  и skills всех трёх клиентов) сверяются по sha256 до и после хода исполнителя; нарушение — код 3.
   Отслеживаемые git шаблоны под этими glob-путями (`.env.example`, `*.sample`, `*.template`, `*.dist`) не защищены:
   их правка видна в diff и проходит ревью, `--unlock` для них не нужен. Защищены `.env` и не-шаблонные `.env.*`
   (`.env.local`, `.env.production`), а также шаблон, которого нет в git (перед запуском хватит `git add`).
-  Если вы сами во время запуска одобрили разрешение в Claude Code (оно пишется в `.claude/settings.local.json`),
-  запуск остановится с кодом 3 — перезапустите. По той же причине во время запуска не ставь таймеры и не
-  создавай worktree (`ScheduleWakeup`, cron, `EnterWorktree` пишут в `.claude` и `.git/info`).
+  Если вы сами во время запуска одобрили разрешение в клиенте (Claude Code пишет его в `.claude/settings.local.json`,
+  `agy` — в свои настройки), запуск остановится с кодом 3 — перезапустите. По той же причине во время запуска
+  не ставь таймеры и не создавай worktree (`ScheduleWakeup`, cron, `EnterWorktree` пишут в защищённые `.claude`
+  и `.git/info`).
 - Настройки: `.llm-loop.toml` и переменные `LLM_LOOP_<КЛЮЧ>` (`CHECK_CMD`, `IMPL_MODEL`, `ESCALATE_MODEL`,
-  `REVIEW_MODEL`, `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …). Полный список — в `llm-loop --help` и README.
+  `REVIEW_MODEL`, `REVIEW_TRANSPORT`, `REVIEW_TIMEOUT`/`CLAUDE_TIMEOUT`, `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …).
+  Полный список — в `llm-loop --help` и README.
