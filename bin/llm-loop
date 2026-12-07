@@ -95,8 +95,8 @@ DEFAULTS = {
     # следующий запуск прошёл за 6 мин (машина стояла в ожидании диска). 0 — таймаут сразу INFRA.
     "check_timeout_retries": 1,
     "check_fix_turns": 2,                           # ходов исполнителя на красные проверки (без вызова Claude)
-    # Гейт не гоняет проверки, если ровно это дерево уже прошло те же проверки в прошлом запуске (обычно —
-    # в только что закоммиченном пункте). false — проверки в гейте всегда заново.
+    # Не гонять проверки повторно, если ровно это дерево уже прошло ту же команду проверок в прошлом запуске
+    # (гейт, --skip-impl, --continue или повторный прогон). false — проверки всегда запускаются заново.
     "reuse_green_checks": True,
     # llm-loop epic: порог автосжатия контекста сессии оркестратора (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k–1M;
     # пусто — не задавать) и её модель (пусто — модель claude по умолчанию).
@@ -803,10 +803,10 @@ def fresh_run():
             "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False,
             "background": [], "started": time.monotonic(), "timings": {}, "check_fixes": 0, "retries": 0,
             "diff_bytes": 0, "executor": {"shell_s": 0.0, "full_checks": 0, "full_checks_s": 0.0},
-            # Дерево и лог последнего прогона проверок, если он зелёный (после красного — None): по ним гейт
-            # находит, что это дерево уже проверено (tree в result.json — то, что смотрел ревьюер).
+            # Дерево и лог последнего прогона проверок, если он зелёный (после красного — None): по ним следующий
+            # запуск находит, что это дерево уже проверено (tree в result.json — то, что смотрел ревьюер).
             "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": [],
-            "checks_load": [], "impl_models": [], "check_timeouts": 0}
+            "checks_load": [], "impl_models": [], "impl_tree": None, "check_timeouts": 0}
 
 
 def metric_sink():
@@ -1413,6 +1413,8 @@ def turn(prompt, out_dir, tag, model, session=None, title=None):
             # фоновую команду: её текст — не отчёт («дождусь make test…»). Один дополнительный ход в той же сессии.
             log(f"  opencode: ход {tag} закончился с командами в фоне, прошу довести в переднем плане")
             sid, text, _ = attempt(BACKGROUND_NUDGE, f"{tag}-bg", sid)
+        if sid:
+            RUN["session"] = sid
         return sid, text
     finally:
         check_guards(head, before, out_dir)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
@@ -1840,6 +1842,7 @@ def green_checks(args, base, out_dir, tag, session, model):
     # и правила бы чужую работу до всякого ревью.
     for k in range(CHECK_FIX_TURNS if session and not args.review_only else 0, -1, -1):
         before = snapshot_tree()
+        RUN.update(checks_rc=None, checks_tree=None, checks_log=None, checks_reused_from=None)
         rc, tail = checks(out_dir, name)
         if rc == 0:
             # Зелёные проверки не должны менять дерево: иначе ревью и коммит получат не то, что проверено.
@@ -1857,13 +1860,15 @@ def green_checks(args, base, out_dir, tag, session, model):
         session, text = turn(prompt, out_dir, name, model, session=session, title="llm-loop: проверки")
         notes.append(write(out_dir, f"{name}.md", text))
         check_scope(base, args)
+        if tag == "checks-0":
+            RUN["impl_tree"] = snapshot_tree()
     return rc, tail, session, notes
 
 
 def green_run_for(tree):
     """Последний запуск, в котором это же дерево прошло те же проверки: (каталог, result.json) или None.
-    Гейт идёт сразу после коммита пункта, и его дерево — то, что пункт уже проверил: на tasklerq 22 гейта
-    из 22 гоняли проверки повторно (90 минут), а нестабильный тест в таком повторе стоил вопроса человеку."""
+    Используется при reuse_green_checks в любом запуске (гейт, --skip-impl, --continue, повторный прогон):
+    на tasklerq 22 гейта из 22 гоняли проверки повторно (90 минут), а нестабильный тест стоил вопроса человеку."""
     for res in sorted(RUNS.glob("*/result.json"), reverse=True):
         try:
             r = json.loads(res.read_text())
@@ -1876,8 +1881,8 @@ def green_run_for(tree):
 
 
 def reuse_checks(out_dir, src_dir, src):
-    """Проверки гейта по прошлому запуску: его лог — в checks-0.log с пометкой, откуда он. Если тот запуск
-    сам взял проверки у другого, ссылаемся на первоисточник, а лог (уже с пометкой) копируем как есть."""
+    """Первые проверки (checks-0) по прошлому запуску: его лог — в checks-0.log с пометкой, откуда он. Если тот
+    запуск сам взял проверки у другого, ссылаемся на первоисточник, а лог (уже с пометкой) копируем как есть."""
     text = (src_dir / src["checks_log"]).read_text()
     origin = src.get("checks_reused_from") or src_dir.name
     log(f"проверки не запускаю: дерево {src['checks_tree'][:12]} уже прошло их в {origin}")
@@ -1928,7 +1933,7 @@ def finish(out_dir, task, code, reason):
         "diff_bytes": RUN["diff_bytes"], "out_of_scope": RUN["out_of_scope"],
         "check_cmd": CHECK_CMD, "checks_tree": RUN["checks_tree"], "checks_log": RUN["checks_log"],
         "checks_reused_from": RUN["checks_reused_from"], "checks_load": RUN["checks_load"],
-        "impl_models": RUN["impl_models"], "check_timeouts": RUN["check_timeouts"],
+        "impl_models": RUN["impl_models"], "impl_tree": RUN["impl_tree"], "check_timeouts": RUN["check_timeouts"],
         "worktree": str(ROOT) if ROOT != MAIN_ROOT else None,
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
@@ -2102,6 +2107,20 @@ def restore_session(prev_dir, prev):
     return found[-1] if found else prev.get("session")
 
 
+def can_skip_impl_on_continue(prev_dir, prev, args, cur_tree):
+    """Можно ли пропустить повторный ход impl при --continue: дерево, сессия и отчёт целы."""
+    if prev is None or prev_dir is None or args.note:
+        return False
+    if prev.get("status") != "INFRA" or prev.get("rounds", 0) != 0:
+        return False
+    if not prev.get("session") or not (prev_dir / "impl.md").is_file():
+        return False
+    if any(not f.name.startswith(("review-", "validate-")) for f in prev_dir.glob("*.session.json")):
+        return False
+    expected_tree = prev.get("impl_tree") or prev.get("checks_tree")
+    return bool(expected_tree) and cur_tree == expected_tree
+
+
 def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     """prev_dir/prev — прежний запуск: продолжаемый (--continue) или прошлый гейт (--after)."""
     cont = prev if args.cont else None
@@ -2130,21 +2149,43 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
 
     global EXECUTOR_CONFIG
     EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN, args.unlock)
+
+    def fixed(notes):  # ревьюеру и валидатору — что исполнитель менял уже после своего отчёта
+        return "".join(f"\n\nИсправление красных проверок, ход {i}:\n{n}" for i, n in enumerate(notes, 1))
+
     if not args.skip_impl:
-        prompt_task = task
-        if cont:
-            session = restore_session(prev_dir, prev)
-            prompt_task = CONTINUE_HEAD.format(why=f"{prev['status']} — {prev['reason']}") + task
-            log(f"продолжение запуска {prev_dir.name}" + (f" в сессии {session}" if session else " в новой сессии"))
-        log(f"реализация в opencode ({IMPL_MODEL})")
-        rules = "".join(f"- {r}\n" for r in IMPL_RULES)
-        session, report = turn(IMPL_PROMPT.format(task=prompt_task, rules=rules, limits=limits_text(args),
-                                                  check_cmd=CHECK_CMD),
-                               out_dir, "impl", IMPL_MODEL, session=session,
-                               title="llm-loop: " + task.strip().splitlines()[0][:60])
-        write(out_dir, "impl.md", report)
-        log(f"сессия opencode: {session}")
-        check_scope(base, args)
+        cur_tree = snapshot_tree() if cont else None
+        if cont and can_skip_impl_on_continue(prev_dir, cont, args, cur_tree):
+            session = cont["session"]
+            RUN["session"] = session
+            RUN["impl_tree"] = cur_tree
+            RUN["impl_models"] = list(cont.get("impl_models") or [])
+            prev_fixes = sorted(
+                ((p, m) for p in prev_dir.iterdir()
+                 if p.is_file() and (m := re.fullmatch(r"(?:prev-)*checks-0-fix(\d+)\.md", p.name))),
+                key=lambda item: (-item[0].name.count("prev-"), int(item[1].group(1))),
+            )
+            prev_notes = [write(out_dir, f"prev-{p.name}", p.read_text()) for p, _ in prev_fixes]
+            report = write(out_dir, "impl.md", (prev_dir / "impl.md").read_text()) + fixed(prev_notes)
+            log(f"продолжение запуска {prev_dir.name}: дерево не менялось, пропускаю повторный ход impl "
+                f"(сессия {session})")
+            check_scope(base, args)
+        else:
+            prompt_task = task
+            if cont:
+                session = restore_session(prev_dir, prev)
+                prompt_task = CONTINUE_HEAD.format(why=f"{prev['status']} — {prev['reason']}") + task
+                log(f"продолжение запуска {prev_dir.name}" + (f" в сессии {session}" if session else " в новой сессии"))
+            log(f"реализация в opencode ({IMPL_MODEL})")
+            rules = "".join(f"- {r}\n" for r in IMPL_RULES)
+            session, report = turn(IMPL_PROMPT.format(task=prompt_task, rules=rules, limits=limits_text(args),
+                                                      check_cmd=CHECK_CMD),
+                                   out_dir, "impl", IMPL_MODEL, session=session,
+                                   title="llm-loop: " + task.strip().splitlines()[0][:60])
+            write(out_dir, "impl.md", report)
+            log(f"сессия opencode: {session}")
+            check_scope(base, args)
+            RUN["impl_tree"] = snapshot_tree()
 
     def diff(tag):
         cur = snapshot_tree()
@@ -2157,9 +2198,6 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         (out_dir / f"{tag}.patch").write_text(patch)
         return out_dir / f"{tag}.patch"
 
-    def fixed(notes):  # ревьюеру и валидатору — что исполнитель менял уже после своего отчёта
-        return "".join(f"\n\nИсправление красных проверок, ход {i}:\n{n}" for i, n in enumerate(notes, 1))
-
     if args.skip_impl and not args.review_only:  # правки уже в дереве: область — до проверок и ревью, как после хода
         check_scope(base, args)
     if not changed_files(base, snapshot_tree()):  # до проверок: пустой diff не стоит их минут
@@ -2167,7 +2205,8 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     if args.after and not changed_files(prev["tree"], snapshot_tree()):
         raise Stop(EXIT_OPEN, f"после гейта {prev_dir.name} дерево не менялось: повторять нечего")
     # Проверки — до ревью. Красные исполнитель чинит в своей сессии; в гейте и при --skip-impl её нет.
-    reused = green_run_for(snapshot_tree()) if args.review_only and REUSE_GREEN_CHECKS else None
+    # Если ровно это дерево уже прошло CHECK_CMD в прошлом запуске, повторять checks-0 не нужно.
+    reused = green_run_for(snapshot_tree()) if REUSE_GREEN_CHECKS else None
     if reused:
         (rc, tail), notes = reuse_checks(out_dir, *reused), []
     else:
@@ -2247,6 +2286,10 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
 
         rc, tail, session, notes = green_checks(args, base, out_dir, f"checks-{rnd}", session, model)
         report += fixed(notes)
+        if rc != 0:
+            RUN["open_findings"] = [f"проверки красные (раунд {rnd})"]
+            raise Stop(EXIT_OPEN, f"проверки красные (код {rc}) после раунда {rnd} и ходов исправления: {len(notes)}; "
+                                  f"валидация не запускалась, см. checks-{rnd}*.log; нужен человек")
         log(f"валидация ({reviewer_label()})")
         val = write(out_dir, f"validate-{rnd}.md", claude(
             VALIDATE_PROMPT.format(review=review, report=report, diff=diff(f"diff-{rnd}"), check_cmd=CHECK_CMD,
@@ -2455,7 +2498,7 @@ def stats(args):
               f"в {sum(1 for e in ex if e.get('full_checks'))} запусках")
         print(f"ходов исправления красных проверок: {sum(r.get('check_fixes', 0) for r in timed_rows)}, "
               f"повторов после сбоя связи: {sum(r.get('retries', 0) for r in timed_rows)}, "
-              f"гейтов без повтора проверок: {sum(1 for r in timed_rows if r.get('checks_reused_from'))}")
+              f"запусков без повтора проверок: {sum(1 for r in timed_rows if r.get('checks_reused_from'))}")
         loads = [x for r in timed_rows for x in r.get("checks_load") or []]
         if loads:
             slow = [x for x in loads if x.get("memory_stall_s", 0) + x.get("io_stall_s", 0) > 0.2 * x["s"]]

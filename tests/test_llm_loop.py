@@ -1942,6 +1942,390 @@ def test_gate_reuse_chain_points_to_origin(dl, repo, monkeypatch):
     assert log.count("# llm-loop: проверки не запускались") == 1 and origin in log
 
 
+def seq_stamps(dl, monkeypatch):
+    """Разводит каталоги запусков по возрастающим секундам без ожидания time.sleep(1.1)."""
+    n = iter(range(1, 100))
+    real = dl.time.strftime
+    monkeypatch.setattr(dl.time, "strftime",
+                        lambda fmt, *a: f"20261207-0000{next(n):02d}" if fmt == "%Y%m%d-%H%M%S" else real(fmt, *a))
+
+
+def test_skip_impl_reuses_green_checks(dl, repo, monkeypatch, capsys):
+    seq_stamps(dl, monkeypatch)
+    code, item = pass_run(dl, repo, monkeypatch)
+    assert code == dl.EXIT_PASS
+    monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("проверки не должны запускаться"))
+    assert dl.run(ns(skip_impl=True, base="HEAD")) == dl.EXIT_PASS
+    r = result_of(dl)
+    origin = Path(item["run_dir"]).name
+    assert r["review_only"] is False and r["checks_rc"] == 0 and r["checks_reused_from"] == origin
+    assert "checks" not in r["timings"]
+    log = (Path(r["run_dir"]) / "checks-0.log").read_text()
+    assert log.startswith("# llm-loop: проверки не запускались") and origin in log
+    dl.stats(types.SimpleNamespace(since=None))
+    out = capsys.readouterr().out
+    assert "запусков без повтора проверок: 1" in out and "гейтов без повтора проверок" not in out
+
+
+def test_non_gate_reruns_checks_when_tree_changes_or_reuse_disabled(dl, repo, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    seen = []
+    real_checks = dl.checks
+
+    def spy_checks(out_dir, tag):
+        seen.append(tag)
+        return real_checks(out_dir, tag)
+
+    monkeypatch.setattr(dl, "checks", spy_checks)
+    stub(dl, monkeypatch, edit_a(repo, "b\n"), lambda tag: APPROVE)
+    assert dl.run(ns()) == dl.EXIT_PASS
+    assert seen == ["checks-0"]
+
+    (repo / "a.txt").write_text("c\n")  # дерево изменилось — проверки запускаются заново
+    assert dl.run(ns(skip_impl=True, base="HEAD")) == dl.EXIT_PASS
+    r1 = result_of(dl)
+    assert seen == ["checks-0", "checks-0"] and r1["checks_reused_from"] is None and "checks" in r1["timings"]
+
+    monkeypatch.setattr(dl, "REUSE_GREEN_CHECKS", False)  # дерево то же, но переиспользование выключено
+    assert dl.run(ns(skip_impl=True, base="HEAD")) == dl.EXIT_PASS
+    r2 = result_of(dl)
+    assert seen == ["checks-0", "checks-0", "checks-0"] and r2["checks_reused_from"] is None and "checks" in r2["timings"]
+
+
+def test_reuse_resets_origin_after_real_round_checks_pass(dl, repo, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    code, run_a = pass_run(dl, repo, monkeypatch)
+    assert code == dl.EXIT_PASS
+
+    seen = []
+    real_checks = dl.checks
+
+    def spy_checks(out_dir, tag):
+        seen.append(tag)
+        return real_checks(out_dir, tag)
+
+    monkeypatch.setattr(dl, "checks", spy_checks)
+    stub(dl, monkeypatch, edit_a(repo, "c\n"), lambda tag: CHANGES if tag == "review-1" else VAL_PASS)
+    assert dl.run(ns(skip_impl=True, base="HEAD", rounds=1)) == dl.EXIT_PASS
+    run_b = result_of(dl)
+    assert seen == ["checks-1"]  # checks-0 взят из A, checks-1 прогнан реально
+    assert run_b["checks_rc"] == 0 and run_b["checks_reused_from"] is None and run_b["checks_log"] == "checks-1.log"
+    assert Path(run_a["run_dir"]).name in (Path(run_b["run_dir"]) / "checks-0.log").read_text()
+
+    monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("проверки в C не должны запускаться"))
+    stub(dl, monkeypatch, None, lambda tag: APPROVE)
+    assert dl.run(ns(skip_impl=True, base="HEAD")) == dl.EXIT_PASS
+    run_c = result_of(dl)
+    b_name = Path(run_b["run_dir"]).name
+    assert run_c["checks_rc"] == 0 and run_c["checks_reused_from"] == b_name
+    log_c = (Path(run_c["run_dir"]) / "checks-0.log").read_text()
+    assert log_c.startswith("# llm-loop: проверки не запускались") and f"{b_name}/checks-1.log" in log_c
+
+
+def test_round_checks_timeout_after_reuse_clears_fields_and_preserves_origin(dl, repo, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    code, run_a = pass_run(dl, repo, monkeypatch)
+    assert code == dl.EXIT_PASS
+
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT_RETRIES", 0)
+
+    def timeout_on_round_checks(out_dir, tag):
+        if tag == "checks-0":
+            pytest.fail("checks-0 должен быть переиспользован из A")
+        raise dl.CheckTimeout()
+
+    monkeypatch.setattr(dl, "checks_once", timeout_on_round_checks)
+    stub(dl, monkeypatch, lambda tag: None, lambda tag: CHANGES)
+    assert dl.run(ns(skip_impl=True, base="HEAD", rounds=1)) == dl.EXIT_INFRA
+    run_b = result_of(dl)
+    assert run_b["status"] == "INFRA"
+    assert (run_b["checks_rc"], run_b["checks_tree"], run_b["checks_log"], run_b["checks_reused_from"]) == (None, None, None, None)
+
+    monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("проверки в C не должны запускаться"))
+    stub(dl, monkeypatch, None, lambda tag: APPROVE)
+    assert dl.run(ns(skip_impl=True, base="HEAD")) == dl.EXIT_PASS
+    run_c = result_of(dl)
+    a_name = Path(run_a["run_dir"]).name
+    assert run_c["checks_rc"] == 0 and run_c["checks_reused_from"] == a_name
+    log_c = (Path(run_c["run_dir"]) / "checks-0.log").read_text()
+    assert log_c.count("# llm-loop: проверки не запускались") == 1 and a_name in log_c
+
+
+def test_fast_continue_after_checks_timeout_preserves_impl_and_fix_notes(dl, repo, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT_RETRIES", 0)
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 1)
+
+    oc_calls = []
+
+    def fake_opencode_run1(prompt, out_dir, tag, model, session=None, title=None):
+        oc_calls.append((tag, session))
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "ses_impl", "исходный отчёт impl"
+        (repo / "a.txt").write_text("v2\n")
+        return "ses_impl", "первая починка проверок"
+
+    check_calls = []
+
+    def fake_checks_run1(out_dir, tag):
+        check_calls.append(tag)
+        if tag == "checks-0":
+            (out_dir / f"{tag}.log").write_text("fail 1\n")
+            return 1, "fail 1"
+        raise dl.CheckTimeout()
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode_run1)
+    monkeypatch.setattr(dl, "checks_once", fake_checks_run1)
+    assert dl.run(ns()) == dl.EXIT_INFRA
+    r1 = result_of(dl)
+    assert oc_calls == [("impl", None), ("checks-0-fix1", "ses_impl")]
+    assert check_calls == ["checks-0", "checks-0-fix1"]
+    assert r1["impl_tree"] == dl.snapshot_tree() and r1["session"] == "ses_impl"
+
+    oc_calls2 = []
+    prompts2 = {}
+
+    def fake_opencode_run2(prompt, out_dir, tag, model, session=None, title=None):
+        oc_calls2.append((tag, session))
+        (repo / "a.txt").write_text("v3\n")
+        return "ses_impl", "вторая починка проверок"
+
+    def fake_checks_run2(out_dir, tag):
+        (out_dir / f"{tag}.log").write_text("log\n")
+        return (1, "fail 2") if tag == "checks-0" else (0, "ok")
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode_run2)
+    monkeypatch.setattr(dl, "checks_once", fake_checks_run2)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: prompts2.setdefault(tag, prompt) and APPROVE)
+    assert dl.run(ns(task=None, cont=r1["run_dir"])) == dl.EXIT_PASS
+    r2 = result_of(dl)
+    r2_dir = Path(r2["run_dir"])
+    assert oc_calls2 == [("checks-0-fix1", "ses_impl")]  # impl не вызывался
+    assert (r2_dir / "impl.md").read_text() == "исходный отчёт impl"
+    assert (r2_dir / "prev-checks-0-fix1.md").read_text() == "первая починка проверок"
+    assert (r2_dir / "checks-0-fix1.md").read_text() == "вторая починка проверок"
+    rev_prompt = prompts2["review-1"]
+    assert "исходный отчёт impl" in rev_prompt
+    assert rev_prompt.index("первая починка проверок") < rev_prompt.index("вторая починка проверок")
+
+
+def test_fast_continue_chain_keeps_prev_prev_fix_notes_in_order(dl, repo, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT_RETRIES", 0)
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+
+    def fake_opencode_run1(prompt, out_dir, tag, model, session=None, title=None):
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "ses_chain", "отчёт impl"
+        if tag == "checks-0-fix1":
+            (repo / "a.txt").write_text("v2\n")
+            return "ses_chain", "фикс 1 (запуск 1)"
+        (repo / "a.txt").write_text("v3\n")
+        return "ses_chain", "фикс 2 (запуск 1)"
+
+    def fake_checks_run1(out_dir, tag):
+        if tag in ("checks-0", "checks-0-fix1"):
+            (out_dir / f"{tag}.log").write_text("err\n")
+            return 1, "err"
+        raise dl.CheckTimeout()
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode_run1)
+    monkeypatch.setattr(dl, "checks_once", fake_checks_run1)
+    assert dl.run(ns()) == dl.EXIT_INFRA
+    r1 = result_of(dl)
+
+    oc_calls2 = []
+
+    def fake_opencode_run2(prompt, out_dir, tag, model, session=None, title=None):
+        oc_calls2.append(tag)
+        (repo / "a.txt").write_text("v4\n")
+        return "ses_chain", "фикс 1 (запуск 2)"
+
+    def fake_checks_run2(out_dir, tag):
+        (out_dir / f"{tag}.log").write_text("log\n")
+        rc = 1 if tag == "checks-0" else 0
+        dl.RUN["checks_rc"] = rc
+        return (rc, "err2" if rc else "ok")
+
+    def fail_review(prompt, out_dir, tag):
+        raise dl.Stop(dl.EXIT_INFRA, "ревью упало")
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode_run2)
+    monkeypatch.setattr(dl, "checks_once", fake_checks_run2)
+    monkeypatch.setattr(dl, "claude", fail_review)
+    assert dl.run(ns(task=None, cont=r1["run_dir"])) == dl.EXIT_INFRA
+    r2 = result_of(dl)
+    assert oc_calls2 == ["checks-0-fix1"]
+
+    prompts3 = {}
+    monkeypatch.setattr(dl, "opencode", lambda *a, **kw: pytest.fail("opencode не должен вызываться"))
+    monkeypatch.setattr(dl, "checks", lambda *a, **kw: pytest.fail("проверки должны быть переиспользованы"))
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: prompts3.setdefault(tag, prompt) and APPROVE)
+    assert dl.run(ns(task=None, cont=r2["run_dir"])) == dl.EXIT_PASS
+    r3 = result_of(dl)
+    r3_dir = Path(r3["run_dir"])
+    assert (r3_dir / "prev-prev-checks-0-fix1.md").read_text() == "фикс 1 (запуск 1)"
+    assert (r3_dir / "prev-prev-checks-0-fix2.md").read_text() == "фикс 2 (запуск 1)"
+    assert (r3_dir / "prev-checks-0-fix1.md").read_text() == "фикс 1 (запуск 2)"
+    rev_prompt = prompts3["review-1"]
+    assert (rev_prompt.index("отчёт impl")
+            < rev_prompt.index("фикс 1 (запуск 1)")
+            < rev_prompt.index("фикс 2 (запуск 1)")
+            < rev_prompt.index("фикс 1 (запуск 2)"))
+
+
+def test_fast_continue_after_review_infra_reuses_checks_and_session(dl, repo, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    assert dl.REUSE_GREEN_CHECKS is True
+
+    stub(dl, monkeypatch, edit_a(repo, "v1\n"), lambda tag: (_ for _ in ()).throw(dl.Stop(dl.EXIT_INFRA, "квота")))
+    assert dl.run(ns()) == dl.EXIT_INFRA
+    r1 = result_of(dl)
+    r1_name = Path(r1["run_dir"]).name
+    assert r1["checks_rc"] == 0 and r1["impl_tree"] == r1["checks_tree"]
+
+    # Сценарий 1: APPROVE -> 0 вызовов impl, 0 вызовов checks, checks_reused_from == r1
+    real_checks = dl.checks
+    monkeypatch.setattr(dl, "opencode", lambda *a, **kw: pytest.fail("impl не должен вызываться"))
+    monkeypatch.setattr(dl, "checks", lambda *a, **kw: pytest.fail("checks не должны вызываться"))
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+    assert dl.run(ns(task=None, cont=r1["run_dir"])) == dl.EXIT_PASS
+    r2_approve = result_of(dl)
+    assert r2_approve["checks_reused_from"] == r1_name and r2_approve["session"] == "ses_test"
+    assert r2_approve["impl_models"] == r1["impl_models"] and r1["impl_models"] == [dl.IMPL_MODEL]
+
+    # Сценарий 2: CHANGES_REQUESTED -> checks-0 не запускался, checks_reused_from == r1 на ревью,
+    # а сохранённая сессия передаётся в respond-1.
+    oc_calls = []
+    check_calls = []
+    reused_at_review = []
+
+    def fake_opencode_resp(prompt, out_dir, tag, model, session=None, title=None):
+        oc_calls.append((tag, session))
+        (repo / "a.txt").write_text("v2\n")
+        return session, "отчёт respond\nFINDING F1: FIXED — a.txt"
+
+    def spy_checks(out_dir, tag):
+        check_calls.append(tag)
+        return real_checks(out_dir, tag)
+
+    def fake_claude_changes(prompt, out_dir, tag):
+        if tag == "review-1":
+            reused_at_review.append(dl.RUN["checks_reused_from"])
+            return CHANGES
+        return VAL_PASS
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode_resp)
+    monkeypatch.setattr(dl, "checks", spy_checks)
+    monkeypatch.setattr(dl, "claude", fake_claude_changes)
+    assert dl.run(ns(task=None, cont=r1["run_dir"], rounds=1)) == dl.EXIT_PASS
+    assert reused_at_review == [r1_name]
+    assert oc_calls == [("respond-1", "ses_test")]
+    assert check_calls == ["checks-1"]
+
+
+def test_fast_continue_legacy_result_without_impl_tree(dl, repo, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    stub(dl, monkeypatch, edit_a(repo, "v1\n"), lambda tag: (_ for _ in ()).throw(dl.Stop(dl.EXIT_INFRA, "сбой")))
+    assert dl.run(ns()) == dl.EXIT_INFRA
+    r1_dir = Path(result_of(dl)["run_dir"])
+    res_path = r1_dir / "result.json"
+    legacy = json.loads(res_path.read_text())
+    legacy.pop("impl_tree", None)
+
+    # (a) Без impl_tree, но с совпадающим checks_tree -> impl пропускается
+    res_path.write_text(json.dumps(legacy, ensure_ascii=False))
+    monkeypatch.setattr(dl, "opencode", lambda *a, **kw: pytest.fail("impl не должен вызываться"))
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+    assert dl.run(ns(task=None, cont=str(r1_dir))) == dl.EXIT_PASS
+
+    # (b) Без impl_tree и без checks_tree -> обычный ход impl
+    legacy.pop("checks_tree", None)
+    res_path.write_text(json.dumps(legacy, ensure_ascii=False))
+    oc_calls = []
+
+    def fake_oc(prompt, out_dir, tag, model, session=None, title=None):
+        oc_calls.append(tag)
+        return "ses_new", "отчёт"
+
+    monkeypatch.setattr(dl, "opencode", fake_oc)
+    assert dl.run(ns(task=None, cont=str(r1_dir))) == dl.EXIT_PASS
+    assert oc_calls == ["impl"]
+
+
+@pytest.mark.parametrize("case, expect_skip", [
+    ("note", False),
+    ("open_status", False),
+    ("dirty_tree", False),
+    ("empty_session", False),
+    ("fix_session_file", False),
+    ("rounds_gt_zero", False),
+    ("review_session_file", True),
+])
+def test_fast_continue_conditions(dl, repo, monkeypatch, case, expect_skip):
+    seq_stamps(dl, monkeypatch)
+    stub(dl, monkeypatch, edit_a(repo, "v1\n"), lambda tag: (_ for _ in ()).throw(dl.Stop(dl.EXIT_INFRA, "сбой")))
+    assert dl.run(ns()) == dl.EXIT_INFRA
+    r1_dir = Path(result_of(dl)["run_dir"])
+    res_path = r1_dir / "result.json"
+    data = json.loads(res_path.read_text())
+    note = None
+
+    if case == "note":
+        note = "доделай ещё"
+    elif case == "open_status":
+        data["status"] = "OPEN"
+    elif case == "dirty_tree":
+        (repo / "a.txt").write_text("ручная правка\n")
+    elif case == "empty_session":
+        data["session"] = ""
+    elif case == "fix_session_file":
+        (r1_dir / "checks-0-fix1.session.json").write_text("{}")
+    elif case == "rounds_gt_zero":
+        data["rounds"] = 1
+    elif case == "review_session_file":
+        (r1_dir / "review-1.session.json").write_text("{}")
+
+    res_path.write_text(json.dumps(data, ensure_ascii=False))
+    oc_calls = []
+
+    def fake_oc(prompt, out_dir, tag, model, session=None, title=None):
+        oc_calls.append(tag)
+        return "ses_new", "новый отчёт"
+
+    monkeypatch.setattr(dl, "opencode", fake_oc)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+    assert dl.run(ns(task=None, cont=str(r1_dir), note=note)) == dl.EXIT_PASS
+    assert oc_calls == ([] if expect_skip else ["impl"])
+
+
+def test_round_red_checks_stop_open_without_validation(dl, repo, tmp_path, monkeypatch):
+    flag = tmp_path.parent / f"{tmp_path.name}-round-flag"
+    monkeypatch.setattr(dl, "CHECK_CMD", f"test ! -f {flag}")
+    claude_calls = []
+
+    def executor(tag):
+        (repo / "a.txt").write_text("b\n" if tag == "impl" else f"{tag}\n")
+        if tag == "respond-1":
+            flag.write_text("сломано")
+
+    def reviewer(tag):
+        claude_calls.append(tag)
+        return CHANGES if tag == "review-1" else VAL_PASS
+
+    stub(dl, monkeypatch, executor, reviewer)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_OPEN
+    r = result_of(dl)
+    assert r["status"] == "OPEN"
+    assert r["open_findings"] == ["проверки красные (раунд 1)"]
+    assert "проверки красные" in r["reason"] and "после раунда 1" in r["reason"]
+    assert "валидация не запускалась" in r["reason"]
+    assert r["check_fixes"] == dl.CHECK_FIX_TURNS
+    assert claude_calls == ["review-1"]
+
+
 def test_reviewer_does_not_inherit_orchestrator_compact_window(dl, repo, tmp_path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
