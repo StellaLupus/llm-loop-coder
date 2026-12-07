@@ -3813,3 +3813,1773 @@ fi
     dl.stats(types.SimpleNamespace(since=None))
     out = capsys.readouterr().out
     assert "токены output: 21 — исполнитель 10, ревьюер 4, до разделения 7" in out
+
+
+# ---------- конфигурация исполнителя, песочница и global_skill_dirs ----------
+
+@pytest.mark.parametrize(("spec", "expected"), [
+    ("alibaba-token-plan/deepseek-v4.1-flash-1017", ("opencode", "alibaba-token-plan/deepseek-v4.1-flash-1017")),
+    ("openrouter/openai/gpt-4o:free", ("opencode", "openrouter/openai/gpt-4o:free")),
+    ("opencode:p/m", ("opencode", "p/m")),
+    ("opencode:openrouter/openai/gpt-4o:free", ("opencode", "openrouter/openai/gpt-4o:free")),
+    ("agy", ("agy", "")),
+    ("agy:", ("agy", "")),
+    ("agy:gemini-4-carbon-high", ("agy", "gemini-4-carbon-high")),
+    ("claude", ("claude", "")),
+    ("claude:", ("claude", "")),
+    ("claude:claude-opus-4-6", ("claude", "claude-opus-4-6")),
+])
+def test_parse_executor_spec_valid(dl, spec, expected):
+    assert dl.parse_executor_spec(spec) == expected
+
+
+@pytest.mark.parametrize("spec", [
+    "", "   ", "foo:bar", "foo:a/b", "opencode:gpt-4o", "gpt-4o", "opencode:", "opencode",
+])
+def test_parse_executor_spec_invalid_is_usage_error(dl, spec):
+    with pytest.raises(SystemExit) as e:
+        dl.parse_executor_spec(spec)
+    assert e.value.code == dl.EXIT_USAGE
+
+
+def test_executor_config_defaults_and_env_overrides(dl, repo, monkeypatch):
+    assert dl.AGY_SANDBOX is False
+    assert dl.CLAUDE_SANDBOX is False
+    assert dl.IMPL_BUDGET_USD == 10.0
+    assert dl.EXECUTOR_MCP_ALLOW == set()
+
+    (repo / ".llm-loop.toml").write_text(
+        'executor_mcp_allow = ["token-savior", "context7"]\n'
+        'agy_sandbox = true\n'
+        'claude_sandbox = true\n'
+        'impl_budget_usd = 5.0\n'
+        'impl_model = "claude"\n'
+        'escalate_model = "   "\n'
+    )
+    monkeypatch.setenv("LLM_LOOP_AGY_SANDBOX", "0")
+    monkeypatch.setenv("LLM_LOOP_CLAUDE_SANDBOX", "0")
+    monkeypatch.setenv("LLM_LOOP_IMPL_BUDGET_USD", "2.5")
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.AGY_SANDBOX is False and dl.CLAUDE_SANDBOX is False
+    assert dl.IMPL_BUDGET_USD == 2.5
+    assert dl.EXECUTOR_MCP_ALLOW == {"token-savior", "context7"}
+    assert dl.IMPL_MODEL == "claude" and dl.ESCALATE_MODEL == "claude"
+
+    monkeypatch.setenv("LLM_LOOP_AGY_SANDBOX", "1")
+    monkeypatch.setenv("LLM_LOOP_CLAUDE_SANDBOX", "1")
+    monkeypatch.setenv("LLM_LOOP_IMPL_BUDGET_USD", "0")
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.AGY_SANDBOX is True and dl.CLAUDE_SANDBOX is True
+    assert dl.IMPL_BUDGET_USD == 0.0
+
+
+def test_agy_sandbox_with_opencode_escalation_is_valid(dl, repo):
+    (repo / ".llm-loop.toml").write_text(
+        'agy_sandbox = true\n'
+        'impl_model = "agy"\n'
+        'escalate_model = "opencode:alibaba-token-plan/qwen3.5-plus"\n'
+    )
+    cfg = dl.load_config()
+    dl.apply_config(cfg, discover_mcp=False)
+    assert dl.AGY_SANDBOX is True
+    assert dl.IMPL_MODEL == "agy"
+    assert dl.ESCALATE_MODEL == "opencode:alibaba-token-plan/qwen3.5-plus"
+
+
+@pytest.mark.parametrize("toml", [
+    'impl_model = ""\n',
+    'impl_model = "foo:bar"\n',
+    'impl_model = "opencode:gpt-4o"\n',
+    'impl_model = "gpt-4o"\n',
+    'escalate_model = "foo:bar"\n',
+    'escalate_model = "gpt-4o"\n',
+    'impl_budget_usd = -1\n',
+    'impl_budget_usd = -0.01\n',
+    'impl_budget_usd = true\n',
+    'impl_budget_usd = nan\n',
+    'impl_budget_usd = inf\n',
+    'opencode_sandbox = true\n',
+])
+def test_load_config_rejects_invalid_executor_settings(dl, repo, toml):
+    (repo / ".llm-loop.toml").write_text(toml)
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == dl.EXIT_USAGE
+
+
+@pytest.mark.parametrize("val", ["-1", "inf", "nan"])
+def test_load_config_rejects_invalid_impl_budget_env(dl, repo, monkeypatch, val):
+    monkeypatch.setenv("LLM_LOOP_IMPL_BUDGET_USD", val)
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == dl.EXIT_USAGE
+
+
+def test_global_skill_dirs_independent_from_builtin_protected(dl, repo):
+    assert dl.builtin_protected() == []  # фикстура dl подменила builtin_protected
+    home = Path.home()
+    assert dl.global_skill_dirs() == (
+        home / ".claude" / "skills",
+        home / ".config" / "opencode" / "skills",
+        home / ".gemini" / "config" / "skills",
+        home / ".agents" / "skills",
+    )
+    assert set(dl.global_skill_dirs()) <= {p.parent for p in dl.real_builtin_protected()}
+
+
+def test_locked_write_paths_dirs_extra_unlock_and_tracked_templates(dl, repo):
+    home = Path.home()
+    extra_file = home / "ext_secret.key"
+    extra_file.write_text("k")
+    extra_missing_dir = home / "ext_missing_dir"
+    (repo / ".env").write_text("SECRET=1\n")
+    (repo / ".env.example").write_text("SECRET=\n")
+    (repo / "Makefile").write_text("all:\n")
+    (repo / "migrations").mkdir()
+    (repo / "migrations" / "001.sql").write_text("select 1;\n")
+    sh(repo, "git", "add", ".env.example", "Makefile")
+    sh(repo, "git", "commit", "-qm", "add template and makefile")
+
+    cfg = dl.load_config()
+    cfg["protected_extra"] = [str(extra_file), str(extra_missing_dir)]
+    dl.apply_config(cfg, discover_mcp=False)
+
+    locked = dl.locked_write_paths()
+    locked_map = dict(locked)
+    assert len(locked) == len(locked_map)  # без дублей
+    assert locked_map[repo / ".git"] is True
+    assert locked_map[repo / ".llm-loop"] is True
+    assert locked_map[repo / ".claude"] is True
+    assert locked_map[extra_file] is False
+    assert locked_map[extra_missing_dir] is True
+    assert locked_map[repo / ".env"] is False
+    assert (repo / ".env.example") not in locked_map
+    assert locked_map[repo / "Makefile"] is False
+    assert locked_map[repo / "migrations" / "001.sql"] is False
+
+    # Если .env ещё не создан на диске, базовый .env всё равно закрыт, а --unlock снимает только forbidden.
+    (repo / ".env").unlink()
+    unlocked = dict(dl.locked_write_paths(unlock=("Makefile", "migrations/*")))
+    assert unlocked[repo / ".env"] is False
+    assert (repo / ".env.example") not in unlocked
+    assert (repo / "Makefile") not in unlocked
+    assert (repo / "migrations" / "001.sql") not in unlocked
+    assert unlocked[extra_file] is False  # --unlock не снимает protected_extra
+
+
+def test_agy_exec_deny_re_is_re2_compatible_and_targeted(dl):
+    pat = dl.AGY_EXEC_DENY_RE
+    for bad in ("(?!", "(?=", "(?<"):
+        assert bad not in pat
+
+    for allowed in (
+        "git diff config.py",
+        "git status tag/",
+        'git log --grep "fix commit"',
+        "pytest -k gh",
+    ):
+        assert not re.search(pat, allowed), allowed
+
+    for blocked in (
+        "git -C repo -c a=b commit",
+        "git --no-pager --config-env=a=B status",
+        "git commit -m x",
+        "git push origin main",
+        "git tag v1",
+        "git config user.name x",
+        "gh pr list",
+        "echo ok && gh api user",
+    ):
+        assert re.search(pat, blocked), blocked
+
+
+def test_executor_agy_settings_sandbox_skills_and_strict_mcp(dl, repo, tmp_path, monkeypatch):
+    out_dir = tmp_path / "run-1"
+    out_dir.mkdir()
+    monkeypatch.setattr(dl, "AGY_SANDBOX", False)
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    s_no_sb = dl.executor_agy_settings(out_dir)
+    assert "unsandboxed(*)" not in s_no_sb["permissions"]["deny"]
+    assert "mcp(*)" in s_no_sb["permissions"]["deny"]
+    assert f"read_file({out_dir})" in s_no_sb["permissions"]["allow"]
+    for d in dl.global_skill_dirs():
+        assert f"read_file({d})" in s_no_sb["permissions"]["allow"]
+
+    home = Path.home()
+    (home / ".gemini" / "config" / "plugins" / "sci").mkdir(parents=True)
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (repo / ".agents").mkdir(exist_ok=True)
+    (home / ".gemini" / "config" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"mnemosyne": {}, "token-savior": {}}})
+    )
+    (repo / ".agents" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"proj-srv": {}}})
+    )
+    (home / ".gemini" / "config" / "plugins" / "sci" / "mcp_config.json").write_text(
+        json.dumps({"mcpServers": {"viewer": {}}})
+    )
+    (home / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": [
+            "mcp(mnemosyne/recall)",
+            "mcp(token-savior/find_symbol)",
+            "mcp(custom/*)",
+        ]}})
+    )
+
+    monkeypatch.setattr(dl, "AGY_SANDBOX", True)
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", {"token-savior"})
+    s_sb = dl.executor_agy_settings(out_dir)
+    allow = s_sb["permissions"]["allow"]
+    deny = s_sb["permissions"]["deny"]
+    assert "command(*)" in allow
+    assert "mcp(token-savior/*)" in allow
+    assert "unsandboxed(*)" in deny
+    assert "mcp(*)" not in deny
+    for rule in ("command(git commit)", "command(git push)", "command(git tag)", "command(git config)",
+                 "command(git -c)", "command(git --config-env)", "command(gh)",
+                 f"command(regex:{dl.AGY_EXEC_DENY_RE})",
+                 "read_url(*)", "execute_url(*)", "download_url(*)",
+                 f"write_file({repo / '.git'})",
+                 "mcp(mnemosyne/*)", "mcp(mnemosyne/recall)", "mcp(proj-srv/*)",
+                 "mcp(viewer/*)", "mcp(sci_viewer/*)", "mcp(custom/*)"):
+        assert rule in deny, rule
+    assert "mcp(token-savior/*)" not in deny
+    assert "mcp(token-savior/find_symbol)" not in deny
+
+
+def test_claude_profile_patterns_tools_args_and_mcp_file(dl, repo, monkeypatch):
+    home = Path.home()
+    out_dir = home / "run-2"
+    out_dir.mkdir()
+    outside_file = home / "ext.key"
+    outside_dir = home / "ext_dir"
+    assert dl.claude_tool_patterns(repo, True) == []
+    assert dl.claude_tool_patterns(repo / ".git", True) == [
+        "Edit(.git)", "Write(.git)", "Edit(.git/**)", "Write(.git/**)"
+    ]
+    assert dl.claude_tool_patterns(outside_file, False) == [
+        f"Edit(//{str(outside_file).lstrip('/')})",
+        f"Write(//{str(outside_file).lstrip('/')})",
+    ]
+    assert dl.claude_tool_patterns(outside_dir, True) == [
+        f"Edit(//{str(outside_dir).lstrip('/')})",
+        f"Write(//{str(outside_dir).lstrip('/')})",
+        f"Edit(//{str(outside_dir).lstrip('/')}/**)",
+        f"Write(//{str(outside_dir).lstrip('/')}/**)",
+    ]
+
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", {"token-savior"})
+    monkeypatch.setattr(dl, "CLAUDE_SANDBOX", True)
+    monkeypatch.setattr(dl, "IMPL_BUDGET_USD", 7.5)
+    monkeypatch.setattr(dl, "PROTECTED", [*dl.PROTECTED, str(outside_file)])
+    allowed, disallowed = dl.executor_claude_tools(out_dir)
+    for base in ("Read", "Edit", "Write", "Bash", "Glob", "Grep", "Skill"):
+        assert base in allowed
+    assert f"Read(//{str(out_dir).lstrip('/')}/**)" in allowed
+    for d in dl.global_skill_dirs():
+        assert f"Read(//{str(d).lstrip('/')}/**)" in allowed
+    assert "mcp__token-savior__*" in allowed
+
+    for item in ("Bash(git commit:*)", "Bash(git push:*)", "Bash(git tag:*)", "Bash(git config:*)",
+                 "Bash(git -c:*)", "Bash(git --config-env:*)", "Bash(gh:*)",
+                 "WebFetch", "WebSearch", "NotebookEdit",
+                 "Edit(.git)", "Write(.git)", "Edit(.git/**)", "Write(.git/**)",
+                 f"Edit(//{str(outside_file).lstrip('/')})", f"Write(//{str(outside_file).lstrip('/')})",
+                 *dl.EXECUTOR_DENY):
+        assert item in disallowed, item
+
+    # Строгая фильтрация MCP + временный 0600 файл вне out_dir с удалением в finally
+    (Path.home() / ".claude.json").write_text(json.dumps({
+        "mcpServers": {"mnemosyne": {"command": "m"}, "token-savior": {"command": "ts-global"}},
+        "projects": {str(repo): {"mcpServers": {"token-savior": {"command": "ts-proj"}, "other": {"command": "o"}}}},
+    }))
+    (repo / ".mcp.json").write_text(json.dumps({
+        "mcpServers": {"token-savior": {"command": "ts-repo", "env": {"SECRET": "1"}}}
+    }))
+    assert dl.claude_mcp_servers({"token-savior"}) == {
+        "token-savior": {"command": "ts-repo", "env": {"SECRET": "1"}}
+    }
+    captured = None
+    with pytest.raises(RuntimeError):
+        with dl.claude_mcp_config_file() as cfg_path:
+            captured = cfg_path
+            assert cfg_path is not None and cfg_path.exists()
+            assert not cfg_path.is_relative_to(out_dir)
+            assert (cfg_path.stat().st_mode & 0o777) == 0o600
+            assert json.loads(cfg_path.read_text()) == {
+                "mcpServers": {"token-savior": {"command": "ts-repo", "env": {"SECRET": "1"}}}
+            }
+            args = dl.executor_claude_args(out_dir, model="claude-sonnet-5-5", session="sid-1",
+                                           mcp_config_path=cfg_path)
+            assert "--strict-mcp-config" in args
+            assert args[args.index("--mcp-config") + 1] == str(cfg_path)
+            assert args[args.index("--model") + 1] == "claude-sonnet-5-5"
+            assert args[args.index("--resume") + 1] == "sid-1"
+            assert args[args.index("--max-budget-usd") + 1] == "7.5"
+            sb = json.loads(args[args.index("--settings") + 1])
+            assert sb == {"sandbox": {"enabled": True, "allowUnsandboxedCommands": False}}
+            raise RuntimeError("cleanup check")
+    assert not captured.exists()
+
+    # При пустом результате фильтрации --mcp-config не создаётся, а при CLAUDE_SANDBOX=False нет --settings
+    monkeypatch.setattr(dl, "CLAUDE_SANDBOX", False)
+    monkeypatch.setattr(dl, "IMPL_BUDGET_USD", 0.0)
+    with dl.claude_mcp_config_file(allow={"missing"}) as cfg_path:
+        assert cfg_path is None
+    args_plain = dl.executor_claude_args(out_dir)
+    assert "--strict-mcp-config" in args_plain
+    assert "--mcp-config" not in args_plain
+    assert "--settings" not in args_plain
+    assert "--max-budget-usd" not in args_plain
+
+
+@pytest.mark.parametrize("impl_model,escalate_model,rel_path,is_repo,payload", [
+    ("agy", "", ".gemini/config/mcp_config.json", False, "{broken json"),
+    ("agy", "", ".gemini/config/plugins/sci/mcp_config.json", False, "[]"),
+    ("agy", "", ".gemini/antigravity-cli/settings.json", False, "{broken json"),
+    ("claude", "", ".claude.json", False, "{broken json"),
+    ("opencode:p/m", "claude", ".mcp.json", True, "{broken json"),
+])
+def test_broken_mcp_json_exits_64_before_creating_out_dir(
+    dl, repo, monkeypatch, impl_model, escalate_model, rel_path, is_repo, payload
+):
+    (repo / ".llm-loop.toml").write_text(
+        f'check_cmd = "true"\nimpl_model = "{impl_model}"\n'
+        f'escalate_model = "{escalate_model}"\nexecutor_mcp_allow = ["token-savior"]\n'
+    )
+    bad = (repo if is_repo else Path.home()) / rel_path
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_text(payload)
+
+    # discover_mcp=False (init/config tests) не читает MCP-конфиги
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+
+    monkeypatch.setattr(dl.sys, "argv", ["llm-loop", "run", "задача"])
+    with pytest.raises(SystemExit) as e:
+        dl.main()
+    assert e.value.code == dl.EXIT_USAGE
+    assert not dl.RUNS.exists() or list(dl.RUNS.iterdir()) == []
+
+
+def test_check_guards_commit_message_is_neutral_and_config_template_valid(dl, repo):
+    head = dl.git("rev-parse", "HEAD").strip()
+    before = dl.protected_state()
+    (repo / "a.txt").write_text("changed\n")
+    sh(repo, "git", "commit", "-qam", "executor commit")
+    out_dir = repo / ".llm-loop" / "r"
+    out_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.check_guards(head, before, out_dir)
+    assert e.value.code == dl.EXIT_SAFETY
+    assert "opencode" not in e.value.reason
+
+    # Раскомментирование новых ключей CONFIG_TEMPLATE даёт валидный конфиг для load_config()
+    rendered = dl.CONFIG_TEMPLATE.format(check_line='check_cmd = "true"')
+    lines = []
+    for line in rendered.splitlines():
+        for prefix in ("# impl_model =", "# escalate_model =", "# impl_budget_usd =",
+                       "# agy_sandbox =", "# claude_sandbox ="):
+            if line.startswith(prefix):
+                line = line[2:]
+        lines.append(line)
+    (repo / ".llm-loop.toml").write_text("\n".join(lines) + "\n")
+    cfg = dl.load_config()
+    assert cfg["impl_budget_usd"] == 10.0
+    assert cfg["agy_sandbox"] is False
+    assert cfg["claude_sandbox"] is False
+
+
+def test_config_template_examples_valid_in_load_config(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+    for env_key in list(os.environ):
+        if env_key.startswith("LLM_LOOP_"):
+            monkeypatch.delenv(env_key, raising=False)
+
+    for needle in ("agy_sandbox", "claude_sandbox", "impl_budget_usd", "claude[:модель]", "agy[:модель]"):
+        assert needle in dl.CONFIG_TEMPLATE
+
+    rendered = dl.CONFIG_TEMPLATE.format(check_line='check_cmd = "true"')
+    (repo / ".llm-loop.toml").write_text(rendered)
+    dl.load_config()
+
+    examples = []
+    for line in rendered.splitlines():
+        m = re.match(r"^#\s*([a-z_]+)\s*=\s*(.+)$", line)
+        if m:
+            examples.append((m.group(1), line[1:].lstrip()))
+
+    expected_keys = {
+        "impl_model", "escalate_model", "impl_budget_usd", "agy_sandbox", "claude_sandbox",
+        "review_model", "review_transport", "review_models", "review_budget_usd",
+        "review_timeout", "claude_timeout", "check_fix_turns", "check_timeout_retries",
+        "epic_transport", "epic_compact_window", "epic_model", "epic_endpoint",
+        "impl_rules", "forbidden_extra", "protected_extra",
+    }
+    extracted_keys = {k for k, _ in examples}
+    assert expected_keys <= extracted_keys
+    assert extracted_keys <= set(dl.DEFAULTS)
+
+    review_transports = [stmt for k, stmt in examples if k == "review_transport"]
+    assert len(review_transports) == 3
+    review_models_stmt = next(stmt for k, stmt in examples if k == "review_models")
+
+    # Каждая строка примера из CONFIG_TEMPLATE (с учётом обязательных зависимостей) валидна в load_config()
+    for key, stmt in examples:
+        lines = ['check_cmd = "true"', stmt]
+        if key == "review_transport":
+            if '"opencode"' in stmt:
+                lines.append('review_model = "alibaba-token-plan/glm-5.3"')
+            elif '"dual"' in stmt:
+                lines.append(review_models_stmt)
+        (repo / ".llm-loop.toml").write_text("\n".join(lines) + "\n")
+        dl.load_config()
+
+    # Комбинированные группы по взаимоисключающим вариантам review_transport
+    common = [stmt for k, stmt in examples if k != "review_transport"]
+    for rt_stmt in review_transports:
+        if '"opencode"' in rt_stmt:
+            group = [s for s in common if not s.startswith("review_model =")] + [
+                'review_model = "alibaba-token-plan/glm-5.3"',
+                rt_stmt,
+            ]
+        else:
+            group = [*common, rt_stmt]
+        (repo / ".llm-loop.toml").write_text("\n".join(['check_cmd = "true"', *group]) + "\n")
+        cfg = dl.load_config()
+        assert cfg["epic_endpoint"] == "token-plan"
+        assert cfg["epic_transport"] == "claude"
+        assert cfg["impl_budget_usd"] == 10.0
+        assert cfg["agy_sandbox"] is False
+        assert cfg["claude_sandbox"] is False
+
+
+# ---------- потоковый адаптер exec_agy, диспетчеризация turn() и дельта токенов ----------
+
+def agy_stream_script(args_file, stdin_file, behavior):
+    """Fake agy CLI: пишет argv и stdin (в переменную stdin_data), затем выполняет python-код поведения."""
+    return (
+        "import json, os, sys, time\n"
+        f"open({str(args_file)!r}, 'a').write('\\n'.join(sys.argv[1:]) + '\\n---\\n')\n"
+        "stdin_data = sys.stdin.read()\n"
+        f"open({str(stdin_file)!r}, 'a').write(stdin_data + '\\n---\\n')\n"
+        + behavior
+    )
+
+
+def test_exec_agy_normal_turn_metrics_tools_and_finish(dl, repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "CHECK_CMD", "make lint && make test")
+    monkeypatch.setattr(dl, "AGY_SANDBOX", False)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    events_first = [
+        {"event": "init", "conversation_id": "conv-exec-1", "init": {}},
+        {"event": "step_update", "step_update": {
+            "step_type": "tool", "step_index": 0, "tool_name": "write_to_file", "state": "DONE",
+            "tool_info": {"parameters": {"TargetFile": f"{repo}/src/app.py"}},
+        }},
+        {"event": "step_update", "step_update": {
+            "step_type": "tool", "step_index": 1, "tool_name": "run_command", "state": "ERROR",
+            "duration_seconds": 12.4,
+            "tool_info": {"parameters": {"CommandLine": "make lint && make test"}},
+        }},
+        {"event": "step_update", "step_update": {
+            "step_type": "tool", "step_index": 1, "tool_name": "run_command", "state": "ERROR",
+            "duration_seconds": 12.4,
+            "tool_info": {"parameters": {"CommandLine": "make lint && make test"}},
+        }},
+        {"event": "step_update", "step_update": {
+            "step_type": "tool", "step_index": 2, "tool_name": "run_command", "state": "DONE",
+            "duration_seconds": 3.0,
+            "tool_info": {"parameters": {"CommandLine": "pytest -q tests/test_one.py"}},
+        }},
+        {"event": "result", "result": {
+            "status": "SUCCESS", "conversation_id": "conv-exec-1",
+            "response": "изменил src/app.py",
+            "usage": {"input_tokens": 1000, "output_tokens": 200, "thinking_tokens": 50, "cache_read_tokens": 20},
+        }},
+    ]
+    events_second = [
+        {"event": "init", "conversation_id": "conv-exec-1", "init": {}},
+        {"event": "result", "result": {
+            "status": "SUCCESS", "conversation_id": "conv-exec-1",
+            "response": "дополнил",
+            "usage": {"input_tokens": 1500, "output_tokens": 300, "thinking_tokens": 70, "cache_read_tokens": 30},
+        }},
+    ]
+    behavior = (
+        f"evs = {events_second!r} if '--model' in sys.argv else {events_first!r}\n"
+        "for ev in evs:\n"
+        "    print(json.dumps(ev), flush=True)\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-1"
+    run_dir.mkdir(parents=True)
+
+    assert "Makefile" in dl.FORBIDDEN
+    sid1, text1 = dl.turn("сделай шаг 1", run_dir, "impl", "agy", unlock=["Makefile"])
+    assert (sid1, text1) == ("conv-exec-1", "изменил src/app.py")
+    assert dl.RUN["impl_transport"] == "agy"
+    assert dl.RUN["session"] == "conv-exec-1"
+    assert dl.RUN["impl_models"] == ["agy"]
+    assert dl.RUN["executor"] == {"shell_s": 15.4, "full_checks": 1, "full_checks_s": 12.4}
+    assert (run_dir / "impl.jsonl").is_file()
+    err = capsys.readouterr().err
+    assert "  agy: write_to_file src/app.py\n" in err
+    assert "  agy: run_command make lint && make test (ошибка)\n" in err
+    assert err.count("run_command make lint && make test") == 1  # дубль step_index=1 не логируется дважды
+    assert "  agy: run_command pytest -q tests/test_one.py\n" in err
+
+    lines1 = args_file.read_text().split("\n---\n")[0].splitlines()
+    assert lines1[lines1.index("--input-format") + 1] == "stream-json"
+    assert lines1[lines1.index("--output-format") + 1] == "stream-json"
+    assert "--model" not in lines1
+    assert "--sandbox" not in lines1
+    settings = json.loads(lines1[lines1.index("--settings") + 1])
+    assert "unsandboxed(*)" not in settings["permissions"]["deny"]
+    assert f"write_file({repo / 'Makefile'})" not in settings["permissions"]["deny"]
+    msg1 = json.loads(stdin_file.read_text().split("\n---\n")[0])
+    assert msg1 == {"event": "user", "message": {"content": "сделай шаг 1"}}
+
+    # Второй вызов с явной моделью agy:gemini-4-carbon-high
+    sid2, text2 = dl.turn("сделай шаг 2", run_dir, "respond-1", "agy:gemini-4-carbon-high", session=sid1)
+    assert (sid2, text2) == ("conv-exec-1", "дополнил")
+    assert dl.RUN["impl_models"] == ["agy", "agy:gemini-4-carbon-high"]
+    lines2 = args_file.read_text().split("\n---\n")[1].splitlines()
+    assert lines2[lines2.index("--model") + 1] == "gemini-4-carbon-high"
+    assert lines2[lines2.index("--conversation") + 1] == "conv-exec-1"
+
+    assert dl.finish(run_dir, "сделай шаг 1", dl.EXIT_PASS, "ok") == dl.EXIT_PASS
+    res = json.loads((run_dir / "result.json").read_text())
+    assert res["impl_agy_usage"] == {
+        "input": 1500, "output": 300, "reasoning": 70, "cache_read": 30, "cache_write": 0
+    }
+    assert "_agy_usage_by_conv" not in res
+
+    # Для opencode impl_agy_usage в result.json остаётся None
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    dl.RUN["impl_transport"] = "opencode"
+    dl.RUN["session"] = "ses_x"
+    run_dir2 = dl.RUNS / "run-oc-1"
+    run_dir2.mkdir(parents=True)
+    dl.finish(run_dir2, "t", dl.EXIT_PASS, "ok")
+    assert json.loads((run_dir2 / "result.json").read_text())["impl_agy_usage"] is None
+
+
+def test_exec_agy_sandbox_flag_and_settings(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "AGY_SANDBOX", True)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-sb'}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ок'}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-sb"
+    run_dir.mkdir(parents=True)
+    dl.turn("задача", run_dir, "impl", "agy")
+    lines = args_file.read_text().splitlines()
+    assert "--sandbox" in lines
+    settings = json.loads(lines[lines.index("--settings") + 1])
+    assert "unsandboxed(*)" in settings["permissions"]["deny"]
+
+
+@pytest.mark.parametrize("bg_mode", ["is_daemon", "output_prefix"])
+def test_exec_agy_background_command_triggers_nudge(dl, repo, tmp_path, monkeypatch, bg_mode):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    tool_ev = (
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool", "step_index": 0, "tool_name": "run_command", "state": "DONE",
+                "tool_info": {"parameters": {"CommandLine": "sleep 5", "IsDaemon": True}},
+            },
+        }
+        if bg_mode == "is_daemon"
+        else {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool", "step_index": 0, "tool_name": "run_command", "state": "DONE",
+                "tool_info": {
+                    "parameters": {"CommandLine": "sleep 5"},
+                    "output": "Tool is running as a background task (id: bg1)",
+                },
+            },
+        }
+    )
+    behavior = (
+        "if '--conversation' not in sys.argv:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-bg'}))\n"
+        f"    print(json.dumps({tool_ev!r}))\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'жду фон'}}))\n"
+        "else:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-bg'}))\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'перезапустил в фоне: нет, в foreground'}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-bg"
+    run_dir.mkdir(parents=True)
+    sid, text = dl.turn("сделай", run_dir, "impl", "agy")
+    assert sid == "conv-bg" and "foreground" in text
+    assert dl.RUN["background"] == ["impl"]
+    calls = [c for c in args_file.read_text().split("\n---\n") if c.strip()]
+    assert len(calls) == 2
+    assert "--conversation\nconv-bg" in calls[1]
+    assert (run_dir / "impl-bg.jsonl").is_file()
+
+
+def test_exec_agy_transient_cut_after_init_retries_in_same_conversation(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    oc_calls = tmp_path / "oc.txt"
+    fake_opencode_bin(tmp_path / "oc", monkeypatch, f"echo \"$@\" >> {oc_calls}\n")
+    behavior = (
+        "if '--conversation' not in sys.argv:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-cut'}), flush=True)\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-cut'}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'восстановлено'}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-cut"
+    run_dir.mkdir(parents=True)
+    sid, text = dl.turn("задача", run_dir, "impl", "agy")
+    assert (sid, text) == ("conv-cut", "восстановлено")
+    assert dl.RUN["retries"] == 1
+    assert not oc_calls.exists()
+    second_stdin = json.loads(stdin_file.read_text().split("\n---\n")[1])
+    assert "сбоя связи" in second_stdin["message"]["content"]
+    assert (run_dir / "impl-retry.jsonl").is_file()
+
+
+@pytest.mark.parametrize("err_text,should_retry", [
+    ("503 overloaded", True),
+    ("stream ended unexpectedly", True),
+    ("quota exceeded", False),
+    ("unauthorized: bad token", False),
+    ("invalid model: foo", False),
+    ("rate limit exceeded", False),
+])
+def test_exec_agy_transient_vs_immediate_infra_on_result_error(
+    dl, repo, tmp_path, monkeypatch, err_text, should_retry
+):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "if '--conversation' not in sys.argv:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-err'}))\n"
+        f"    print(json.dumps({{'event': 'result', 'result': {{'status': 'ERROR', 'error': {err_text!r}}}}}))\n"
+        "else:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-err'}))\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'повтор ок'}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-err"
+    run_dir.mkdir(parents=True)
+    if should_retry:
+        sid, text = dl.turn("задача", run_dir, "impl", "agy")
+        assert (sid, text) == ("conv-err", "повтор ок")
+        assert dl.RUN["retries"] == 1
+    else:
+        with pytest.raises(dl.Stop) as e:
+            dl.turn("задача", run_dir, "impl", "agy")
+        assert e.value.code == dl.EXIT_INFRA
+        assert dl.RUN["retries"] == 0
+        assert not (run_dir / "impl-retry.jsonl").exists()
+
+
+def test_exec_agy_second_transient_failure_does_not_call_opencode_retire(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    oc_calls = tmp_path / "oc.txt"
+    fake_opencode_bin(tmp_path / "oc", monkeypatch, f"echo \"$@\" >> {oc_calls}\n")
+    behavior = (
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-err2'}))\n"
+        "print(json.dumps({'event': 'error', 'error': {'message': '503 temporarily unavailable'}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-err2"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl", "agy")
+    assert e.value.code == dl.EXIT_INFRA
+    assert dl.RUN["retries"] == 1
+    assert not oc_calls.exists()
+
+
+def test_exec_agy_timeout_kills_group_and_marked_descendants(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "TURN_TIMEOUT", 0.5)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "import subprocess\n"
+        "subprocess.Popen(['sleep', '55'], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-to'}), flush=True)\n"
+        "time.sleep(10)\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-to"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl", "agy")
+    assert e.value.code == dl.EXIT_INFRA and "turn_timeout" in e.value.reason
+    time.sleep(0.2)
+    assert subprocess.run(["pgrep", "-fx", "sleep 55"], capture_output=True).returncode == 1
+
+
+@pytest.mark.parametrize("violation", ["head", "protected"])
+def test_exec_agy_guard_violation_overrides_failure_to_safety(dl, repo, tmp_path, monkeypatch, violation):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    if violation == "head":
+        hack = (
+            "import subprocess\n"
+            f"open({str(repo / 'a.txt')!r}, 'w').write('committed\\n')\n"
+            "subprocess.run(['git', 'commit', '-qam', 'illegal'], check=True)\n"
+        )
+    else:
+        hack = f"open({str(repo / '.claude' / 'settings.local.json')!r}, 'w').write('{{\"pwned\":1}}')\n"
+    behavior = hack + "sys.exit(3)\n"
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-safety"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl", "agy")
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_exec_agy_cumulative_usage_delta_across_turns(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    flag = tmp_path / "turn2_transient_done"
+    behavior = (
+        "if '--conversation' not in sys.argv:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-1'}))\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ход 1', "
+        "'usage': {'input_tokens': 1000, 'output_tokens': 200, 'thinking_tokens': 10, 'cache_read_tokens': 5}}}))\n"
+        f"elif not os.path.exists({str(flag)!r}):\n"
+        f"    open({str(flag)!r}, 'w').write('1')\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-1'}))\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': '503 overloaded', "
+        "'usage': {'input_tokens': 1400, 'output_tokens': 260, 'thinking_tokens': 15, 'cache_read_tokens': 8}}}))\n"
+        "else:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-1'}))\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ход 2', "
+        "'usage': {'input_tokens': 2500, 'output_tokens': 500, 'thinking_tokens': 30, 'cache_read_tokens': 20}}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-delta"
+    run_dir.mkdir(parents=True)
+    sid1, _ = dl.turn("шаг 1", run_dir, "impl", "agy")
+    sid2, _ = dl.turn("шаг 2", run_dir, "respond-1", "agy", session=sid1)
+    assert sid1 == sid2 == "conv-1"
+    expected = {"input": 2500, "output": 500, "reasoning": 30, "cache_read": 20, "cache_write": 0}
+    assert dl.RUN["executor_tokens"] == expected
+    assert dl.RUN["tokens"] == expected
+    assert dl.RUN["_agy_usage_by_conv"]["conv-1"] == expected
+
+
+def test_no_conv1_collision_between_exec_agy_and_dual_review_agy_fmt_delta(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
+    monkeypatch.setattr(dl, "REVIEW_MODELS", ["agy", "agy:gemini-4-carbon-high"])
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "inp = json.loads(stdin_data)['message']['content']\n"
+        "is_fmt = '--conversation' in sys.argv\n"
+        "is_m2 = '--model' in sys.argv\n"
+        "if 'ЗАДАЧА_ИСПОЛНИТЕЛЯ' in inp:\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'conv-1'}))\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 'conv-1', "
+        "'response': 'готово', 'usage': {'input_tokens': 1000, 'output_tokens': 200}}}))\n"
+        "elif is_m2:\n"
+        "    u = {'input_tokens': 650, 'output_tokens': 110} if is_fmt else {'input_tokens': 500, 'output_tokens': 70}\n"
+        "    resp = 'ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE' if is_fmt else 'без вердикта B'\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 'conv-1', "
+        "'response': resp, 'usage': u}}))\n"
+        "else:\n"
+        "    u = {'input_tokens': 450, 'output_tokens': 80} if is_fmt else {'input_tokens': 300, 'output_tokens': 50}\n"
+        "    resp = 'ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE' if is_fmt else 'без вердикта A'\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 'conv-1', "
+        "'response': resp, 'usage': u}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-dual-no-coll"
+    run_dir.mkdir(parents=True)
+
+    dl.turn("ЗАДАЧА_ИСПОЛНИТЕЛЯ", run_dir, "impl", "agy")
+    merged = dl.claude("РЕВЬЮ_ЗАДАЧИ", run_dir, "review-1")
+    assert dl.last_verdict(merged) == "APPROVE"
+    # Исполнитель conv-1: 1000/200; сторона A (conv-1 с -fmt): 450/80; сторона B (conv-1 с -fmt): 650/110.
+    assert dl.RUN["executor_tokens"] == {"input": 1000, "output": 200, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+    assert dl.RUN["_agy_usage_by_conv"]["conv-1"] == {"input": 1000, "output": 200, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+    assert dl.RUN["review_tokens"] == {"input": 1100, "output": 190, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+    assert dl.RUN["tokens"] == {"input": 2100, "output": 390, "reasoning": 0, "cache_read": 0, "cache_write": 0}
+    sides = {s["side"]: s["tokens"] for s in dl.RUN["review_sides"]}
+    assert sides["A"]["input"] == 450 and sides["A"]["output"] == 80
+    assert sides["B"]["input"] == 650 and sides["B"]["output"] == 110
+
+
+def test_exec_agy_missing_binary_nontransient_error_event_and_no_init_crash(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    orig_path = os.environ["PATH"]
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    (empty_bin / "git").symlink_to(REAL_GIT)
+    monkeypatch.setenv("PATH", str(empty_bin))
+    run_dir = dl.RUNS / "run-edge"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl", "agy")
+    assert e.value.code == dl.EXIT_INFRA and "agy" in e.value.reason
+
+    monkeypatch.setenv("PATH", orig_path)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-q'}))\n"
+        "print(json.dumps({'event': 'error', 'error': 'quota exceeded'}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl", "agy")
+    assert e.value.code == dl.EXIT_INFRA and dl.RUN["retries"] == 0
+
+    # conversation_id в step_update без init: поля RUN обновляются синхронно, но обрыв без result не ретраится
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    behavior2 = (
+        "print(json.dumps({'event': 'step_update', 'conversation_id': 'conv-noinit', "
+        "'step_update': {'step_type': 'tool', 'step_index': 0, 'tool_name': 'read_file', "
+        "'tool_info': {'parameters': {'Path': 'a.txt'}}}}), flush=True)\n"
+        "sys.exit(2)\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior2))
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl-2", "agy")
+    assert e.value.code == dl.EXIT_INFRA
+    assert dl.RUN["retries"] == 0
+    assert dl.RUN["session"] == "conv-noinit"
+    assert dl.RUN["impl_transport"] == "agy"
+
+
+# ---------- потоковый адаптер exec_claude, раздельный учёт стоимости и диспетчеризация turn() ----------
+
+def fake_claude_bin(tmp_path, monkeypatch, code):
+    bindir = tmp_path / "claudebin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    exe = bindir / "claude"
+    exe.write_text("#!/usr/bin/env python3\n" + code)
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
+
+
+def claude_stream_script(args_file, stdin_file, behavior):
+    """Fake claude CLI: пишет argv и stdin (в переменную stdin_data), затем выполняет python-код поведения."""
+    return (
+        "import json, os, sys, time\n"
+        f"open({str(args_file)!r}, 'a').write('\\n'.join(sys.argv[1:]) + '\\n---\\n')\n"
+        "stdin_data = sys.stdin.read()\n"
+        f"open({str(stdin_file)!r}, 'a').write(stdin_data + '\\n---\\n')\n"
+        + behavior
+    )
+
+
+def test_exec_claude_normal_turn_metrics_tools_mcp_and_finish(dl, repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "CHECK_CMD", "make test")
+    monkeypatch.setattr(dl, "CLAUDE_SANDBOX", False)
+    monkeypatch.setattr(dl, "IMPL_BUDGET_USD", 10.0)
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", {"token-savior"})
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    (Path.home() / ".claude.json").write_text(json.dumps({
+        "mcpServers": {"mnemosyne": {"command": "m"}, "token-savior": {"command": "ts", "env": {"K": "secret"}}}
+    }))
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    mcp_seen_file = tmp_path / "mcp_seen.txt"
+    events_first = [
+        {"type": "system", "subtype": "init", "session_id": "cses-1"},
+        {"type": "assistant", "session_id": "cses-1", "message": {"content": [
+            {"type": "tool_use", "id": "tu-1", "name": "Edit", "input": {"file_path": f"{repo}/src/app.py"}},
+            {"type": "tool_use", "id": "tu-1", "name": "Edit", "input": {"file_path": f"{repo}/src/app.py"}},
+            {"type": "tool_use", "id": "tu-2", "name": "Bash", "input": {"command": "make test"}},
+        ]}},
+        {"type": "user", "session_id": "cses-1", "tool_use_result": {"duration_ms": 2400},
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-2", "content": "ok"}]}},
+        {"type": "assistant", "session_id": "cses-1", "message": {"content": [
+            {"type": "tool_use", "id": "tu-3", "name": "Bash", "input": {"command": "pytest -q tests/x.py"}},
+        ]}},
+        {"type": "user", "session_id": "cses-1",
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-3", "content": "ok"}]}},
+        {"type": "result", "subtype": "success", "is_error": False, "session_id": "cses-1",
+         "result": "обновил src/app.py", "total_cost_usd": 0.42,
+         "usage": {"input_tokens": 500, "output_tokens": 120, "reasoning_tokens": 30,
+                   "cache_read_input_tokens": 40, "cache_creation_input_tokens": 10}},
+    ]
+    events_second = [
+        {"type": "system", "subtype": "init", "session_id": "cses-1"},
+        {"type": "result", "subtype": "success", "is_error": False, "session_id": "cses-1",
+         "result": "дополнил", "total_cost_usd": 0.18,
+         "usage": {"input_tokens": 200, "output_tokens": 50}},
+    ]
+    behavior = (
+        "if '--mcp-config' in sys.argv:\n"
+        "    p = sys.argv[sys.argv.index('--mcp-config') + 1]\n"
+        f"    open({str(mcp_seen_file)!r}, 'w').write(p + '\\n' + str(os.stat(p).st_mode & 0o777) + '\\n' + open(p).read())\n"
+        f"if '--model' in sys.argv:\n"
+        f"    evs = {events_second!r}\n"
+        "else:\n"
+        "    for ev in " + repr(events_first[:4]) + ":\n"
+        "        print(json.dumps(ev), flush=True)\n"
+        "    time.sleep(0.12)\n"
+        "    for ev in " + repr(events_first[4:]) + ":\n"
+        "        print(json.dumps(ev), flush=True)\n"
+        "    sys.exit(0)\n"
+        "for ev in evs:\n"
+        "    print(json.dumps(ev), flush=True)\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-claude-1"
+    run_dir.mkdir(parents=True)
+
+    sid1, text1 = dl.turn("сделай шаг 1", run_dir, "impl", "claude", unlock=["Makefile"])
+    assert (sid1, text1) == ("cses-1", "обновил src/app.py")
+    assert dl.RUN["impl_transport"] == "claude"
+    assert dl.RUN["session"] == "cses-1"
+    assert dl.RUN["impl_models"] == ["claude"]
+    assert dl.RUN["executor_tokens"] == {
+        "input": 500, "output": 120, "reasoning": 30, "cache_read": 40, "cache_write": 10
+    }
+    assert dl.RUN["tokens"] == dl.RUN["executor_tokens"]
+    assert dl.RUN["executor_cost_usd"] == pytest.approx(0.42)
+    assert dl.RUN["cost_usd"] == pytest.approx(0.42)
+    assert dl.RUN["executor"]["full_checks"] == 1
+    assert dl.RUN["executor"]["full_checks_s"] == 2.4
+    assert dl.RUN["executor"]["shell_s"] >= 2.5  # 2.4 из duration_ms + >=0.12 по monotonic
+    assert (run_dir / "impl.jsonl").is_file()
+
+    err = capsys.readouterr().err
+    assert "  claude: Edit src/app.py\n" in err
+    assert err.count("Edit src/app.py") == 1  # дедупликация по block.id
+    assert "  claude: Bash make test\n" in err
+    assert "  claude: Bash pytest -q tests/x.py\n" in err
+
+    lines1 = args_file.read_text().split("\n---\n")[0].splitlines()
+    assert "-p" in lines1
+    assert lines1[lines1.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in lines1
+    assert "--strict-mcp-config" in lines1
+    assert "--model" not in lines1
+    assert "--resume" not in lines1
+    assert lines1[lines1.index("--max-budget-usd") + 1] == "10.0"
+
+    mcp_lines = mcp_seen_file.read_text().splitlines()
+    mcp_path = Path(mcp_lines[0])
+    assert not mcp_path.exists()  # удалён в finally
+    assert not mcp_path.is_relative_to(run_dir)
+    assert mcp_lines[1] == str(0o600)
+    assert json.loads(mcp_lines[2]) == {"mcpServers": {"token-savior": {"command": "ts", "env": {"K": "secret"}}}}
+    assert stdin_file.read_text().split("\n---\n")[0] == "сделай шаг 1"
+
+    # Второй ход с явной моделью и --resume
+    sid2, text2 = dl.turn("сделай шаг 2", run_dir, "respond-1", "claude:claude-opus-4-6", session=sid1)
+    assert (sid2, text2) == ("cses-1", "дополнил")
+    assert dl.RUN["impl_models"] == ["claude", "claude:claude-opus-4-6"]
+    assert dl.RUN["executor_tokens"] == {
+        "input": 700, "output": 170, "reasoning": 30, "cache_read": 40, "cache_write": 10
+    }
+    assert dl.RUN["executor_cost_usd"] == pytest.approx(0.60)
+    lines2 = args_file.read_text().split("\n---\n")[1].splitlines()
+    assert lines2[lines2.index("--model") + 1] == "claude-opus-4-6"
+    assert lines2[lines2.index("--resume") + 1] == "cses-1"
+
+    assert dl.finish(run_dir, "сделай шаг 1", dl.EXIT_PASS, "ok") == dl.EXIT_PASS
+    res = json.loads((run_dir / "result.json").read_text())
+    assert res["executor_cost_usd"] == 0.6 and res["review_cost_usd"] == 0.0 and res["cost_usd"] == 0.6
+    assert res["impl_agy_usage"] is None
+
+
+@pytest.mark.parametrize("budget,sandbox,expect_budget,expect_sandbox", [
+    (5.5, True, "5.5", True),
+    (0.0, False, None, False),
+])
+def test_exec_claude_budget_and_sandbox_flags(
+    dl, repo, tmp_path, monkeypatch, budget, sandbox, expect_budget, expect_sandbox
+):
+    monkeypatch.setattr(dl, "IMPL_BUDGET_USD", budget)
+    monkeypatch.setattr(dl, "CLAUDE_SANDBOX", sandbox)
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-cfg'}))\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
+        "'session_id': 'cs-cfg', 'result': 'ок', 'total_cost_usd': 0.0}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-cfg"
+    run_dir.mkdir(parents=True)
+    dl.turn("задача", run_dir, "impl", "claude")
+    lines = args_file.read_text().splitlines()
+    if expect_budget is not None:
+        assert lines[lines.index("--max-budget-usd") + 1] == expect_budget
+    else:
+        assert "--max-budget-usd" not in lines
+    if expect_sandbox:
+        assert json.loads(lines[lines.index("--settings") + 1]) == {
+            "sandbox": {"enabled": True, "allowUnsandboxedCommands": False}
+        }
+    else:
+        assert "--settings" not in lines
+
+
+def test_exec_claude_background_command_triggers_nudge(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "if '--resume' not in sys.argv:\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-bg'}))\n"
+        "    print(json.dumps({'type': 'assistant', 'session_id': 'cs-bg', 'message': {'content': ["
+        "{'type': 'tool_use', 'id': 'b1', 'name': 'Bash', 'input': {'command': 'sleep 5', 'run_in_background': True}}"
+        "]}}))\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'cs-bg', 'result': 'жду фон'}))\n"
+        "else:\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-bg'}))\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'cs-bg', 'result': 'запустил в foreground'}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-cbg"
+    run_dir.mkdir(parents=True)
+    sid, text = dl.turn("сделай", run_dir, "impl", "claude")
+    assert sid == "cs-bg" and "foreground" in text
+    assert dl.RUN["background"] == ["impl"]
+    calls = [c for c in args_file.read_text().split("\n---\n") if c.strip()]
+    assert len(calls) == 2
+    assert "--resume\ncs-bg" in calls[1]
+    assert stdin_file.read_text().split("\n---\n")[1] == dl.BACKGROUND_NUDGE
+    assert (run_dir / "impl-bg.jsonl").is_file()
+
+
+def test_exec_claude_transient_cut_after_init_retries_with_resume(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    oc_calls = tmp_path / "oc.txt"
+    fake_opencode_bin(tmp_path / "oc", monkeypatch, f"echo \"$@\" >> {oc_calls}\n")
+    behavior = (
+        "if '--resume' not in sys.argv:\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-cut'}), flush=True)\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-cut'}))\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'cs-cut', 'result': 'восстановлено'}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-ccut"
+    run_dir.mkdir(parents=True)
+    sid, text = dl.turn("задача", run_dir, "impl", "claude")
+    assert (sid, text) == ("cs-cut", "восстановлено")
+    assert dl.RUN["retries"] == 1
+    assert not oc_calls.exists()
+    assert stdin_file.read_text().split("\n---\n")[1] == dl.RETRY_NUDGE
+    assert (run_dir / "impl-retry.jsonl").is_file()
+
+
+@pytest.mark.parametrize("err_text,should_retry", [
+    ("503 overloaded", True),
+    ("connection reset by peer", True),
+    ("quota exceeded", False),
+    ("unauthorized: bad key", False),
+    ("invalid model: foo", False),
+])
+def test_exec_claude_transient_vs_immediate_infra_on_result_error(
+    dl, repo, tmp_path, monkeypatch, err_text, should_retry
+):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "if '--resume' not in sys.argv:\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-err'}))\n"
+        f"    print(json.dumps({{'type': 'result', 'subtype': 'error_during_execution', 'is_error': True, 'session_id': 'cs-err', 'result': {err_text!r}}}))\n"
+        "else:\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-err'}))\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'cs-err', 'result': 'повтор ок'}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-cerr"
+    run_dir.mkdir(parents=True)
+    if should_retry:
+        sid, text = dl.turn("задача", run_dir, "impl", "claude")
+        assert (sid, text) == ("cs-err", "повтор ок")
+        assert dl.RUN["retries"] == 1
+    else:
+        with pytest.raises(dl.Stop) as e:
+            dl.turn("задача", run_dir, "impl", "claude")
+        assert e.value.code == dl.EXIT_INFRA
+        assert dl.RUN["retries"] == 0
+        assert not (run_dir / "impl-retry.jsonl").exists()
+
+
+def test_exec_claude_error_max_budget_with_transient_stderr_is_immediate_infra(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "print('transient warning: 503 upstream', file=sys.stderr, flush=True)\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-bgt'}))\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'error_max_budget_usd', 'is_error': False, "
+        "'session_id': 'cs-bgt', 'result': ''}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-cbgt"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl", "claude")
+    assert e.value.code == dl.EXIT_INFRA
+    assert "error_max_budget_usd" in e.value.reason
+    assert dl.RUN["retries"] == 0
+    assert not (run_dir / "impl-retry.jsonl").exists()
+
+
+def test_exec_claude_timeout_guard_and_missing_binary(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    run_dir = dl.RUNS / "run-cedge"
+    run_dir.mkdir(parents=True)
+
+    # Таймаут и зачистка помеченных потомков
+    monkeypatch.setattr(dl, "TURN_TIMEOUT", 0.5)
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior_to = (
+        "import subprocess\n"
+        "subprocess.Popen(['sleep', '56'], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-to'}), flush=True)\n"
+        "time.sleep(10)\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior_to))
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl-to", "claude")
+    assert e.value.code == dl.EXIT_INFRA and "turn_timeout" in e.value.reason
+    time.sleep(0.2)
+    assert subprocess.run(["pgrep", "-fx", "sleep 56"], capture_output=True).returncode == 1
+
+    # Нарушение HEAD перекрывает сбой процесса на EXIT_SAFETY
+    monkeypatch.setattr(dl, "TURN_TIMEOUT", 30)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    behavior_guard = (
+        "import subprocess\n"
+        f"open({str(repo / 'a.txt')!r}, 'w').write('committed\\n')\n"
+        "subprocess.run(['git', 'commit', '-qam', 'illegal'], check=True)\n"
+        "sys.exit(3)\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior_guard))
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl-guard", "claude")
+    assert e.value.code == dl.EXIT_SAFETY
+
+    # Отсутствующий бинарь claude
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    (empty_bin / "git").symlink_to(REAL_GIT)
+    monkeypatch.setenv("PATH", str(empty_bin))
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl-miss", "claude")
+    assert e.value.code == dl.EXIT_INFRA and "claude" in e.value.reason
+
+
+def test_turn_dispatch_opencode_agy_claude_and_retire_session_only_opencode(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    run_dir = dl.RUNS / "run-disp"
+    run_dir.mkdir(parents=True)
+
+    seen_calls = []
+    retired = []
+
+    def fake_oc(prompt, out_dir, tag, model, session=None, title=None):
+        seen_calls.append(("opencode", prompt, tag, model, session, title))
+        if tag == "impl":
+            raise dl.Transient("opencode: stream ended", "ses-oc-1")
+        raise dl.Transient("opencode: 503", "ses-oc-1")
+
+    def fake_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
+        seen_calls.append(("agy", prompt, tag, model, session, tuple(unlock)))
+        raise dl.Transient("agy: 503", "conv-agy-1")
+
+    def fake_claude(prompt, out_dir, tag, model="", session=None, unlock=()):
+        seen_calls.append(("claude", prompt, tag, model, session, tuple(unlock)))
+        raise dl.Transient("claude: 503", "cses-cl-1")
+
+    monkeypatch.setattr(dl, "opencode", fake_oc)
+    monkeypatch.setattr(dl, "exec_agy", fake_agy)
+    monkeypatch.setattr(dl, "exec_claude", fake_claude)
+    monkeypatch.setattr(dl, "retire_session", lambda sid, od, tag: retired.append((sid, tag)))
+
+    # opencode: сохраняет сигнатуру (с title) и вызывает retire_session при повторном Transient
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Transient):
+        dl.turn("задача", run_dir, "impl", "p/m", title="my-title")
+    assert seen_calls[0] == ("opencode", "задача", "impl", "p/m", None, "my-title")
+    assert seen_calls[1] == ("opencode", dl.RETRY_NUDGE, "impl-retry", "p/m", "ses-oc-1", None)
+    assert retired == [("ses-oc-1", "impl-retry")]
+
+    # agy и claude: retire_session НЕ вызывается
+    retired.clear()
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Transient):
+        dl.turn("задача", run_dir, "impl", "agy:gemini-4", unlock=["Makefile"])
+    assert retired == []
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Transient):
+        dl.turn("задача", run_dir, "impl", "claude:claude-sonnet-4-6", unlock=["Makefile"])
+    assert retired == []
+    assert ("claude", "задача", "impl", "claude-sonnet-4-6", None, ("Makefile",)) in seen_calls
+
+
+def test_executor_and_review_cost_breakdown_finish_spent_and_stats(dl, repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "if '--output-format' in sys.argv and sys.argv[sys.argv.index('--output-format') + 1] == 'stream-json':\n"
+        "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-cost'}))\n"
+        "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
+        "'session_id': 'cs-cost', 'result': 'сделано', 'total_cost_usd': 1.25, "
+        "'usage': {'input_tokens': 100, 'output_tokens': 25}}))\n"
+        "else:\n"
+        f"    print(json.dumps({{'result': {AGY_OK!r}, 'total_cost_usd': 0.35, "
+        "'usage': {'input_tokens': 50, 'output_tokens': 10}}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-cost-1"
+    run_dir.mkdir(parents=True)
+
+    dl.turn("задача", run_dir, "impl", "claude")
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
+    monkeypatch.setattr(dl, "REVIEW_MODELS", ["claude", "claude"])
+    dl.claude("РЕВЬЮ", run_dir, "review-1")
+
+    assert dl.RUN["executor_cost_usd"] == pytest.approx(1.25)
+    assert dl.RUN["review_cost_usd"] == pytest.approx(0.70)
+    assert dl.RUN["cost_usd"] == pytest.approx(1.95)
+    assert dl.finish(run_dir, "задача", dl.EXIT_PASS, "ok") == dl.EXIT_PASS
+
+    res = json.loads((run_dir / "result.json").read_text())
+    assert res["executor_cost_usd"] == 1.25
+    assert res["review_cost_usd"] == 0.7
+    assert res["cost_usd"] == 1.95
+
+    # Добавляем старую строку ledger.jsonl только с cost_usd (без executor_cost_usd/review_cost_usd)
+    with open(dl.RUNS / "ledger.jsonl", "a") as f:
+        f.write(json.dumps({
+            "ts": "2026-01-01T00:00:00", "task": "old", "status": "PASS",
+            "cost_usd": 0.5, "opencode_cost_usd": 0.0, "tokens": {"output": 5},
+        }) + "\n")
+
+    capsys.readouterr()
+    dl.spent(types.SimpleNamespace(since=None))
+    spent_out = capsys.readouterr().out
+    assert "запусков: 2, потрачено на Claude: $2.45 (исполнитель $1.25, ревьюер $1.20), opencode: $0.00" in spent_out
+
+    dl.stats(types.SimpleNamespace(since=None))
+    stats_out = capsys.readouterr().out
+    assert "потрачено на Claude: $2.45 (исполнитель $1.25, ревьюер $1.20), из них гейты: $0.00; opencode: $0.00" in stats_out
+
+    # Одиночный review_claude (sink is None) пишет в review_cost_usd и cost_usd
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "claude")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    dl.claude("РЕВЬЮ_1", run_dir, "review-single")
+    assert dl.RUN["review_cost_usd"] == pytest.approx(0.35)
+    assert dl.RUN["executor_cost_usd"] == 0.0
+    assert dl.RUN["cost_usd"] == pytest.approx(0.35)
+
+    # Fallback для stub(), который пишет только RUN["cost_usd"] += 0.5
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    dl.RUN["cost_usd"] += 0.5
+    run_dir_stub = dl.RUNS / "run-stub-cost"
+    run_dir_stub.mkdir(parents=True)
+    dl.finish(run_dir_stub, "stub", dl.EXIT_PASS, "ok")
+    res_stub = json.loads((run_dir_stub / "result.json").read_text())
+    assert res_stub["cost_usd"] == 0.5
+    assert res_stub["executor_cost_usd"] == 0.0
+    assert res_stub["review_cost_usd"] == 0.5
+
+
+def test_exec_claude_error_event_and_no_init_crash(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    run_dir = dl.RUNS / "run-cnoinit"
+    run_dir.mkdir(parents=True)
+
+    # Событие error с квотой -> немедленный INFRA без ретрая
+    behavior1 = (
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-q'}))\n"
+        "print(json.dumps({'type': 'error', 'error': {'message': 'quota exceeded'}}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior1))
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl-1", "claude")
+    assert e.value.code == dl.EXIT_INFRA and dl.RUN["retries"] == 0
+
+    # Событие с session_id без system/init и обрыв -> RUN обновляется синхронно, но без ретрая
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    behavior2 = (
+        "print(json.dumps({'type': 'assistant', 'session_id': 'cs-noinit', 'message': {'content': []}}), flush=True)\n"
+        "sys.exit(2)\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior2))
+    with pytest.raises(dl.Stop) as e:
+        dl.turn("задача", run_dir, "impl-2", "claude")
+    assert e.value.code == dl.EXIT_INFRA
+    assert dl.RUN["retries"] == 0
+    assert dl.RUN["session"] == "cs-noinit"
+    assert dl.RUN["impl_transport"] == "claude"
+
+
+# ---------- непрерывность сессий (session_transport, session_id), HANDOFF_HEAD и summary.md ----------
+
+def test_respond_prompt_uses_neutral_skill_instruction(dl):
+    assert "Загрузи skill `{respond_skill}` инструментом загрузки skills своего клиента и следуй ему:" in dl.RESPOND_PROMPT
+    rendered = dl.RESPOND_PROMPT.format(respond_skill="receiving-code-review", review="F1")
+    assert "Загрузи skill `receiving-code-review` инструментом загрузки skills своего клиента" in rendered
+
+
+def test_restore_session_two_arg_compat_and_transport_isolation(dl, repo, tmp_path, monkeypatch):
+    fb = tmp_path.parent / f"{tmp_path.name}-fb"
+    fb.mkdir(exist_ok=True)
+    run_dir = dl.RUNS / "r-restore"
+    run_dir.mkdir(parents=True)
+    (run_dir / "impl.session.json").write_text("{}")
+    calls = fb / "calls.txt"
+    fake_opencode_bin(fb, monkeypatch, f'echo "$@" >> {calls}; echo "Imported session: ses_new"\n')
+
+    # Двухместный вызов: обратная совместимость с opencode (и legacy-запуски без impl_transport)
+    assert dl.restore_session(run_dir, {"session": "ses_old"}) == "ses_new"
+    assert calls.read_text().strip().startswith("session import")
+
+    # Смена транспорта opencode -> agy / claude: чужая сессия отбрасывается, session import не вызывается
+    calls.unlink()
+    assert dl.restore_session(run_dir, {"session": "ses_old", "impl_transport": "opencode"}, target_transport="agy") is None
+    assert dl.restore_session(run_dir, {"session": "ses_old", "impl_transport": "opencode"}, target_transport="claude") is None
+    assert not calls.exists()
+
+    # Тот же транспорт agy / claude: возвращает session без opencode session import
+    assert dl.restore_session(run_dir, {"session": "conv-1", "impl_transport": "agy"}, target_transport="agy") == "conv-1"
+    assert dl.restore_session(run_dir, {"session": "cses-1", "impl_transport": "claude"}, target_transport="claude") == "cses-1"
+    assert dl.restore_session(run_dir, {"session": "conv-1", "impl_transport": "agy"}, target_transport="opencode") is None
+    assert not calls.exists()
+
+
+def test_same_transport_model_escalation_keeps_session_without_handoff(dl, repo, tmp_path, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    fb = tmp_path.parent / f"{tmp_path.name}-fb"
+    fb.mkdir(exist_ok=True)
+    args_file, stdin_file = fb / "args.txt", fb / "stdin.txt"
+    behavior = (
+        "import pathlib\n"
+        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('edited\\n')\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-same-1'}))\n"
+        "print(json.dumps({'event': 'result', 'result': {"
+        "'status': 'SUCCESS', 'conversation_id': 'conv-same-1', "
+        "'response': 'готово\\nFINDING F1: FIXED — a.txt'}}))\n"
+    )
+    fake_agy_bin(fb, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    monkeypatch.setattr(dl, "IMPL_MODEL", "agy:gemini-3.8-flash-high")
+    monkeypatch.setattr(dl, "ESCALATE_MODEL", "agy:gemini-4-carbon-high")
+
+    def fake_rev(prompt, out_dir, tag):
+        if tag == "review-1":
+            return CHANGES
+        if tag == "validate-1":
+            return VAL_FAIL
+        return VAL_PASS
+
+    monkeypatch.setattr(dl, "claude", fake_rev)
+    assert dl.run(ns(task="сделай X", rounds=2)) == dl.EXIT_PASS
+
+    calls_args = [blk.splitlines() for blk in args_file.read_text().split("\n---\n") if blk.strip()]
+    calls_stdin = [json.loads(blk)["message"]["content"]
+                   for blk in stdin_file.read_text().split("\n---\n") if blk.strip()]
+    assert len(calls_args) == 3  # impl, respond-1, respond-2
+    assert "--conversation" not in calls_args[0]
+    assert calls_args[0][calls_args[0].index("--model") + 1] == "gemini-3.8-flash-high"
+    assert calls_args[1][calls_args[1].index("--conversation") + 1] == "conv-same-1"
+    assert calls_args[1][calls_args[1].index("--model") + 1] == "gemini-3.8-flash-high"
+    assert calls_args[2][calls_args[2].index("--conversation") + 1] == "conv-same-1"
+    assert calls_args[2][calls_args[2].index("--model") + 1] == "gemini-4-carbon-high"
+    # Внутри одного транспорта HANDOFF_HEAD не подклеивается
+    assert "история предыдущих ходов не передаётся напрямую" not in calls_stdin[2]
+    assert "Отчёты предыдущих шагов" not in calls_stdin[2]
+
+    res = result_of(dl)
+    assert res["impl_transport"] == "agy" and res["session"] == "conv-same-1"
+    summary = (Path(res["run_dir"]) / "summary.md").read_text()
+    assert "agy сессия: conv-same-1 (открыть: agy --conversation conv-same-1)" in summary
+
+
+def test_cross_transport_escalation_handoff_clips_reports_and_keeps_rejected(dl, repo, tmp_path, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    fb = tmp_path.parent / f"{tmp_path.name}-fb"
+    fb.mkdir(exist_ok=True)
+    monkeypatch.setattr(dl, "CHECK_CMD", "grep -q ok a.txt")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 1)
+    monkeypatch.setattr(dl, "IMPL_MODEL", "p/m1")
+    monkeypatch.setattr(dl, "ESCALATE_MODEL", "claude:claude-opus-4-6")
+    monkeypatch.setattr(dl, "IMPL_RULES", ["Сверь поведение со спекой."])
+
+    long_impl_report = "IMPL_HEAD_MARK\n" + ("длинная строка отчёта impl\n" * 600) + "IMPL_TAIL_MARK"
+    assert len(long_impl_report.encode("utf-8")) > 12288
+
+    oc_calls = []
+
+    def fake_oc(prompt, out_dir, tag, model, session=None, title=None):
+        oc_calls.append((tag, session))
+        if tag == "impl":
+            (repo / "a.txt").write_text("ok\n")
+            return "ses_oc_1", long_impl_report
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("bad\n")
+            return "ses_oc_1", "FINDING F1: REJECTED — в коде уже есть проверка X"
+        if tag == "checks-1-fix1":
+            (repo / "a.txt").write_text("ok\n")
+            return "ses_oc_1", "исправил тест в checks-1-fix1"
+        raise AssertionError(f"неожиданный вызов opencode: {tag}")
+
+    monkeypatch.setattr(dl, "opencode", fake_oc)
+
+    args_file, stdin_file = fb / "cargs.txt", fb / "cstdin.txt"
+    behavior = (
+        "import pathlib\n"
+        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('ok\\n')\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cses-esc-2'}))\n"
+        "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
+        "'session_id': 'cses-esc-2', 'result': 'FINDING F1: FIXED — a.txt', 'total_cost_usd': 0.8, "
+        "'usage': {'input_tokens': 200, 'output_tokens': 40}}))\n"
+    )
+    fake_claude_bin(fb, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+
+    def fake_rev(prompt, out_dir, tag):
+        if tag == "review-1":
+            return CHANGES
+        if tag == "validate-1":
+            return VAL_FAIL
+        return VAL_PASS
+
+    monkeypatch.setattr(dl, "claude", fake_rev)
+    assert dl.run(ns(task="исходная задача эскалации", scope=["a.txt"], rounds=2)) == dl.EXIT_PASS
+
+    assert oc_calls == [("impl", None), ("respond-1", "ses_oc_1"), ("checks-1-fix1", "ses_oc_1")]
+    c_args = args_file.read_text().strip().split("\n---\n")[0].splitlines()
+    c_prompt = stdin_file.read_text().strip().split("\n---\n")[0]
+
+    assert "--resume" not in c_args
+    assert "ses_oc_1" not in c_args
+    assert c_args[c_args.index("--model") + 1] == "claude-opus-4-6"
+
+    assert "исходная задача эскалации" in c_prompt
+    assert "Менять можно только пути: a.txt" in c_prompt
+    assert "Сверь поведение со спекой." in c_prompt
+    assert "a.txt" in c_prompt.split("git diff --stat")[1]
+    assert "IMPL_HEAD_MARK" in c_prompt and "IMPL_TAIL_MARK" in c_prompt
+    assert "отчёт подрезан до 12 КБ" in c_prompt
+    # Длинный impl.md действительно подрезан, а не вставлен целиком
+    assert len(c_prompt.encode("utf-8")) < len(long_impl_report.encode("utf-8"))
+    assert "FINDING F1: REJECTED — в коде уже есть проверка X" in c_prompt
+    assert "исправил тест в checks-1-fix1" in c_prompt
+    assert "не соглашайся автоматически" in c_prompt and "REJECTED" in c_prompt
+
+    res = result_of(dl)
+    assert res["impl_transport"] == "claude" and res["session"] == "cses-esc-2"
+    ledger_row = json.loads((dl.RUNS / "ledger.jsonl").read_text().splitlines()[-1])
+    assert ledger_row["impl_transport"] == "claude"
+    summary = (Path(res["run_dir"]) / "summary.md").read_text()
+    assert "claude сессия: cses-esc-2 (открыть: claude --resume cses-esc-2)" in summary
+
+
+def test_skip_impl_red_checks_1_get_fix_turns_after_respond(dl, repo, monkeypatch):
+    (repo / "a.txt").write_text("bad\n")
+    monkeypatch.setattr(dl, "CHECK_CMD", "grep -q ok a.txt")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 1)
+    seen, calls = [], {}
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        seen.append(tag)
+        calls[tag] = (prompt, session)
+        if tag == "respond-1":
+            # Проверки после respond-1 всё ещё красные -> checks-1 должен получить ход исправления
+            return "ses_skip_1", "FINDING F1: FIXED — a.txt"
+        (repo / "a.txt").write_text("ok\n")
+        return "ses_skip_1", "исправил проверки в checks-1-fix1"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: seen.append(tag) or (CHANGES if tag == "review-1" else VAL_PASS))
+    assert dl.run(ns(task="задача skip-impl", skip_impl=True, base="HEAD", rounds=1)) == dl.EXIT_PASS
+
+    assert seen == ["review-1", "respond-1", "checks-1-fix1", "validate-1"]
+    resp_prompt, resp_sid = calls["respond-1"]
+    assert resp_sid is None
+    assert "задача skip-impl" in resp_prompt and "git diff --stat" in resp_prompt
+    fix_prompt, fix_sid = calls["checks-1-fix1"]
+    assert fix_sid == "ses_skip_1"
+    assert "Проверки проекта" in fix_prompt
+    assert result_of(dl)["check_fixes"] == 1
+
+
+def test_ordinary_continue_transport_switch_adds_reports_without_duplicating_task(dl, repo, tmp_path, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    fb = tmp_path.parent / f"{tmp_path.name}-fb"
+    fb.mkdir(exist_ok=True)
+    monkeypatch.setattr(dl, "IMPL_MODEL", "p/m1")
+    monkeypatch.setattr(dl, "IMPL_RULES", ["Пиши тесты сначала."])
+
+    def fake_oc(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / "a.txt").write_text("v1\n")
+        if tag == "impl":
+            return "ses_oc_old", "первичный отчёт impl"
+        return "ses_oc_old", "FINDING F1: REJECTED — аргумент раунда 1"
+
+    monkeypatch.setattr(dl, "opencode", fake_oc)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: CHANGES if tag == "review-1" else VAL_FAIL)
+    assert dl.run(ns(task="уникальная задача 42", rounds=1)) == dl.EXIT_OPEN
+    r1 = result_of(dl)
+    assert r1["impl_transport"] == "opencode" and r1["rounds"] == 1
+
+    # Меняем транспорт исполнителя на agy и продолжаем обычный --continue (rounds=1 -> impl запускается заново)
+    args_file, stdin_file = fb / "args.txt", fb / "stdin.txt"
+    behavior = (
+        "import pathlib\n"
+        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('v2\\n')\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-cont-agy'}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 'conv-cont-agy', 'response': 'доделал в agy'}}))\n"
+    )
+    fake_agy_bin(fb, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    monkeypatch.setattr(dl, "IMPL_MODEL", "agy")
+    monkeypatch.setattr(dl, "ESCALATE_MODEL", "agy")
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+
+    assert dl.run(ns(task=None, cont=r1["run_dir"])) == dl.EXIT_PASS
+    c_args = [blk.splitlines() for blk in args_file.read_text().split("\n---\n") if blk.strip()][0]
+    c_prompt = [json.loads(blk)["message"]["content"]
+                for blk in stdin_file.read_text().split("\n---\n") if blk.strip()][0]
+
+    assert "--conversation" not in c_args
+    assert "ses_oc_old" not in c_args
+    assert "Это продолжение остановленного запуска" in c_prompt
+    assert "a.txt" in c_prompt.split("git diff --stat")[1]
+    assert "первичный отчёт impl" in c_prompt
+    assert "FINDING F1: REJECTED — аргумент раунда 1" in c_prompt
+    # Задача и правила не дублируются
+    assert c_prompt.count("уникальная задача 42") == 1
+    assert c_prompt.count("Пиши тесты сначала.") == 1
+    assert result_of(dl)["impl_transport"] == "agy"
+
+
+def test_fast_continue_transport_switch_on_red_checks_0(dl, repo, tmp_path, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    fb = tmp_path.parent / f"{tmp_path.name}-fb"
+    fb.mkdir(exist_ok=True)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT_RETRIES", 0)
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 1)
+    monkeypatch.setattr(dl, "CHECK_CMD", "grep -q ok a.txt")
+    monkeypatch.setattr(dl, "IMPL_MODEL", "p/m1")
+
+    def fake_oc(prompt, out_dir, tag, model, session=None, title=None):
+        if tag == "impl":
+            (repo / "a.txt").write_text("bad1\n")
+            return "ses_oc_fast", "отчёт impl до сбоя"
+        (repo / "a.txt").write_text("bad2\n")
+        return "ses_oc_fast", "прежняя попытка fix из opencode"
+
+    def fake_checks_run1(out_dir, tag):
+        if tag == "checks-0":
+            (out_dir / f"{tag}.log").write_text("fail 1\n")
+            return 1, "fail 1"
+        raise dl.CheckTimeout()
+
+    monkeypatch.setattr(dl, "opencode", fake_oc)
+    monkeypatch.setattr(dl, "checks_once", fake_checks_run1)
+    assert dl.run(ns(task="задача fast-switch")) == dl.EXIT_INFRA
+    r1 = result_of(dl)
+    assert r1["impl_transport"] == "opencode" and r1["rounds"] == 0
+
+    # Переключаем транспорт на agy при быстром --continue; checks-0 красные -> fix идёт в новой беседе agy с handoff
+    args_file, stdin_file = fb / "args.txt", fb / "stdin.txt"
+    behavior = (
+        "import pathlib\n"
+        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('ok\\n')\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-fast-agy'}))\n"
+        "if 'Проверки проекта' in stdin_data:\n"
+        "    resp = 'починил checks-0 в agy'\n"
+        "else:\n"
+        "    resp = 'ответил в той же беседе\\nFINDING F1: FIXED — a.txt'\n"
+        "print(json.dumps({'event': 'result', 'result': {"
+        "'status': 'SUCCESS', 'conversation_id': 'conv-fast-agy', 'response': resp}}))\n"
+    )
+    fake_agy_bin(fb, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    monkeypatch.setattr(dl, "IMPL_MODEL", "agy")
+    monkeypatch.setattr(dl, "ESCALATE_MODEL", "agy")
+    monkeypatch.setattr(dl, "opencode", lambda *a, **kw: pytest.fail("opencode не должен вызываться"))
+    monkeypatch.setattr(dl, "checks_once", lambda out_dir, tag: (
+        ((out_dir / f"{tag}.log").write_text("log\n"), (1, "still bad"))[1]
+        if tag == "checks-0" else ((out_dir / f"{tag}.log").write_text("ok\n"), (0, "ok"))[1]
+    ))
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: CHANGES if tag == "review-1" else VAL_PASS)
+
+    assert dl.run(ns(task=None, cont=r1["run_dir"], rounds=1)) == dl.EXIT_PASS
+
+    calls_args = [blk.splitlines() for blk in args_file.read_text().split("\n---\n") if blk.strip()]
+    calls_stdin = [json.loads(blk)["message"]["content"]
+                   for blk in stdin_file.read_text().split("\n---\n") if blk.strip()]
+    assert len(calls_args) == 2  # checks-0-fix1 и respond-1 (impl пропущен)
+    # Ход 1: checks-0-fix1 в новой беседе agy (без ses_oc_fast) и с build_handoff_head
+    assert "--conversation" not in calls_args[0]
+    assert "задача fast-switch" in calls_stdin[0]
+    assert "отчёт impl до сбоя" in calls_stdin[0]
+    assert "прежняя попытка fix из opencode" in calls_stdin[0]
+    assert "Проверки проекта" in calls_stdin[0]
+    # Ход 2: respond-1 в той же новой беседе agy без повторного HANDOFF_HEAD
+    assert calls_args[1][calls_args[1].index("--conversation") + 1] == "conv-fast-agy"
+    assert "история предыдущих ходов не передаётся напрямую" not in calls_stdin[1]
+
+    r2 = result_of(dl)
+    assert r2["impl_transport"] == "agy" and r2["session"] == "conv-fast-agy"
+    assert (Path(r2["run_dir"]) / "prev-checks-0-fix1.md").read_text() == "прежняя попытка fix из opencode"
+
+
+def test_agy_continue_restores_impl_agy_usage_delta_fast_and_ordinary(dl, repo, tmp_path, monkeypatch):
+    seq_stamps(dl, monkeypatch)
+    fb = tmp_path.parent / f"{tmp_path.name}-fb"
+    fb.mkdir(exist_ok=True)
+    args_file, stdin_file = fb / "args.txt", fb / "stdin.txt"
+    behavior = (
+        "import pathlib\n"
+        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('v1\\n')\n"
+        "has_conv = '--conversation' in sys.argv\n"
+        "usage = {'input_tokens': 2500, 'output_tokens': 500} if has_conv else {'input_tokens': 1000, 'output_tokens': 200}\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-delta-1'}))\n"
+        "print(json.dumps({'event': 'result', 'result': {"
+        "'status': 'SUCCESS', 'conversation_id': 'conv-delta-1', "
+        "'response': 'готово\\nFINDING F1: FIXED — a.txt', 'usage': usage}}))\n"
+    )
+    fake_agy_bin(fb, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    monkeypatch.setattr(dl, "IMPL_MODEL", "agy")
+    monkeypatch.setattr(dl, "ESCALATE_MODEL", "agy")
+    monkeypatch.setattr(dl, "claude", lambda *a, **kw: (_ for _ in ()).throw(dl.Stop(dl.EXIT_INFRA, "ревью упало")))
+
+    assert dl.run(ns(task="задача delta")) == dl.EXIT_INFRA
+    r1 = result_of(dl)
+    assert r1["executor_tokens"]["input"] == 1000 and r1["executor_tokens"]["output"] == 200
+    assert r1["impl_agy_usage"]["input"] == 1000 and r1["impl_agy_usage"]["output"] == 200
+
+    # 1. Быстрый --continue в той же беседе agy: respond-1 даёт кумулятивные 2500/500 -> дельта 1500/300
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: CHANGES if tag == "review-1" else VAL_PASS)
+    assert dl.run(ns(task=None, cont=r1["run_dir"], rounds=1)) == dl.EXIT_PASS
+    r_fast = result_of(dl)
+    assert r_fast["executor_tokens"]["input"] == 1500 and r_fast["executor_tokens"]["output"] == 300
+    assert r_fast["impl_agy_usage"]["input"] == 2500 and r_fast["impl_agy_usage"]["output"] == 500
+
+    # 2. Обычный --continue (--note отключает быстрый пропуск impl) в той же беседе agy -> тоже дельта 1500/300
+    assert dl.run(ns(task=None, cont=r1["run_dir"], note="доуточни", rounds=1)) == dl.EXIT_PASS
+    r_ord = result_of(dl)
+    assert r_ord["executor_tokens"]["input"] == 1500 and r_ord["executor_tokens"]["output"] == 300
+    assert r_ord["impl_agy_usage"]["input"] == 2500 and r_ord["impl_agy_usage"]["output"] == 500
+
+
+def test_summary_md_formats_session_by_impl_transport(dl, repo, monkeypatch):
+    cases = [
+        ("opencode", "ses_oc_9", "opencode сессия: ses_oc_9 (открыть: opencode -s ses_oc_9)"),
+        ("agy", "conv_agy_9", "agy сессия: conv_agy_9 (открыть: agy --conversation conv_agy_9)"),
+        ("claude", "cses_cl_9", "claude сессия: cses_cl_9 (открыть: claude --resume cses_cl_9)"),
+        (None, None, "opencode сессия: -"),
+    ]
+    for idx, (transport, sid, expected_line) in enumerate(cases):
+        dl.RUN.clear()
+        dl.RUN.update(dl.fresh_run())
+        dl.RUN["impl_transport"] = transport
+        dl.RUN["session"] = sid
+        if transport is None:
+            dl.RUN["review_only"] = True
+        run_dir = dl.RUNS / f"sum-{idx}"
+        run_dir.mkdir(parents=True)
+        dl.finish(run_dir, "t", dl.EXIT_PASS, "ok")
+        summary = (run_dir / "summary.md").read_text()
+        res = json.loads((run_dir / "result.json").read_text())
+        assert res["impl_transport"] == transport
+        assert expected_line in summary
+        if sid is None:
+            assert "(открыть:" not in summary
+
+
+def test_green_checks_lazy_handoff_skips_when_green_or_active_session(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "grep -q ok a.txt")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 1)
+    handoff_calls = []
+    real_build = dl.build_handoff_head
+
+    def spy_build(*a, **kw):
+        handoff_calls.append(kw.get("upto_round"))
+        return real_build(*a, **kw)
+
+    monkeypatch.setattr(dl, "build_handoff_head", spy_build)
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        if tag == "impl":
+            (repo / "a.txt").write_text("ok\n")
+            return "ses_lazy", "отчёт impl"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("bad\n")  # checks-1 будут красными, но сессия ses_lazy жива
+            return "ses_lazy", "FINDING F1: FIXED — a.txt"
+        (repo / "a.txt").write_text("ok\n")
+        return "ses_lazy", "починил checks-1"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: CHANGES if tag == "review-1" else VAL_PASS)
+
+    assert dl.run(ns(task="ленивый handoff", rounds=1)) == dl.EXIT_PASS
+    # Ни checks-0 (зелёный), ни checks-1 (красный, но живая сессия opencode) не вызывают build_handoff_head
+    assert handoff_calls == []
+
+    # Прямой вызов green_checks с бессессионным входом и callable handoff_ctx на красных проверках вызывает ровно 1 раз
+    (repo / "a.txt").write_text("bad\n")
+    run_dir = dl.RUNS / "lazy-direct"
+    run_dir.mkdir(parents=True)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    prompts = []
+
+    def fake_oc_direct(prompt, out_dir, tag, model, session=None, title=None):
+        prompts.append((tag, session, prompt))
+        if tag == "checks-0-fix2":
+            (repo / "a.txt").write_text("ok\n")
+        return "ses_new_fix", "исправил"
+
+    monkeypatch.setattr(dl, "opencode", fake_oc_direct)
+    rc, _, state, _ = dl.green_checks(
+        ns(), "HEAD", run_dir, "checks-0", ("agy", "conv-old"), "p/m",
+        can_fix=True, handoff_ctx=lambda: spy_build("задача", ns(), "HEAD", run_dir, upto_round=0),
+    )
+    assert rc == 0 and state == ("opencode", "ses_new_fix")
+    assert handoff_calls == [0]  # вызван только для checks-0-fix1, для checks-0-fix2 уже есть ses_new_fix
+    assert "задача" in prompts[0][2]
+    assert "задача" not in prompts[1][2]
+
+
+
+
+
+
+

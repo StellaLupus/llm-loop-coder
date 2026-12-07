@@ -1,6 +1,6 @@
 ---
 name: llm-loop
-description: Отправить одну задачу в opencode, прогнать результат через независимое ревью (Claude, OpenCode или Antigravity CLI), вернуть ревью в opencode (receiving-code-review) и провалидировать. Используй, когда пользователь просит сделать задачу через конвейер opencode+claude, llm-loop или «через ревью другой моделью». Для нескольких пунктов подряд с коммитами и PR — skill llm-loop-epic.
+description: Отправить одну задачу исполнителю (OpenCode, Antigravity CLI или Claude Code), прогнать результат через независимое ревью (Claude, OpenCode или Antigravity CLI), вернуть ревью исполнителю (receiving-code-review) и провалидировать. Используй, когда пользователь просит сделать задачу через конвейер llm-loop, opencode+claude или «через ревью другой моделью». Для нескольких пунктов подряд с коммитами и PR — skill llm-loop-epic.
 ---
 
 # llm-loop
@@ -27,10 +27,13 @@ description: Отправить одну задачу в opencode, прогна�
    `reuse_green_checks = true` любой режим запуска (`--review-only`, `--skip-impl`, `--continue`, обычный `run`)
    переиспользует прошлые зелёные проверки на том же дереве и той же `check_cmd`.
    Продолжение остановленного запуска (OPEN, INFRA, SAFETY после решения пользователя; правки остались в
-   дереве): `llm-loop run --continue <каталог запуска> [--note "пояснение"]` — та же сессия opencode, задача,
-   база, `--scope` и `--unlock`. Для `INFRA` с `rounds == 0` без `--note` и при неизменившемся дереве
-   повторный ход `impl` пропускается (а если проверки уже зелёные на этом дереве — конвейер сразу переходит к
-   ревью). Если продолжить нельзя (код 64) — новый запуск с `--allow-dirty --base HEAD`.
+   дереве): `llm-loop run --continue <каталог запуска> [--note "пояснение"]` — продолжается в той же
+   сессии (если транспорт исполнителя не менялся), с той же задачей, базой, `--scope` и `--unlock`.
+   При смене транспорта в конфиге (или при межтранспортной эскалации) стартует новая сессия целевого
+   клиента с передачей контекста (исходная задача, ограничения, `git diff --stat` и прежние отчёты,
+   включая `REJECTED`, без дублирования). Для `INFRA` с `rounds == 0` без `--note` и при неизменившемся
+   дереве повторный ход `impl` пропускается (а если проверки уже зелёные на этом дереве — конвейер
+   сразу переходит к ревью). Если продолжить нельзя (код 64) — новый запуск с `--allow-dirty --base HEAD`.
    Реализация уже в дереве — `--skip-impl --base HEAD`. Только ревью и проверки ветки —
    `--review-only --base <коммит>` (merge-base с main или начало серии; ревьюер получит
    список коммитов и `--stat`). Гейт идёт только на чистом дереве: сначала закоммить пункты, иначе SAFETY;
@@ -40,7 +43,9 @@ description: Отправить одну задачу в opencode, прогна�
    прошлого гейта>`: ревьюер проверит закрытие прошлых находок и только новые изменения.
    Логи запуска пиши вне репозитория (в scratchpad), иначе они попадут в diff ревью.
 3. Не поллить. По завершении прочитай `result.json` из каталога запуска (путь печатает сам запуск; журнал — `llm-loop home`) (статус, причина, открытые
-   находки, ответы исполнителя, `leftover_findings`) и при необходимости `review-*.md` / `validate-*.md`.
+   находки, ответы исполнителя, `leftover_findings`, `impl_transport`, `executor_cost_usd`, `review_cost_usd`)
+   и при необходимости `review-*.md` / `validate-*.md`. В `summary.md` печатается клиентская команда открытия
+   сессии (`opencode -s <id>`, `agy --conversation <id>` или `claude --resume <id>`).
    Коды: 0 PASS, 1 не закрыто, 2 сбой opencode/claude/agy или таймаут, 3 нарушение безопасности,
    64 неверные аргументы или конфиг.
 4. Отчёт пользователю: вердикт, что нашёл ревьюер, что исполнитель исправил и что отклонил, состояние
@@ -54,9 +59,39 @@ description: Отправить одну задачу в opencode, прогна�
 
 ## Что нужно знать
 
-- Исполнитель идёт через `opencode run --standalone` с запретами: git push/commit и gh, правка защищённых
-  путей, **все MCP-серверы проекта** (`<сервер>_*`) и `execute` (Code Mode, через него MCP достижимы).
-  Разрешить сервер — `executor_mcp_allow`; `shared_service = true` вернёт общий сервис opencode без запретов.
+- **Транспорты и модели исполнителя (`impl_model`, `escalate_model`):** поддержаны `opencode`, `agy` и `claude`.
+  Единый формат спецификации: `claude[:модель]`, `agy[:модель]`, `opencode:провайдер/модель` или голый
+  `провайдер/модель` (для `opencode`, включая модели с `:` после `/`). Пустая модель у `agy` и `claude`
+  запускает клиент с моделью по умолчанию (без `--model`); пустой `escalate_model` равен `impl_model`.
+  Полный цикл (`epic_transport`, `impl_model`, `review_transport`) можно вести целиком на `agy`
+  (`impl_model = "agy"`, `review_transport = "agy"`, `epic_transport = "agy"`) или целиком на `claude`
+  (`impl_model = "claude"`, `review_transport = "claude"`, `epic_transport = "claude"`), либо задать
+  межтранспортную эскалацию (например `impl_model = "agy"`, `escalate_model = "claude:claude-opus-4-6"`).
+  Внутри одного транспорта все ходы продолжают ту же сессию (`--session` / `--conversation` / `--resume`);
+  при межтранспортной эскалации или `--continue` со сменой транспорта запускается новая сессия целевого
+  клиента с передачей контекста (исходная задача, ограничения, `git diff --stat` и прежние отчёты,
+  включая `REJECTED`) без дублирования.
+- **Профили, песочница и MCP исполнителя:** на всех трёх клиентах до запуска и после хода действуют
+  запреты `git commit/push/tag/config`, `gh` и правки защищённых и неразблокированных `forbidden`
+  путей (кроме отслеживаемых шаблонов вроде `.env.example`), а у `agy` и `claude` дополнительно
+  блокируются `git -c` и `git --config-env`:
+  - `opencode`: `opencode run --standalone` с запретом `execute` (Code Mode); `shared_service = true`
+    возвращает общий сервис opencode без запретов.
+  - `agy`: запускается без `--dangerously-skip-permissions` (`permissions.deny` + чтение `out_dir` и
+    глобальных skills); `agy_sandbox = true` добавляет `--sandbox` и `unsandboxed(*)` (на хостах без
+    поддержки песочницы сам `agy` CLI может игнорировать `--sandbox`, при этом `permissions.deny` и
+    `check_guards` продолжают действовать).
+  - `claude`: `claude -p --permission-mode dontAsk --strict-mcp-config`, `--disallowedTools` на
+    `git`/`gh`/сеть/защищённые и запрещённые пути; `claude_sandbox = true` включает `sandbox.enabled = true`
+    и `allowUnsandboxedCommands = false`; `impl_budget_usd` (по умолчанию `10.0`, `0` — без `--max-budget-usd`,
+    отрицательное значение — код 64) задаёт потолок хода.
+  - **Строгая fail-closed изоляция `executor_mcp_allow`:** по умолчанию запрещены все MCP-серверы; при
+    непустом списке на всех трёх клиентах разрешаются только перечисленные (в `opencode` остальные `<сервер>_*`
+    и `execute` в `deny`, в `agy` остальные серверы из `mcp_config.json`/плагинов/`settings.json` попадают в
+    `permissions.deny`, в `claude` только разрешённые передаются во временном `0600` `--mcp-config` под
+    `--strict-mcp-config`). Битый JSON MCP-конфига завершает запуск с кодом 64 до создания `out_dir`.
+  - **Разовое управление песочницей:** `LLM_LOOP_AGY_SANDBOX=0` / `LLM_LOOP_CLAUDE_SANDBOX=0` отключает
+    песочницу на один запуск (и `=1` — включает), не меняя `.llm-loop.toml`.
 - Ревьюер видит только чтение и `git diff/log/show/status` и не наследует разрешения проекта.
   Транспорт — `claude -p` (`review_transport = "claude"`), opencode с read-only конфигом
   (`review_transport = "opencode"`, `review_model = провайдер/модель`, например `alibaba-token-plan/glm-5.3` —
@@ -81,5 +116,6 @@ description: Отправить одну задачу в opencode, прогна�
   не ставь таймеры и не создавай worktree (`ScheduleWakeup`, cron, `EnterWorktree` пишут в защищённые `.claude`
   и `.git/info`).
 - Настройки: `.llm-loop.toml` и переменные `LLM_LOOP_<КЛЮЧ>` (`CHECK_CMD`, `IMPL_MODEL`, `ESCALATE_MODEL`,
-  `REVIEW_MODEL`, `REVIEW_TRANSPORT`, `REVIEW_TIMEOUT`/`CLAUDE_TIMEOUT`, `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …).
+  `IMPL_BUDGET_USD`, `AGY_SANDBOX`, `CLAUDE_SANDBOX`, `REVIEW_MODEL`, `REVIEW_TRANSPORT`,
+  `REVIEW_TIMEOUT`/`CLAUDE_TIMEOUT`, `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …).
   Полный список — в `llm-loop --help` и README.
