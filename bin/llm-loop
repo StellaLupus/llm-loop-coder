@@ -884,7 +884,8 @@ def apply_config(cfg, discover_mcp=True):
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
     EXECUTOR_MCP_ALLOW = set(cfg["executor_mcp_allow"])
-    EXECUTOR_MCP = mcp_server_names() - EXECUTOR_MCP_ALLOW if discover_mcp else set()
+    all_mcp = mcp_server_names() if discover_mcp else set()
+    EXECUTOR_MCP = all_mcp - EXECUTOR_MCP_ALLOW
     if discover_mcp and EXECUTOR_MCP_ALLOW:
         exec_transports = {parse_executor_spec(IMPL_MODEL)[0], parse_executor_spec(ESCALATE_MODEL)[0]}
         if "agy" in exec_transports:
@@ -895,7 +896,7 @@ def apply_config(cfg, discover_mcp=True):
     EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN)  # --unlock — в pipeline
     REVIEW_TRANSPORT = cfg["review_transport"]
     REVIEW_MODELS = list(cfg["review_models"])
-    REVIEWER_CONFIG = reviewer_config(EXECUTOR_MCP)
+    REVIEWER_CONFIG = reviewer_config(all_mcp)
 
 
 def merge_config_file(cfg, path):

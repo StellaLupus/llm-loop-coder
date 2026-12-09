@@ -4161,6 +4161,28 @@ def test_broken_mcp_json_exits_64_before_creating_out_dir(
     assert not dl.RUNS.exists() or list(dl.RUNS.iterdir()) == []
 
 
+def test_reviewer_config_denies_all_mcp_even_when_executor_mcp_allow_is_set(dl, repo):
+    (repo / "opencode.json").write_text(json.dumps({
+        "mcp": {
+            "mnemosyne": {"type": "local", "command": ["m"]},
+            "token-savior": {"type": "local", "command": ["ts"]},
+        }
+    }))
+    (repo / ".llm-loop.toml").write_text(
+        'impl_model = "opencode:p/m"\n'
+        'review_transport = "opencode"\n'
+        'review_model = "p/r"\n'
+        'executor_mcp_allow = ["token-savior"]\n'
+    )
+    dl.apply_config(dl.load_config())
+    exec_perm = dl.EXECUTOR_CONFIG["permission"]
+    rev_perm = dl.REVIEWER_CONFIG["permission"]
+    assert exec_perm.get("mnemosyne_*") == "deny"
+    assert "token-savior_*" not in exec_perm
+    assert rev_perm.get("mnemosyne_*") == "deny"
+    assert rev_perm.get("token-savior_*") == "deny"
+
+
 def test_check_guards_commit_message_is_neutral_and_config_template_valid(dl, repo):
     head = dl.git("rev-parse", "HEAD").strip()
     before = dl.protected_state()
