@@ -1,0 +1,122 @@
+[← README](../README.md) · [Конфигурация](configuration.md) · **Безопасность** · [Артефакты](artifacts.md) · [A/B](ab-replay.md) · [Шаблон задания](task-template.md)
+
+# Модель безопасности и её границы
+
+[Два уровня защиты](#два-уровня-защиты) · [Контроль дерева и SHA-256](#контроль-дерева-head-и-sha-256) · [Запреты по клиентам](#превентивные-запреты-по-клиентам) · [MCP и песочницы](#изоляция-mcp-и-песочницы-ос) · [Read-only ревьюер](#изоляция-ревьюера-и-read-only-git) · [Процессы и окружение](#процессы-сессии-и-окружение) · [Ограничения](#известные-ограничения)
+
+---
+
+## Два уровня защиты
+
+Защита исполнителя на всех трёх клиентах (`opencode`, `agy`, `claude`) не опирается на промпт: превентивные запреты клиента всегда страхуются пост-проверкой `check_guards`.
+
+```mermaid
+flowchart LR
+    Env["child_env() + запреты клиента + MCP allowlist"] --> Turn["Ход исполнителя / ревьюера"]
+    Turn --> Kill["Убийство фоновых процессов (LLM_LOOP_TURN)"]
+    Kill --> Guards{"check_guards: HEAD, SHA-256, forbidden"}
+    Guards -- "всё чисто" --> Next(["Дальше по циклу"])
+    Guards -- "нарушение" --> Safety(["SAFETY (код 3)"])
+```
+
+> [!IMPORTANT]
+> Превентивные запреты в shell можно обойти косвенно (например, скриптом на Python), поэтому окончательная линия защиты на всех клиентах — обязательная пост-проверка `check_guards`.
+
+---
+
+## Контроль дерева, `HEAD` и SHA-256
+
+### 1. Снимок дерева и целостность коммита
+- Снимок дерева собирается во временном индексе (`git write-tree`): ревьюер видит ровно изменения задачи, рабочий индекс проекта не трогается.
+- `llm-loop commit` коммитит только файлы запуска и только если дерево не изменилось после ревью. Переименование через `git mv` в индексе допустимо, чужие staged-файлы — нет.
+
+### 2. Контроль `HEAD`
+- `HEAD` сверяется до и после каждого хода исполнителя и ревьюера. Любой самовольный `git commit` → `SAFETY` (код `3`).
+
+### 3. Защищённые пути (контроль SHA-256)
+
+Пути в `.gitignore` не попадают в снимок дерева, поэтому их SHA-256 сверяется до и после каждого хода:
+
+| Область | Защищённые пути |
+|---|---|
+| **Проект** | `.env*`, `.claude`, `.git/hooks`, `.git/info` (включая `exclude`), `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `.agents` + `protected_extra` |
+| **Инструмент и журнал** | `ledger.jsonl` и `result.json` журнала; `bin/`, `skills/`, `.git/config`, `.git/hooks`, `.git/info` самого `llm-loop-coder` |
+| **Глобальные конфиги** | `<review_skill>` во всех каталогах skills (`~/.claude`, `~/.config/opencode`, `~/.gemini/config`, `~/.agents`), `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.config/opencode`, статические настройки `agy` (`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`; живые `brain`/`log`/`crashes` не хешируются) |
+
+- **Fail-closed при симлинках и ошибках:** симлинк на файл хешируется вместе со ссылкой и целью (цель > 32 МБ → `SAFETY`); каталог-симлинк обходится с бюджетом файлов/байт/глубины и защитой от циклов (превышение бюджета или ошибка чтения → `SAFETY`, не `INFRA`).
+- **Приоритет `SAFETY`:** изменение защищённого пути перекрывает любой сбой исполнителя (падение клиента, прерывание). Конвейер не отличает правку исполнителя от параллельного процесса.
+- **Исключения:** `.claude/scheduled_tasks.lock` не хешируется (пишется Claude Code для `ScheduleWakeup`/cron); отслеживаемые git шаблоны под glob-путями (`.env.example`, `*.sample`, `*.template`, `*.dist`) не защищаются — их правки идут в diff и проходят ревью.
+
+### 4. Область правок (`forbidden` и `--scope`)
+- Оба списка проверяются по diff после каждого хода и передаются исполнителю в промпт с правилом «отказ инструмента не обходить, а писать „нужно решение“».
+- Правка `forbidden` без `--unlock` → **`SAFETY`** (код `3`).
+- Выход за `--scope` → **`OPEN`** (код `1`): область задаёт постановщик задачи, ревьюер видит `out_of_scope` и оценивает, нужны ли эти правки.
+
+---
+
+## Превентивные запреты по клиентам
+
+| Клиент | Режим запуска | Что разрешено | Что заблокировано |
+|---|---|---|---|
+| **`opencode`** | `opencode run --standalone` | Инструменты правки и shell в рамках проекта | `git commit/push/tag/config`, `gh *`, правка `protected`/`forbidden` (кроме `--unlock`), все MCP (`<srv>_*` кроме `executor_mcp_allow`), `execute` (Code Mode) |
+| **`agy`** | `--input-format stream-json --output-format stream-json` *(без `--dangerously-skip-permissions`)* | `command(*)`, чтение `out_dir`, глобальных skills и `mcp(<srv>/*)` из `executor_mcp_allow`; запись вне workspace остаётся в `Ask` и отклоняется | `git commit/push/tag/config/-c/--config-env` (литералы + RE2-regex с учётом глобальных флагов `git`, не задевая `git diff config.py` и `git log --grep "fix commit"`), `gh`, `read_url`/`execute_url`/`download_url`, запись в `protected`/`forbidden` |
+| **`claude`** | `-p --output-format stream-json --verbose --permission-mode dontAsk --setting-sources user --strict-mcp-config` | `Read,Edit,Write,Bash,Glob,Grep,Skill`, `Read` для `out_dir` и skills (`//<путь>/**`), `mcp__<srv>__*` из `executor_mcp_allow`; лимит `impl_budget_usd` | `Bash(git commit\|push\|tag\|config\|-c\|--config-env:*)`, `Bash(gh:*)`, `WebFetch`, `WebSearch`, `NotebookEdit`, `Edit`/`Write` по `protected`/`forbidden` и `executor_deny` |
+
+---
+
+## Изоляция MCP и песочницы ОС
+
+### Строгая изоляция MCP (`executor_mcp_allow`)
+- По умолчанию запрещены **все** MCP-серверы (память, навигация, внешние сервисы).
+- При непустом `executor_mcp_allow` доступны только перечисленные серверы:
+  - в `agy` все остальные (включая глобально одобренные) явно добавляются в `permissions.deny`;
+  - в `claude` отобранные серверы передаются через временный `--mcp-config` (`0600` вне `out_dir`, удаляется в `finally`, секреты не попадают в `argv` и артефакты) со `--strict-mcp-config`.
+- **Fail-closed:** повреждённый JSON MCP-конфига (`opencode.json`, конфиги/плагины `agy`, `~/.claude.json`, `.mcp.json`) останавливает запуск с кодом `64` до создания `out_dir`.
+
+### Опциональные песочницы ОС
+- `agy_sandbox = true` — добавляет `--sandbox` и запрет `unsandboxed(*)` в `agy`.
+- `claude_sandbox = true` — включает `sandbox.enabled = true`, `allowUnsandboxedCommands = false` в `claude`.
+- Ключа `opencode_sandbox` нет (ошибка `64`), поэтому флаги удобно держать в `~/.config/llm-loop.toml` даже при сочетании с `opencode`.
+- Разовое управление (например, если тулчейн падает при записи в `$HOME`-кэши): `LLM_LOOP_AGY_SANDBOX=0|1`, `LLM_LOOP_CLAUDE_SANDBOX=0|1`.
+- На хостах без поддержки ОС-песочницы CLI `agy` может игнорировать `--sandbox` — `permissions.deny` и `check_guards` продолжают действовать.
+
+---
+
+## Изоляция ревьюера и read-only `git`
+
+| Транспорт | Режим изоляции |
+|---|---|
+| **`claude`** | `--setting-sources user --strict-mcp-config`, только `Read/Grep/Glob/Skill` и `git diff/log/show/status` |
+| **`opencode`** | `--standalone` с deny-конфигом: правки, MCP, `execute`, `question`, `subagent` и сеть закрыты; shell — только `git diff/log/show/status` |
+| **`agy`** | `--input-format stream-json --sandbox` с read-only `--settings` (`Deny > Ask > Allow`) и `allowNonWorkspaceAccess` для diff из журнала |
+
+Вокруг **всех** транспортов (включая `claude -p` и `dual`) дополнительно сверяются `HEAD` и хеши защищённых путей (`check_guards`).
+
+**Read-only обёртка `git` в окружении ревьюера:**
+- Модель ограничена `diff/log/show/status`; служебные read-only вызовы клиентов (`rev-parse`, `rev-list`, `remote get-url`, `worktree list`, `branch --show-current`, `ls-files`, `cat-file`, `for-each-ref`, `show-ref`) пропускаются для распознавания git-проекта.
+- Запрещены `--output`, `--ext-diff`, `--textconv`, `--no-index`, `--config`, `--exec-path`, `--git-dir=`, `--show-signature`; для `diff/log/show` принудительно добавляются `--no-ext-diff --no-textconv --no-pager`, отключаются `core.fsmonitor`, `log.showSignature` и `gpg.*.program`.
+- На границе разрешений клиента запрещены редиректы, пайпы, списки команд, подстановки и переводы строк (`>`, `<`, `|`, `;`, `&`, `` ` ``, `$`, `\n`, `\r`), а из окружения вычищаются `GIT_CONFIG_*` и `GIT_EXTERNAL_DIFF` — защита от prompt-injected записи файлов, запуска внешних хелперов и чтения вне репозитория.
+
+---
+
+## Процессы, сессии и окружение
+
+- **Очистка фоновых процессов (`LLM_LOOP_TURN`):** клиенты могут запускать отсоединённые shell-процессы. Все процессы хода получают метку `LLM_LOOP_TURN`; после хода (включая таймаут, сбой и прерывание) оставшиеся процессы убиваются по ней через `/proc` (работает на Linux, не распространяется на `shared_service` у `opencode`).
+- **Сигналы:** `SIGTERM`/`SIGHUP` (остановка фоновой задачи, закрытие оркестратора) дают `INFRA` с записью `result.json`, как `Ctrl+C`; повторный сигнал игнорируется, чтобы не оборвать `check_guards`.
+- **Прерванные сессии `opencode`:** аварийный ход `opencode` оставляет незавершённую сессию, которую фоновый сервис `opencode` при старте доделал бы сам без запретов и охраны. Поэтому конвейер экспортирует её в `<ход>.session.json` и удаляет (`--continue` импортирует обратно); при сбое удаления в логе печатается ручная команда. У `agy` и `claude` фонового демона нет.
+- **Очистка окружения (`child_env()`):** из дочерних процессов всегда вычищаются `ANTIGRAVITY_*` (language server и CSRF-токен), все `CLAUDE_CODE_*` (включая `CLAUDE_CODE_OAUTH_TOKEN`), `CLAUDECODE`, метка автосжатия эпика, `OPENCODE_CONFIG_CONTENT`/`OPENCODE_CONFIG` и профиль `token-plan`.
+
+---
+
+## Известные ограничения
+
+> [!WARNING]
+> **Песочница не включена по умолчанию.** При `agy_sandbox = false` / `claude_sandbox = false` (и всегда для `opencode`) исполнитель работает под вашим пользователем: может читать файлы, ходить в сеть и запускать команды в рамках правил клиента. Для недоверенного кода используйте контейнер или VM.
+
+| Ограничение | Что происходит / как обходить |
+|---|---|
+| **Разрешённый MCP** | Инструменты сервера из `executor_mcp_allow` могут писать в обход файловых запретов (`check_guards` всё равно сработает после хода). `shared_service = true` отключает превентивные запреты `opencode`. |
+| **Битый JSON MCP-конфига** | Комментарии/висячие запятые в `opencode.json`, `.opencode/opencode.json`, `~/.config/opencode/opencode.json` (а при непустом `executor_mcp_allow` — и в конфигах `agy`/`claude`) дают код `64` до создания `out_dir`. Дополнительные инструменты `opencode` добавляйте в `executor_deny`. |
+| **Одобрение прав в Claude Code во время запуска** | Запись в `.claude/settings.local.json` меняет хеш → `SAFETY` (код `3`). Просто перезапустите. |
+| **Нетрекаемые артефакты** | Файлы вроде `__pycache__`, отсутствующие в `.gitignore`, попадут в diff и коммит. Держите `.gitignore` в порядке. |
+| **Язык промптов** | Промпты конвейера написаны по-русски; ревьюер отвечает на языке задания. |
