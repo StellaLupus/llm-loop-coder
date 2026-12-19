@@ -279,15 +279,19 @@ def test_guard_detects_protected_changes(dl, repo, mutate):
 
 
 def test_guard_detects_forged_journal(dl, repo):
-    """Журнал вне проекта: исполнитель с --auto мог бы дописать ledger или подделать result.json другого запуска."""
+    """Журнал вне проекта: исполнитель с --auto мог бы дописать ledger или подделать result.json/state.json другого запуска."""
     dl.RUNS.mkdir(parents=True)
     (dl.RUNS / "ledger.jsonl").write_text("{}\n")
     (dl.RUNS / "20260101-000000").mkdir()
     (dl.RUNS / "20260101-000000" / "result.json").write_text("{}")
+    (dl.RUNS / "20260101-000000" / "state.json").write_text('{"args": {"unlock": []}}')
     for mutate in (lambda: (dl.RUNS / "ledger.jsonl").write_text("{}\n{}\n"),
                    lambda: (dl.RUNS / "20260101-000000" / "result.json").write_text('{"status": "PASS"}'),
+                   lambda: (dl.RUNS / "20260101-000000" / "state.json").write_text('{"args": {"unlock": ["*"]}}'),
                    lambda: (dl.RUNS / "20260101-000001").mkdir() or
-                   (dl.RUNS / "20260101-000001" / "result.json").write_text("{}")):
+                   (dl.RUNS / "20260101-000001" / "result.json").write_text("{}"),
+                   lambda: (dl.RUNS / "20260101-000002").mkdir() or
+                   (dl.RUNS / "20260101-000002" / "state.json").write_text('{"args": {"unlock": ["*"]}}')):
         with pytest.raises(dl.Stop) as e:
             guard(dl, repo, mutate)
         assert e.value.code == dl.EXIT_SAFETY
@@ -2910,6 +2914,8 @@ echo '{{"sessionID":"ses_rev","part":{{"type":"text","messageID":"m","text":"{RE
 
 def test_review_opencode_transient_retires_session(dl, repo, tmp_path, monkeypatch):
     reviewer_setup(dl, monkeypatch)
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
     retired = []
     monkeypatch.setattr(dl, "retire_session", lambda sid, out_dir, tag: retired.append((sid, tag)))
     fake_opencode_bin(tmp_path, monkeypatch,
@@ -2919,7 +2925,10 @@ def test_review_opencode_transient_retires_session(dl, repo, tmp_path, monkeypat
     with pytest.raises(dl.Stop) as e:
         dl.claude("ревью", run_dir, "review-1")
     assert e.value.code == dl.EXIT_INFRA
-    assert retired == [("ses_rev", "review-1")]  # фоновый сервис не должен доделывать сессию без запретов
+    assert retired == [("ses_rev", "review-1"), ("ses_rev", "review-1-retry")]  # 1 повтор первичного вызова
+    assert dl.RUN["retries"] == 1
+    assert (run_dir / "review-1.jsonl").exists()
+    assert (run_dir / "review-1-retry.jsonl").exists()
 
 
 def test_review_opencode_format_nudge_in_same_session(dl, repo, tmp_path, monkeypatch):
@@ -3501,8 +3510,11 @@ def test_review_agy_success_settings_stdin_and_usage(dl, repo, tmp_path, monkeyp
     assert "--add-dir" not in lines  # иначе agy уводит workspace из репозитория
     settings = json.loads(lines[lines.index("--settings") + 1])
     assert settings["allowNonWorkspaceAccess"] is True  # diff из каталога журнала читается без сдвига workspace
+    assert settings["agentMode"] == ""
+    assert settings["enableTerminalSandbox"] is True
+    assert settings["toolPermission"] == "request-review"
     assert "write_file(*)" in settings["permissions"]["deny"]
-    assert "unsandboxed(*)" in settings["permissions"]["deny"]
+    assert "unsandboxed(*)" not in settings["permissions"]["deny"]
     assert "read_file(*)" in settings["permissions"]["allow"]
     assert "command(git diff)" in settings["permissions"]["allow"]
     assert any(r.startswith("command(regex:") for r in settings["permissions"]["deny"])
@@ -3999,6 +4011,10 @@ def test_executor_agy_settings_sandbox_skills_and_strict_mcp(dl, repo, tmp_path,
     monkeypatch.setattr(dl, "AGY_SANDBOX", False)
     monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
     s_no_sb = dl.executor_agy_settings(out_dir)
+    assert s_no_sb["agentMode"] == ""
+    assert s_no_sb["enableTerminalSandbox"] is False
+    assert s_no_sb["toolPermission"] == "request-review"
+    assert "command(*)" in s_no_sb["permissions"]["allow"]
     assert "unsandboxed(*)" not in s_no_sb["permissions"]["deny"]
     assert "mcp(*)" in s_no_sb["permissions"]["deny"]
     assert f"read_file({out_dir})" in s_no_sb["permissions"]["allow"]
@@ -4029,11 +4045,14 @@ def test_executor_agy_settings_sandbox_skills_and_strict_mcp(dl, repo, tmp_path,
     monkeypatch.setattr(dl, "AGY_SANDBOX", True)
     monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", {"token-savior"})
     s_sb = dl.executor_agy_settings(out_dir)
+    assert s_sb["agentMode"] == ""
+    assert s_sb["enableTerminalSandbox"] is True
+    assert s_sb["toolPermission"] == "proceed-in-sandbox"
     allow = s_sb["permissions"]["allow"]
     deny = s_sb["permissions"]["deny"]
-    assert "command(*)" in allow
+    assert "command(*)" not in allow
     assert "mcp(token-savior/*)" in allow
-    assert "unsandboxed(*)" in deny
+    assert "unsandboxed(*)" not in deny
     assert "mcp(*)" not in deny
     for rule in ("command(git commit)", "command(git push)", "command(git tag)", "command(git config)",
                  "command(git -c)", "command(git --config-env)", "command(gh)",
@@ -4357,6 +4376,10 @@ def test_exec_agy_normal_turn_metrics_tools_and_finish(dl, repo, tmp_path, monke
     assert "--model" not in lines1
     assert "--sandbox" not in lines1
     settings = json.loads(lines1[lines1.index("--settings") + 1])
+    assert settings["agentMode"] == ""
+    assert settings["enableTerminalSandbox"] is False
+    assert settings["toolPermission"] == "request-review"
+    assert "command(*)" in settings["permissions"]["allow"]
     assert "unsandboxed(*)" not in settings["permissions"]["deny"]
     assert f"write_file({repo / 'Makefile'})" not in settings["permissions"]["deny"]
     msg1 = json.loads(stdin_file.read_text().split("\n---\n")[0])
@@ -4403,7 +4426,11 @@ def test_exec_agy_sandbox_flag_and_settings(dl, repo, tmp_path, monkeypatch):
     lines = args_file.read_text().splitlines()
     assert "--sandbox" in lines
     settings = json.loads(lines[lines.index("--settings") + 1])
-    assert "unsandboxed(*)" in settings["permissions"]["deny"]
+    assert settings["agentMode"] == ""
+    assert settings["enableTerminalSandbox"] is True
+    assert settings["toolPermission"] == "proceed-in-sandbox"
+    assert "command(*)" not in settings["permissions"]["allow"]
+    assert "unsandboxed(*)" not in settings["permissions"]["deny"]
 
 
 @pytest.mark.parametrize("bg_mode", ["is_daemon", "output_prefix"])
@@ -5765,11 +5792,699 @@ def test_detect_check_cmd_prefers_scripts_check_sh(dl, repo):
     assert dl.detect_check_cmd() == "bash scripts/check.sh"
 
 
+def test_builtin_protected_includes_agy_hooks_and_mcp_config(dl):
+    home = Path.home()
+    protected = dl.real_builtin_protected()
+    assert home / ".gemini" / "config" / "hooks.json" in protected
+    assert home / ".gemini" / "config" / "mcp_config.json" in protected
 
 
+def test_agy_mcp_deny_reads_config_json_global_grants_and_fails_closed(dl, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    cfg_dir = home / ".gemini" / "config"
+    cfg_dir.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    cfg = cfg_dir / "config.json"
+    cfg.write_text(json.dumps({
+        "userSettings": {
+            "globalPermissionGrants": {
+                "allow": [
+                    "mcp(ha-mcp/turn_on)",
+                    "mcp(token-savior/find_symbol)",
+                    "command(git status)",
+                ]
+            }
+        }
+    }))
+    deny = dl.agy_mcp_deny({"token-savior"})
+    assert "mcp(ha-mcp/*)" in deny
+    assert "mcp(ha-mcp/turn_on)" in deny
+    assert "mcp(token-savior/*)" not in deny
+    assert "mcp(token-savior/find_symbol)" not in deny
+
+    cfg.write_text("{broken json")
+    with pytest.raises(SystemExit) as exc:
+        dl.agy_mcp_deny({"token-savior"})
+    assert exc.value.code == 64
 
 
+def test_file_digest_agy_config_json_and_settings_json_normalization(dl, repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    cfg_dir = home / ".gemini" / "config"
+    cli_dir = home / ".gemini" / "antigravity-cli"
+    cfg_dir.mkdir(parents=True)
+    cli_dir.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+    cfg = cfg_dir / "config.json"
+    cfg.write_text('{"plugins": ["a"], "userSettings": {"contrast": "high", "globalPermissionGrants": {"allow": []}}}')
+    d1 = dl.file_digest(cfg)
+    # UI-ключ и переформатирование не меняют хеш
+    cfg.write_text('{\n  "userSettings": {"globalPermissionGrants": {"allow": []}, "enableNotificationsForSpecialEvents": true, "contrast": "low"},\n  "plugins": ["a"]\n}\n')
+    assert dl.file_digest(cfg) == d1
+    # Security-ключ меняет хеш
+    cfg.write_text('{"plugins": ["a", "evil"], "userSettings": {"globalPermissionGrants": {"allow": []}}}')
+    assert dl.file_digest(cfg) != d1
+    # Неизвестный будущий ключ меняет хеш (fail-closed)
+    cfg.write_text('{"plugins": ["a"], "userSettings": {"globalPermissionGrants": {"allow": []}, "futureFlag": true}}')
+    assert dl.file_digest(cfg) != d1
+    # Битый JSON — fail-closed (зависит от сырых байтов)
+    cfg.write_text("{bad1")
+    bad1 = dl.file_digest(cfg)
+    cfg.write_text("{bad2")
+    assert dl.file_digest(cfg) != bad1
+    # Необъектный userSettings — fail-closed
+    cfg.write_text('{"userSettings": []}')
+    bad_us1 = dl.file_digest(cfg)
+    cfg.write_text('{"userSettings": [1]}')
+    assert dl.file_digest(cfg) != bad_us1
+    # Пустой vs только UI userSettings эквивалентны
+    cfg.write_text('{}')
+    d_empty = dl.file_digest(cfg)
+    cfg.write_text('{"userSettings": {"contrast": "high"}}')
+    assert dl.file_digest(cfg) == d_empty
+
+    stg = cli_dir / "settings.json"
+    stg.write_text('{"model": "m1", "colorScheme": "dark", "showThinking": true}')
+    sd1 = dl.file_digest(stg)
+    stg.write_text('{\n  "colorScheme": "light",\n  "showThinking": false,\n  "verbosity": "low",\n  "model": "m1"\n}')
+    assert dl.file_digest(stg) == sd1
+    stg.write_text('{"model": "m2", "colorScheme": "dark"}')
+    assert dl.file_digest(stg) != sd1
+    stg.write_text('{"model": "m1", "unknownKey": 1}')
+    assert dl.file_digest(stg) != sd1
+
+    # Симлинк на глобальный config.json нормализуется по логическому пути и соблюдает limit
+    real_cfg = tmp_path / "dots_config.json"
+    real_cfg.write_text('{"model": "m1", "userSettings": {"contrast": "high"}}')
+    cfg.unlink()
+    cfg.symlink_to(real_cfg)
+    sym1 = dl.protected_digest(cfg)
+    real_cfg.write_text('{"userSettings": {"contrast": "low"}, "model": "m1"}')
+    assert dl.protected_digest(cfg) == sym1
+    real_cfg.write_text('{"model": "m2", "userSettings": {"contrast": "low"}}')
+    assert dl.protected_digest(cfg) != sym1
+    # Превышение limit блокируется до json.loads
+    monkeypatch.setattr(dl, "PROTECTED_SYMLINK_MAX_BYTES", 10)
+    with pytest.raises(dl.Stop) as exc:
+        dl.protected_digest(cfg)
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # Проектный config.json НЕ нормализуется
+    proj_cfg = repo / "config.json"
+    proj_cfg.write_text('{"userSettings": {"contrast": "high"}}')
+    pd1 = dl.file_digest(proj_cfg)
+    proj_cfg.write_text('{"userSettings": {"contrast": "low"}}')
+    assert dl.file_digest(proj_cfg) != pd1
+    proj_cfg.write_text('{\n  "userSettings": {"contrast": "low"}\n}')
+    assert dl.file_digest(proj_cfg) != pd1
 
 
+def test_check_guards_attribution_and_json_key_diff(dl, repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    cfg_dir = home / ".gemini" / "config"
+    cfg_dir.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+
+    cfg = cfg_dir / "config.json"
+    cfg.write_text(json.dumps({
+        "userSettings": {"contrast": "high", "globalPermissionGrants": {"allow": ["a"]}},
+        "plugins": ["p1"],
+    }))
+    head = dl.git("rev-parse", "HEAD").strip()
+    before = dl.protected_state()
+    json_before = dl.protected_json_snapshot(before)
+    cfg.write_text(json.dumps({
+        "userSettings": {"contrast": "high", "globalPermissionGrants": {"allow": ["a", "b"]}},
+        "plugins": ["p1"],
+    }))
+    with pytest.raises(dl.Stop) as exc:
+        dl.check_guards(head, before, None, step="review-1", role="reviewer", json_before=json_before)
+    assert exc.value.code == dl.EXIT_SAFETY
+    assert dl.RUN["safety_step"] == "review-1"
+    assert dl.RUN["safety_role"] == "reviewer"
+    assert "review-1 (reviewer)" in exc.value.reason
+    assert "userSettings.globalPermissionGrants" in exc.value.reason
+
+    # Относительный ключ проекта + невалидный JSON
+    proj_sub = repo / "secret.json"
+    proj_sub.write_text('{"a": 1}')
+    monkeypatch.setattr(dl, "PROTECTED", ["secret.json"])
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    before2 = dl.protected_state()
+    json_before2 = dl.protected_json_snapshot(before2)
+    proj_sub.write_text("{broken")
+    with pytest.raises(dl.Stop) as exc2:
+        dl.check_guards(head, before2, None, step="impl", role="executor", json_before=json_before2)
+    assert "secret.json (невалидный JSON)" in exc2.value.reason
+    assert dl.RUN["safety_step"] == "impl"
+    assert dl.RUN["safety_role"] == "executor"
+
+    # Пустой key-diff (перенаправленный симлинк с тем же JSON) -> голый путь без "(ключи: )"
+    target_a = tmp_path / "t_a.json"
+    target_b = tmp_path / "t_b.json"
+    target_a.write_text('{"k": 1}')
+    target_b.write_text('{"k": 1}')
+    sym = repo / "sym.json"
+    sym.symlink_to(target_a)
+    monkeypatch.setattr(dl, "PROTECTED", ["sym.json"])
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    before3 = dl.protected_state()
+    json_before3 = dl.protected_json_snapshot(before3)
+    sym.unlink()
+    sym.symlink_to(target_b)
+    with pytest.raises(dl.Stop) as exc3:
+        dl.check_guards(head, before3, None, step="review-1", role="reviewer", json_before=json_before3)
+    assert "sym.json" in exc3.value.reason
+    assert "(ключи:" not in exc3.value.reason
+
+    # Stop из protected_state() тоже сохраняет safety_step/safety_role
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: (_ for _ in ()).throw(dl.Stop(dl.EXIT_SAFETY, "boom")))
+    with pytest.raises(dl.Stop) as exc4:
+        dl.check_guards(head, {}, None, step="review-1", role="reviewer")
+    assert exc4.value.code == dl.EXIT_SAFETY
+    assert dl.RUN["safety_step"] == "review-1"
+    assert dl.RUN["safety_role"] == "reviewer"
 
 
+def test_review_safety_sets_safety_step_and_role_in_result(dl, repo, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    cfg_dir = home / ".gemini" / "config"
+    cfg_dir.mkdir(parents=True)
+    hooks = cfg_dir / "hooks.json"
+    hooks.write_text("{}")
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "opencode")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "p/m")
+    fake_opencode_bin(tmp_path, monkeypatch, f'echo \'{{"hook": 1}}\' > {hooks}\necho \'{{"sessionID":"ses_1","part":{{"type":"text","messageID":"m1","text":"{REVIEW_OK}"}}}}\'\n')
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    run_dir = repo / ".llm-loop" / "r-rev-safety"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc:
+        dl.review_opencode("ревью", run_dir, "review-1")
+    assert exc.value.code == dl.EXIT_SAFETY
+    assert dl.RUN["safety_step"] == "review-1"
+    assert dl.RUN["safety_role"] == "reviewer"
+    dl.finish(run_dir, "task", exc.value.code, exc.value.reason)
+    res = json.loads((run_dir / "result.json").read_text())
+    assert res["safety_step"] == "review-1"
+    assert res["safety_role"] == "reviewer"
+
+
+@pytest.mark.parametrize("case,expect_skip", [
+    ("review_1_safety_ok", True),
+    ("impl_safety", False),
+    ("checks_0_fix1_safety", False),
+    ("check_scope_safety", False),
+    ("validate_1_safety", False),
+    ("legacy_safety_no_role", False),
+    ("review_1_safety_rounds_1", False),
+    ("review_1_safety_checks_rc_1", False),
+    ("review_1_safety_tree_mismatch", False),
+    ("review_1_safety_with_note", False),
+    ("review_1_safety_no_impl_tree", False),
+])
+def test_fast_continue_safety_matrix(dl, repo, monkeypatch, case, expect_skip):
+    prev_dir = repo / ".llm-loop" / f"prev-{case}"
+    prev_dir.mkdir(parents=True)
+    (prev_dir / "impl.md").write_text("report")
+    tree = "aaa111"
+    cur_tree = tree
+    prev = {
+        "status": "SAFETY",
+        "safety_role": "reviewer",
+        "safety_step": "review-1",
+        "rounds": 0,
+        "checks_rc": 0,
+        "session": "conv-1",
+        "impl_tree": tree,
+        "checks_tree": tree,
+    }
+    note = ""
+    if case == "impl_safety":
+        prev.update(safety_role="executor", safety_step="impl")
+    elif case == "checks_0_fix1_safety":
+        prev.update(safety_role="executor", safety_step="checks-0-fix1")
+    elif case == "check_scope_safety":
+        prev.update(safety_role=None, safety_step=None)
+    elif case == "validate_1_safety":
+        prev.update(safety_role="reviewer", safety_step="validate-1")
+    elif case == "legacy_safety_no_role":
+        prev.pop("safety_role")
+        prev.pop("safety_step")
+    elif case == "review_1_safety_rounds_1":
+        prev["rounds"] = 1
+    elif case == "review_1_safety_checks_rc_1":
+        prev["checks_rc"] = 1
+    elif case == "review_1_safety_tree_mismatch":
+        cur_tree = "bbb222"
+    elif case == "review_1_safety_with_note":
+        note = "пояснение"
+    elif case == "review_1_safety_no_impl_tree":
+        prev["impl_tree"] = None
+
+    args = ns(note=note)
+    assert dl.can_skip_impl_on_continue(prev_dir, prev, args, cur_tree) is expect_skip
+
+
+def test_review_agy_streaming_writes_raw_and_timeout_keeps_partial(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "")
+    monkeypatch.setattr(dl, "REVIEW_TIMEOUT", 1)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "import time\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-s'}), flush=True)\n"
+        "time.sleep(5)\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = repo / ".llm-loop" / "r-agy-stream"
+    run_dir.mkdir(parents=True)
+    sink = dl.metric_sink()
+    with pytest.raises(dl.Stop) as exc:
+        dl.review_agy("ревью", run_dir, "review-1", sink=sink)
+    assert exc.value.code == dl.EXIT_INFRA
+    assert "review_timeout" in exc.value.reason
+    assert sink["mark"]
+    assert "review" in sink["timings"]
+    raw_txt = (run_dir / "review-1.raw.json").read_text()
+    assert "conv-s" in raw_txt
+
+
+def test_review_agy_clean_stderr_and_transient_retry(dl, repo, tmp_path, monkeypatch):
+    assert dl._clean_agy_stderr(
+        "warning: deprecated rule\n  - unsandboxed(*)\nFix: remove it\n\nerror: FAILED_PRECONDITION (code 400): bad"
+    ) == "error: FAILED_PRECONDITION (code 400): bad"
+    assert dl._clean_agy_stderr("warning: only warning\n  detail") == "warning: only warning\n  detail"
+
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "gemini-x")
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    counter = tmp_path / "count.txt"
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    sys.stderr.write("warning: foo\\n  - bar\\nFix: baz\\nerror: invalid model selection 'x'\\nAvailable models:\\n  Gemini 4 Hydrogen (High)\\n")
+    sys.exit(1)
+print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': {REVIEW_OK!r}, 'conversation_id': 'c2', 'usage': {{'input_tokens': 10}}}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = repo / ".llm-loop" / "r-agy-retry"
+    run_dir.mkdir(parents=True)
+    text = dl.review_agy("ревью", run_dir, "review-1")
+    assert text.endswith("VERDICT: APPROVE")
+    assert dl.RUN["retries"] == 1
+    assert (run_dir / "review-1.raw.json").exists()
+    assert (run_dir / "review-1-retry.raw.json").exists()
+
+
+def test_review_no_retry_on_quota_budget_denied_actions_or_big_catalog(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    assert not dl.is_transient_review_error("quota exceeded", "agy")
+    assert not dl.is_transient_review_error("error_max_budget_usd", "claude")
+    assert not dl.is_transient_review_error("agy: review-1: status='SUCCESS', пустой ответ, denied_actions=['edit_file']", "agy")
+    assert not dl.is_transient_review_error(
+        "invalid model 'x'. Available models: A, B, C", "agy"
+    )
+    assert dl.is_transient_review_error("agy: review-1: status='SUCCESS', пустой ответ", "agy")
+    assert dl.is_transient_review_error("agy: в потоке нет результата: something", "agy")
+    assert not dl.is_transient_review_error("agy: в потоке нет результата: unauthorized", "agy")
+    assert dl.is_transient_review_error("FAILED_PRECONDITION (code 400)", "agy")
+
+    # Реальный review_agy с denied_actions — ровно 1 запуск без повтора
+    counter_agy = tmp_path / "c_agy.txt"
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    beh_agy = f"""
+c = int(open({str(counter_agy)!r}).read()) + 1 if os.path.exists({str(counter_agy)!r}) else 1
+open({str(counter_agy)!r}, 'w').write(str(c))
+print(json.dumps({{'event': 'result', 'result': {{'status': 'SUCCESS', 'response': '', 'denied_actions': ['write_file']}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, beh_agy))
+    run_dir = repo / ".llm-loop" / "r-agy-denied"
+    run_dir.mkdir(parents=True)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Stop) as exc:
+        dl.review_agy("ревью", run_dir, "review-1")
+    assert "denied_actions" in exc.value.reason
+    assert counter_agy.read_text() == "1"
+    assert dl.RUN["retries"] == 0
+
+    # Реальный review_claude с subtype=error_max_budget_usd — ровно 1 запуск без повтора
+    counter_cl = tmp_path / "c_cl.txt"
+    cl_bin = tmp_path / "claude"
+    cl_bin.write_text(f"""#!/usr/bin/env python3
+import json, os
+c = int(open({str(counter_cl)!r}).read()) + 1 if os.path.exists({str(counter_cl)!r}) else 1
+open({str(counter_cl)!r}, 'w').write(str(c))
+print(json.dumps({{"is_error": True, "subtype": "error_max_budget_usd", "result": "", "errors": ["budget hit"]}}))
+""")
+    cl_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Stop) as exc2:
+        dl.review_claude("ревью", run_dir, "review-1")
+    assert "error_max_budget_usd" in exc2.value.reason
+    assert counter_cl.read_text() == "1"
+    assert dl.RUN["retries"] == 0
+
+
+def test_review_dual_cancel_during_retry_sleep(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 10)
+    sink = dl.metric_sink()
+    calls = []
+
+    def fail_then_cancel(cur_tag):
+        calls.append(cur_tag)
+        raise dl.Stop(dl.EXIT_INFRA, "agy: FAILED_PRECONDITION (code 400)")
+
+    import threading
+    t = threading.Timer(0.1, lambda: sink.__setitem__("cancelled", True))
+    t.start()
+    try:
+        with pytest.raises(dl.Stop) as exc:
+            dl._with_review_retry("agy", "review-1-a", sink, fail_then_cancel)
+    finally:
+        t.cancel()
+    assert calls == ["review-1-a"]
+    assert sink["retries"] == 0
+    assert "отменена" in exc.value.reason
+
+
+def test_review_dual_merges_retries_from_sinks(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_MODELS", ["opencode:p/a", "opencode:p/b"])
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    counter = tmp_path / "cnt.txt"
+    fake_opencode_bin(tmp_path, monkeypatch, f'''
+if echo "$@" | grep -q "p/a"; then
+  c=$(cat {counter} 2>/dev/null || echo 0)
+  c=$((c+1))
+  echo $c > {counter}
+  if [ "$c" -eq 1 ]; then
+    echo '{{"sessionID":"ses_a1","type":"error","error":{{"message":"stream ended"}}}}'
+    exit 0
+  fi
+fi
+echo '{{"sessionID":"ses_ok","part":{{"type":"text","messageID":"m1","text":"{REVIEW_OK}"}}}}'
+''')
+    run_dir = repo / ".llm-loop" / "r-dual-retry"
+    run_dir.mkdir(parents=True)
+    text = dl.review_dual("ревью", run_dir, "review-1")
+    assert "VERDICT: APPROVE" in text
+    assert dl.RUN["retries"] == 1
+
+
+def test_impl_prompt_recommends_timeout_for_targeted_tests(dl):
+    assert "timeout 120" in dl.IMPL_PROMPT
+
+
+def test_state_json_written_during_exec_agy_and_removed_on_finish(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    dl.RUN.update(head="h1", base_tree="b1", args={"scope": ["a.py"], "unlock": [], "base": None, "rounds": 2})
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "print(json.dumps({'event': 'init', 'conversation_id': 'conv-state-1'}), flush=True)\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'done', "
+        "'usage': {'input_tokens': 50, 'output_tokens': 10}}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-state-agy"
+    run_dir.mkdir(parents=True)
+    sid, txt = dl.exec_agy("go", run_dir, "impl")
+    assert (sid, txt) == ("conv-state-1", "done")
+    state = json.loads((run_dir / "state.json").read_text())
+    assert state["status"] == "RUNNING"
+    assert state["run_dir"] == str(run_dir)
+    assert state["session"] == "conv-state-1"
+    assert state["impl_transport"] == "agy"
+    assert state["impl_agy_usage"]["input"] == 50
+    assert state["impl_agy_usage"]["output"] == 10
+
+    # Обновление на respond-* тоже обновляет impl_agy_usage в state.json
+    behavior2 = (
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'resp', "
+        "'usage': {'input_tokens': 80, 'output_tokens': 25}}}))\n"
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior2))
+    dl.exec_agy("fix", run_dir, "respond-1", session="conv-state-1")
+    state2 = json.loads((run_dir / "state.json").read_text())
+    assert state2["impl_agy_usage"]["input"] == 80
+    assert state2["impl_agy_usage"]["output"] == 25
+
+    dl.finish(run_dir, "task", dl.EXIT_PASS, "ok")
+    assert not (run_dir / "state.json").exists()
+    assert (run_dir / "result.json").exists()
+
+
+def test_state_json_continue_after_sigkill_cases(dl, repo, monkeypatch, capsys):
+    head = dl.git("rev-parse", "HEAD").strip()
+    base_tree = dl.snapshot_tree()
+
+    def make_killed(name, **overrides):
+        d = dl.RUNS / name
+        d.mkdir(parents=True)
+        (d / "task.md").write_text("задача\n")
+        state = {
+            "status": "RUNNING",
+            "run_dir": str(d),
+            "head": head,
+            "base_tree": base_tree,
+            "args": {"scope": ["a.txt"], "unlock": ["Makefile"], "base": None, "rounds": 2},
+            "review_only": False,
+            "rounds": 0,
+            "session": "conv-killed",
+            "impl_transport": "agy",
+            "impl_models": ["agy"],
+            "impl_tree": None,
+            "impl_agy_usage": {"input": 100, "output": 20, "reasoning": 0, "cache_read": 0, "cache_write": 0},
+        }
+        state.update(overrides)
+        (d / "state.json").write_text(json.dumps(state))
+        return d
+
+    # 1. Восстановление с session + impl_agy_usage (без result.json)
+    d1 = make_killed("sigkill-with-session")
+    out_dir, prev = dl.continue_source(ns(cont=str(d1), task=None))
+    assert out_dir == d1
+    assert prev["status"] == "INFRA"
+    assert prev["session"] == "conv-killed"
+    assert prev["impl_transport"] == "agy"
+    assert prev["impl_agy_usage"]["input"] == 100
+    assert prev["args"]["scope"] == ["a.txt"]
+    assert prev["args"]["unlock"] == ["Makefile"]
+
+    # 2. Восстановление без session (убит до init)
+    d2 = make_killed("sigkill-no-session", session=None, impl_transport=None, impl_agy_usage=None)
+    _, prev2 = dl.continue_source(ns(cont=str(d2), task=None))
+    assert prev2["session"] is None
+    assert prev2["base_tree"] == base_tree
+
+    # 3. Восстановление на раунде 1: can_skip_impl_on_continue обязан вернуть False
+    (repo / "a.txt").write_text("changed\n")
+    cur_tree = dl.snapshot_tree()
+    d3 = make_killed("sigkill-round-1", rounds=1, impl_tree=cur_tree)
+    (d3 / "impl.md").write_text("report")
+    _, prev3 = dl.continue_source(ns(cont=str(d3), task=None))
+    assert prev3["rounds"] == 1
+    assert dl.can_skip_impl_on_continue(d3, prev3, ns(note=""), cur_tree) is False
+
+    # 4. Восстановление после fast-skip (state.json записан до review)
+    d4 = make_killed("sigkill-fast-skip", rounds=0, impl_tree=cur_tree)
+    (d4 / "impl.md").write_text("report")
+    _, prev4 = dl.continue_source(ns(cont=str(d4), task=None))
+    assert dl.can_skip_impl_on_continue(d4, prev4, ns(note=""), cur_tree) is True
+
+    # 5. Отказы: --review-only в state.json
+    d_ro = make_killed("sigkill-review-only", review_only=True)
+    with pytest.raises(SystemExit) as e_ro:
+        dl.continue_source(ns(cont=str(d_ro), task=None))
+    assert e_ro.value.code == 64
+
+    # 6. Отказ: битый result.json не откатывается на state.json
+    d_bad = make_killed("sigkill-bad-result")
+    (d_bad / "result.json").write_text("{corrupt")
+    with pytest.raises(SystemExit) as e_bad:
+        dl.continue_source(ns(cont=str(d_bad), task=None))
+    assert e_bad.value.code == 64
+
+    # 7. Отказ: чужой run_dir в state.json
+    d_foreign = make_killed("sigkill-foreign", run_dir=str(dl.RUNS / "other"))
+    with pytest.raises(SystemExit) as e_for:
+        dl.continue_source(ns(cont=str(d_foreign), task=None))
+    assert e_for.value.code == 64
+
+    # 8. Отказ: сдвинувшийся HEAD
+    d_head = make_killed("sigkill-moved-head", head="0" * 40)
+    with pytest.raises(SystemExit) as e_head:
+        dl.continue_source(ns(cont=str(d_head), task=None))
+    assert e_head.value.code == 64
+
+    # 9. gate_source (allow_state=False) не принимает state.json
+    with pytest.raises(SystemExit) as e_gate:
+        dl.read_result(str(d1))
+    assert e_gate.value.code == 64
+
+    # 10. Отказ: не-списочный impl_models в state.json -> код 64, не TypeError
+    d_bad_models = make_killed("sigkill-bad-models", impl_models=123)
+    with pytest.raises(SystemExit) as e_bm:
+        dl.continue_source(ns(cont=str(d_bad_models), task=None))
+    assert e_bm.value.code == 64
+
+
+def test_review_claude_retries_empty_success_and_truncates_stderr(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    counter = tmp_path / "cl_retry.txt"
+    cl_bin = tmp_path / "claude"
+    cl_bin.write_text(f"""#!/usr/bin/env python3
+import json, os, sys
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"is_error": False, "subtype": "success", "result": ""}}))
+else:
+    print(json.dumps({{"is_error": False, "subtype": "success", "result": {REVIEW_OK!r}, "total_cost_usd": 0.1}}))
+""")
+    cl_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    run_dir = repo / ".llm-loop" / "r-cl-retry"
+    run_dir.mkdir(parents=True)
+    text = dl.review_claude("ревью", run_dir, "review-1")
+    assert text.endswith("VERDICT: APPROVE")
+    assert dl.RUN["retries"] == 1
+    assert (run_dir / "review-1.raw.json").exists()
+    assert (run_dir / "review-1-retry.raw.json").exists()
+
+    # stderr усекается до 500 символов
+    cl_bin.write_text("""#!/usr/bin/env python3
+import json, sys
+sys.stderr.write("E" * 900)
+print(json.dumps({"is_error": True, "subtype": "error_during_execution", "result": ""}))
+""")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Stop) as exc:
+        dl.review_claude("ревью", run_dir, "review-2")
+    assert "E" * 500 in exc.value.reason
+    assert "E" * 501 not in exc.value.reason
+
+
+def test_opencode_ignores_null_or_missing_session_id_and_keeps_state_consistent(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    dl.RUN["session"] = "conv-agy"
+    dl.RUN["impl_transport"] = "agy"
+    run_dir = dl.RUNS / "run-oc-null-sid"
+    run_dir.mkdir(parents=True)
+    fake_opencode_bin(tmp_path, monkeypatch, '\n'.join([
+        'echo \'{"part":{"type":"text","messageID":"m0","text":"hi"}}\'',
+        'echo \'{"sessionID":null,"part":{"type":"text","messageID":"m1","text":"still hi"}}\'',
+        'echo \'{"sessionID":"","part":{"type":"text","messageID":"m2","text":"done"}}\'',
+    ]) + '\n')
+    sid, txt = dl.opencode("go", run_dir, "respond-1", "p/m", session=None, executor=True)
+    assert sid is None
+    assert txt == "done"
+    assert dl.RUN["session"] == "conv-agy"
+    assert dl.RUN["impl_transport"] == "agy"
+
+
+def test_exec_agy_cleans_warning_prefix_from_stderr_without_result(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        'sys.stderr.write("warning: deprecated\\n  - unsandboxed(*)\\nFix: remove\\nerror: real failure\\n")\n'
+        'sys.exit(1)\n'
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-stderr"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc:
+        dl.exec_agy("go", run_dir, "impl")
+    assert "error: real failure" in exc.value.reason
+    assert "warning:" not in exc.value.reason
+
+
+def test_pipeline_writes_state_rounds_checkpoint_on_round_1(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "opencode:p/m")
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    dl.RUN["args"] = {"scope": [], "unlock": [], "base": None, "rounds": 2}
+    out_dir = dl.RUNS / "run-pipe-state"
+    out_dir.mkdir(parents=True)
+    (out_dir / "task.md").write_text("задача\n")
+    states = []
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        if tag == "impl":
+            (repo / "a.txt").write_text("v2\n")
+            return "ses-1", "implemented"
+        # Имитируем аварийную остановку на respond-1 — проверяем, что state.json уже имеет rounds=1
+        states.append(json.loads((od / "state.json").read_text()))
+        raise RuntimeError("sigkill")
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: "COVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n")
+    with pytest.raises(RuntimeError, match="sigkill"):
+        dl.pipeline(ns(rounds=2), "задача", out_dir)
+    assert len(states) == 1
+    assert states[0]["rounds"] == 1
+    assert states[0]["impl_tree"]
+    # После восстановления по state.json can_skip_impl_on_continue возвращает False (rounds == 1)
+    _, prev = dl.continue_source(ns(cont=str(out_dir), task=None))
+    assert prev["rounds"] == 1
+    assert dl.can_skip_impl_on_continue(out_dir, prev, ns(note=""), dl.snapshot_tree()) is False
+
+
+def test_pipeline_fast_resume_after_review_1_safety(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "opencode:p/m")
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    monkeypatch.setattr(dl, "REUSE_GREEN_CHECKS", True)
+    turn_calls, scope_calls, check_calls, review_calls = [], [], [], []
+
+    # 1-й запуск: проходит impl, checks-0, и падает SAFETY на review-1 (role=reviewer)
+    def fake_turn1(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append(tag)
+        dl.RUN["session"] = "ses-ok"
+        dl.RUN["impl_transport"] = "opencode"
+        (repo / "a.txt").write_text("v2\n")
+        return "ses-ok", "done"
+
+    def fake_review1(prompt, od, tag):
+        review_calls.append(tag)
+        dl.RUN["safety_step"] = "review-1"
+        dl.RUN["safety_role"] = "reviewer"
+        raise dl.Stop(dl.EXIT_SAFETY, "во время хода review-1 (reviewer) изменены защищённые пути: config.json")
+
+    monkeypatch.setattr(dl, "turn", fake_turn1)
+    monkeypatch.setattr(dl, "claude", fake_review1)
+    rc1 = dl.run(ns(rounds=2))
+    assert rc1 == dl.EXIT_SAFETY
+    prev_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+    prev = json.loads((prev_dir / "result.json").read_text())
+    assert prev["safety_step"] == "review-1"
+    assert prev["safety_role"] == "reviewer"
+    assert prev["checks_rc"] == 0
+    assert prev["impl_tree"] == prev["checks_tree"]
+
+    # 2-й запуск: --continue без --note пропускает impl, вызывает check_scope, переиспользует проверки и запускает review-1
+    orig_check_scope = dl.check_scope
+    orig_checks = dl.checks
+    monkeypatch.setattr(dl, "check_scope", lambda base, args: (scope_calls.append(1), orig_check_scope(base, args)))
+    monkeypatch.setattr(dl, "checks", lambda od, tag: (check_calls.append(tag), orig_checks(od, tag))[1])
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: (review_calls.append(f"r2:{tag}"), APPROVE)[1])
+    turn_calls.clear()
+    rc2 = dl.run(ns(cont=str(prev_dir), task=None, rounds=2))
+    assert rc2 == dl.EXIT_PASS
+    assert turn_calls == []
+    assert scope_calls == [1]
+    assert check_calls == []
+    assert "r2:review-1" in review_calls
+    res2 = result_of(dl)
+    assert res2["checks_reused_from"] == prev_dir.name

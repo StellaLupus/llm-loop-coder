@@ -12,7 +12,7 @@ description: Автономно провести несколько пункто
 решить «дальше или звать человека». Инструмент: `llm-loop` (`--help`; настройки проекта — `.llm-loop.toml`,
 создаётся `llm-loop init`). Превентивные запреты и песочницы исполнителя действуют на всех трёх транспортах:
 `opencode --standalone` (запреты `git`/`gh`, защищённых и `forbidden` путей, MCP и `execute`), `agy` без
-`--dangerously-skip-permissions` (`permissions.deny` + `agy_sandbox` → `--sandbox` и `unsandboxed(*)`), `claude`
+`--dangerously-skip-permissions` (`permissions.deny` + `agy_sandbox` → `--sandbox`, `proceed-in-sandbox` без `command(*)`), `claude`
 (`--permission-mode dontAsk --strict-mcp-config`, `--disallowedTools` + `claude_sandbox` → `sandbox.enabled` и
 `allowUnsandboxedCommands = false` + потолок хода `impl_budget_usd`); на всех трёх клиентах работает строгая
 fail-closed изоляция `executor_mcp_allow` (неразрешённые MCP закрываются/исключаются, битый JSON → код 64).
@@ -53,7 +53,7 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
 - Разрешены запуск `llm-loop`, `git commit`, `git push origin <префикс-ветки>/*` и, если нужен PR через `gh`,
   `gh pr create`, `gh pr edit`, `gh pr list`. В Claude Code — `Bash(...)` в `.claude/settings.local.json` или
   `~/.claude/settings.json`; в OpenCode — правила `permission.bash`/`external_directory` в его конфиге;
-  в Antigravity — `unsandboxed(llm-loop)`, `unsandboxed(git)` и `unsandboxed(gh pr)` (терминальная песочница
+  в Antigravity — `command(llm-loop)`, `command(git commit)`, `command(git push)` и `command(gh pr)` (терминальная песочница
   `agy` монтирует домашние каталоги read-only и режет сеть; `BypassSandbox: true` для этих команд). Сам
   добавлять разрешения не пытайся: классификатор блокирует правку своих настроек, попроси пользователя.
   Для OpenSpec нужен ещё запуск `openspec instructions`.
@@ -126,7 +126,7 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
    ещё не были исключением), и каждый стоил ожидания человека. Исполнитель видит эти списки в промпте
    и на запрещённом пишет «нужно решение».
    Не поллить: дождись уведомления о завершении. Логи пиши в scratchpad, не в корень репозитория.
-   В сессии Antigravity запускай `llm-loop` вне терминальной песочницы (`unsandboxed(llm-loop)` или
+   В сессии Antigravity запускай `llm-loop` вне терминальной песочницы (`command(llm-loop)` и
    `BypassSandbox: true`): иначе домашние каталоги read-only (`EROFS`) и нет сети.
    Пока идёт запуск, не ставь таймеры и не создавай worktree (`ScheduleWakeup`, cron, `EnterWorktree`): они пишут
    в `.claude` и `.git/info`, а изменение защищённых путей во время хода — SAFETY, кто бы их ни менял (на tasklerq
@@ -161,17 +161,21 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
      с нуля, а ревью и коммит охватывают пункт целиком (при `INFRA` до ревью или на ревью с `rounds == 0`,
      без `--note` и на том же дереве повторный ход `impl` пропускается, а зелёные проверки на этом дереве
      переиспользуются сразу до ревью). Обрыв связи с моделью конвейер повторяет сам (один раз,
-     `retries` в `result.json`), до тебя доходит только повторный. Запуск без `result.json` или сделанный до
-     сдвига HEAD продолжить нельзя: тогда обычный запуск с `--allow-dirty --base HEAD`. Незнакомые тебе правки
-     в дереве — вопрос пользователю. Повторный INFRA → стоп.
+     `retries` в `result.json`), до тебя доходит только повторный. При аварийном `SIGKILL` без `result.json`
+     `--continue` подхватывает запуск по чекпоинту `state.json` (если `HEAD` не сдвинулся и это не `--review-only`);
+     запуск без обоих файлов или сделанный до сдвига `HEAD` продолжить нельзя: тогда обычный запуск с
+     `--allow-dirty --base HEAD`. Незнакомые тебе правки в дереве — вопрос пользователю. Повторный INFRA → стоп.
       **Квотный INFRA стороны dual** (в `reason` — quota/rate limit/429/insufficient_quota, например
       5-часовое окно Kimi) — технический перерыв, а не решение человека: дождись сброса окна квоты
       и продолжи `llm-loop run --continue <каталог>` (пара переигрывается целиком, тихой деградации
       до одного ревьюера нет). Прочий INFRA — по правилу выше (один повтор, затем стоп).
-   - **SAFETY** (код 3) → всегда стоп и вопрос пользователю: что нарушено (`reason`), состояние дерева.
-     Ничего не откатывай сам. Если пользователь разрешил продолжать (например, согласовал `--unlock`):
-     `llm-loop run --continue <каталог> [--scope GLOB] [--unlock GLOB] --note "<решение>"` —
-     новые разрешения добавляются к прежним. Правки вне `--scope` — не SAFETY, а OPEN (§3).
+   - **SAFETY** (код 3) → всегда стоп и вопрос пользователю: что нарушено (`reason`, включая шаг и изменившиеся
+     ключи JSON, а также `safety_step`/`safety_role`), состояние дерева. Ничего не откатывай сам. Если пользователь
+     разрешил продолжать (например, согласовал `--unlock` или подтвердил безобидную правку конфига на `review-1`):
+     `llm-loop run --continue <каталог> [--scope GLOB] [--unlock GLOB]` (при подтверждённом `review-1` `SAFETY`
+     с `safety_role == "reviewer"` и зелёных проверках вызов без `--note` пропустит `impl` и переиграет `review-1`;
+     если нужно передать решение/пояснение исполнителю — добавь `--note "<решение>"`).
+     Правки вне `--scope` — не SAFETY, а OPEN (§3).
    - Код 64 — ошибка аргументов или конфига (result.json нет): исправь вызов.
 4. После коммита сверь расходы: `llm-loop spent --since <старт из epic.md>` и время по `date`.
    Лимит исчерпан → стоп.

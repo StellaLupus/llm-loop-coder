@@ -186,7 +186,7 @@ IMPL_PROMPT = """{task}
   Если без этой правки задачу не решить, оставь её и напиши в отчёте «нужно решение: …».
 - Не запускай команды в фоне (background): ход закончится, не дождавшись их, и результата ты не увидишь.
   Долгие команды запускай в переднем плане с достаточным timeout.
-- Во время работы гоняй точечные тесты по затронутому. Полные проверки (`{check_cmd}`) не запускай:
+- Во время работы гоняй точечные тесты по затронутому с ограничением времени (`timeout 120 ...`), чтобы зависший тест не блокировал весь ход. Полные проверки (`{check_cmd}`) не запускай:
   сразу после твоего хода конвейер прогонит их сам и, если они красные, вернёт тебе лог на исправление.
 {rules}- В конце дай отчёт: что изменено (файлы), какие команды запускал и с каким результатом, что осталось недоделанным.
 """
@@ -593,8 +593,28 @@ def _load_mcp_json(path, why):
     return cfg
 
 
+def _collect_mcp_allow_rules(allow_rules, allow, servers, extra_rules):
+    """Разбирает список allow-правил вида `mcp(srv/tool)` в множества серверов и точных deny-правил."""
+    if not isinstance(allow_rules, list):
+        return
+    for item in allow_rules:
+        if not isinstance(item, str):
+            continue
+        rule = item.strip()
+        if not (rule.startswith("mcp(") and rule.endswith(")")):
+            continue
+        inner = rule[4:-1].strip()
+        srv = inner.split("/", 1)[0].strip()
+        if not srv or srv == "*" or srv in allow:
+            continue
+        servers.add(srv)
+        exact = f"mcp({inner})"
+        if exact != f"mcp({srv}/*)":
+            extra_rules.add(exact)
+
+
 def agy_mcp_deny(allow):
-    """Правила deny для всех MCP-серверов agy вне allow (пользовательские, проектные, плагины, settings.json).
+    """Правила deny для всех MCP-серверов agy вне allow (пользовательские, проектные, плагины, settings.json, config.json).
     Существующий нечитаемый/битый конфиг — код 64 (fail-closed)."""
     home = Path.home()
     servers = set()
@@ -620,22 +640,12 @@ def agy_mcp_deny(allow):
     settings = home / ".gemini" / "antigravity-cli" / "settings.json"
     if settings.is_file():
         perms = _load_mcp_json(settings, why).get("permissions")
-        allow_rules = perms.get("allow") if isinstance(perms, dict) else None
-        if isinstance(allow_rules, list):
-            for item in allow_rules:
-                if not isinstance(item, str):
-                    continue
-                rule = item.strip()
-                if not (rule.startswith("mcp(") and rule.endswith(")")):
-                    continue
-                inner = rule[4:-1].strip()
-                srv = inner.split("/", 1)[0].strip()
-                if not srv or srv == "*" or srv in allow:
-                    continue
-                servers.add(srv)
-                exact = f"mcp({inner})"
-                if exact != f"mcp({srv}/*)":
-                    extra_rules.add(exact)
+        _collect_mcp_allow_rules(perms.get("allow") if isinstance(perms, dict) else None, allow, servers, extra_rules)
+    config_json = home / ".gemini" / "config" / "config.json"
+    if config_json.is_file():
+        us = _load_mcp_json(config_json, why).get("userSettings")
+        gpg = us.get("globalPermissionGrants") if isinstance(us, dict) else None
+        _collect_mcp_allow_rules(gpg.get("allow") if isinstance(gpg, dict) else None, allow, servers, extra_rules)
     deny = {f"mcp({srv}/*)" for srv in servers if srv not in allow}
     deny |= extra_rules
     return sorted(deny)
@@ -740,11 +750,16 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=()):
 
 
 def executor_agy_settings(out_dir, unlock=()):
-    """Сессионный профиль исполнителя agy (`Deny > Ask > Allow`, без `--dangerously-skip-permissions`):
-    чтение out_dir и глобальных skills, точечные запреты git commit/push/tag/config/-c/--config-env и gh,
-    сеть, при AGY_SANDBOX — unsandboxed(*), строгий MCP-deny и запрет записи в locked_write_paths."""
+    """Сессионный профиль исполнителя agy 1.6.1 (`Deny > Ask > Allow`, без `--dangerously-skip-permissions`
+    и без устаревшего `unsandboxed(*)`):
+    - при `AGY_SANDBOX=True`: `agentMode: ""`, `enableTerminalSandbox: True`, `toolPermission: "proceed-in-sandbox"`,
+      БЕЗ `command(*)` в `allow` (иначе в agy 1.6.1 `command(*)` обходит `--sandbox`);
+    - при `AGY_SANDBOX=False`: `agentMode: ""`, `enableTerminalSandbox: False`, `toolPermission: "request-review"`,
+      с `command(*)` в `allow` (явно перекрывает глобальный `enableTerminalSandbox: true`);
+    плюс чтение out_dir и глобальных skills, точечные запреты git commit/push/tag/config/-c/--config-env и gh,
+    сеть, строгий MCP-deny и запрет записи в locked_write_paths."""
     allow = [
-        "command(*)",
+        *([] if AGY_SANDBOX else ["command(*)"]),
         f"read_file({out_dir})",
         *(f"read_file({d})" for d in global_skill_dirs()),
         *(f"mcp({s}/*)" for s in sorted(EXECUTOR_MCP_ALLOW)),
@@ -762,11 +777,15 @@ def executor_agy_settings(out_dir, unlock=()):
         "read_url(*)",
         "execute_url(*)",
         "download_url(*)",
-        *(["unsandboxed(*)"] if AGY_SANDBOX else []),
         *mcp_deny,
         *(f"write_file({p})" for p, _ in locked_write_paths(unlock)),
     ]
-    return {"permissions": {"allow": allow, "deny": deny}}
+    return {
+        "agentMode": "",
+        "enableTerminalSandbox": bool(AGY_SANDBOX),
+        "toolPermission": "proceed-in-sandbox" if AGY_SANDBOX else "request-review",
+        "permissions": {"allow": allow, "deny": deny},
+    }
 
 
 def claude_tool_patterns(abs_path, is_dir_like):
@@ -1077,15 +1096,17 @@ def fresh_run():
             # запуск находит, что это дерево уже проверено (tree в result.json — то, что смотрел ревьюер).
             "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": [],
             "checks_load": [], "impl_models": [], "impl_tree": None, "check_timeouts": 0,
-            "impl_transport": None, "_agy_usage_by_conv": {}}
+            "impl_transport": None, "_agy_usage_by_conv": {},
+            "safety_step": None, "safety_role": None}
 
 
 def metric_sink():
-    """Приёмник метрик одной стороны dual-ревью: стоимость/токены/время копятся сюда, а не в общий RUN
+    """Приёмник метрик одной стороны dual-ревью: стоимость/токены/время/повторы копятся сюда, а не в общий RUN
     (два потока иначе делали бы read-modify-write в RUN["timings"] — гонка и сумма вместо wall пары)."""
     return {"cost_usd": 0.0, "opencode_cost_usd": 0.0,
             "tokens": zero_tokens(),
-            "timings": {}}
+            "timings": {},
+            "retries": 0}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -1314,7 +1335,8 @@ def builtin_protected():
             *(d / REVIEW_SKILL for d in global_skill_dirs()),
             home / ".claude" / "settings.json", home / ".claude" / "CLAUDE.md", home / ".config" / "opencode",
             # Точечно файлы настроек agy: каталоги brain/log/crashes — рабочие журналы живой сессии.
-            home / ".gemini" / "antigravity-cli" / "settings.json", home / ".gemini" / "config" / "config.json"]
+            home / ".gemini" / "antigravity-cli" / "settings.json", home / ".gemini" / "config" / "config.json",
+            home / ".gemini" / "config" / "hooks.json", home / ".gemini" / "config" / "mcp_config.json"]
 
 
 def tracked_templates(entry):
@@ -1395,10 +1417,74 @@ def locked_write_paths(unlock=()):
     return items
 
 
-def file_digest(p, limit=None):
+AGY_CONFIG_BENIGN_USER_SETTINGS = frozenset({"contrast", "enableNotificationsForSpecialEvents"})
+AGY_SETTINGS_BENIGN_KEYS = frozenset({
+    "colorScheme", "lightColorScheme", "darkColorScheme", "showThinking", "usageIndicators",
+    "pickerGrouping", "queuedMessages", "editorMode", "altScreenMode", "verbosity",
+    "seasonalThemesOff", "useTerminalCursor", "clearScrollbackOnResize", "copyOnSelect",
+    "agentViewOnStart",
+})
+
+
+def _agy_json_norm_kind(logical_path):
+    """Тип глобального JSON-конфига agy для UI-нормализации (`config` | `settings`) или None."""
+    if logical_path is None:
+        return None
+    lp = Path(logical_path)
+    home = Path.home()
+    for kind, target in (
+        ("config", home / ".gemini" / "config" / "config.json"),
+        ("settings", home / ".gemini" / "antigravity-cli" / "settings.json"),
+    ):
+        if lp == target:
+            return kind
+        try:
+            if lp.name == target.name and lp.parent.resolve() == target.parent.resolve():
+                return kind
+        except (OSError, RuntimeError):
+            pass
+    return None
+
+
+def _normalize_agy_json_obj(data, kind):
+    """Убирает строго белый список UI-ключей; некорректный тип корня/userSettings -> None (fail-closed)."""
+    if not isinstance(data, dict):
+        return None
+    if kind == "config":
+        out = dict(data)
+        if "userSettings" in out:
+            us = out["userSettings"]
+            if not isinstance(us, dict):
+                return None
+            cleaned = {k: v for k, v in us.items() if k not in AGY_CONFIG_BENIGN_USER_SETTINGS}
+            if cleaned:
+                out["userSettings"] = cleaned
+            else:
+                out.pop("userSettings", None)
+        return out
+    if kind == "settings":
+        return {k: v for k, v in data.items() if k not in AGY_SETTINGS_BENIGN_KEYS}
+    return data
+
+
+def _read_bytes_limited(p, limit=None):
+    """Читает байты файла чанками; превышение limit — Stop(EXIT_SAFETY) до разбора."""
+    chunks, total = [], 0
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            total += len(chunk)
+            if limit is not None and total > limit:
+                raise Stop(EXIT_SAFETY, f"защищённый файл {p} больше {limit} байт; охрана остановлена")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def file_digest(p, limit=None, norm_path=None):
     """sha256 файла. Для .git/config секции [branch "…"] не учитываем: git push -u, checkout -b и pull пишут их
     сами, а исполнить код они не могут (core.fsmonitor, alias, remote.*.uploadpack остаются под защитой). Иначе работа
     человека в основном репозитории во время запуска в worktree давала ложный SAFETY (так и было на tasklerq).
+    Для двух точных глобальных конфигов agy (config.json / settings.json) игнорируется только белый список UI-ключей
+    с канонической сериализацией JSON (fail-closed на битый JSON и неизвестные ключи).
     limit — потолок чтения: файл сверх него не вычитывается в память (fail-closed SAFETY)."""
     if p.name == "config" and p.parent.name == ".git":
         keep, skipping = [], False
@@ -1408,6 +1494,18 @@ def file_digest(p, limit=None):
             if not skipping:
                 keep.append(line)
         return hashlib.sha256("\n".join(keep).encode()).hexdigest()
+    kind = _agy_json_norm_kind(p if norm_path is None else norm_path)
+    if kind is not None:
+        raw = _read_bytes_limited(p, limit=PROTECTED_SYMLINK_MAX_BYTES if limit is None else limit)
+        try:
+            data = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError):
+            return hashlib.sha256(raw).hexdigest()
+        norm = _normalize_agy_json_obj(data, kind)
+        if norm is None:
+            return hashlib.sha256(raw).hexdigest()
+        canon = json.dumps(norm, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(canon).hexdigest()
     h, total = hashlib.sha256(), 0
     with open(p, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -1434,7 +1532,7 @@ def protected_digest(p):
             if size > PROTECTED_SYMLINK_MAX_BYTES:
                 raise Stop(EXIT_SAFETY, "цель защищённого симлинка слишком велика: "
                                         f"больше {PROTECTED_SYMLINK_MAX_BYTES} байт; охрана остановлена")
-            return f"symlink:{link}:{file_digest(target, limit=PROTECTED_SYMLINK_MAX_BYTES)}"
+            return f"symlink:{link}:{file_digest(target, limit=PROTECTED_SYMLINK_MAX_BYTES, norm_path=p)}"
         return f"symlink:{link}"
     return file_digest(p)
 
@@ -1513,7 +1611,8 @@ def protected_state(skip=None):
         else:
             roots.append(ROOT / entry)
     # Исполнитель может писать и вне проекта (--auto), а журнал — единственное, чему верит оркестратор.
-    roots += [RUNS / "ledger.jsonl", *sorted(RUNS.glob("*/result.json")), CONFIG_FILE]
+    roots += [RUNS / "ledger.jsonl", *sorted(RUNS.glob("*/result.json")), *sorted(RUNS.glob("*/state.json")),
+              CONFIG_FILE]
     if MAIN_ROOT != ROOT:  # в worktree .git — файл: config, hooks и info общие и лежат в основном репозитории
         roots += [MAIN_ROOT / ".git" / name for name in ("config", "hooks", "info")]
     files = []
@@ -1538,15 +1637,113 @@ def protected_state(skip=None):
     return state
 
 
-def check_guards(head, before, out_dir):
-    """После хода исполнителя: HEAD на месте, защищённые пути не тронуты."""
-    if git("rev-parse", "HEAD").strip() != head:
-        raise Stop(EXIT_SAFETY, "во время хода исполнителя сделан commit вопреки правилам запуска (git log); результат не принят")
-    after = protected_state(skip=out_dir)
+PROTECTED_JSON_SNAPSHOT_MAX_BYTES = 256 * 1024
+_JSON_INVALID = object()
+_JSON_SKIP = object()
+_JSON_MISSING = object()
+
+
+def _resolve_protected_key(key):
+    p = Path(key)
+    return p if p.is_absolute() else ROOT / p
+
+
+def _read_json_snapshot_entry(key):
+    """Читает защищённый .json <= 256 КБ для diff ключей в reason (с той же UI-нормализацией для agy)."""
+    p = _resolve_protected_key(key)
+    if p.suffix.lower() != ".json":
+        return _JSON_SKIP
+    try:
+        if p.is_symlink():
+            target = p.resolve()
+            if not target.is_file() or target.stat().st_size > PROTECTED_JSON_SNAPSHOT_MAX_BYTES:
+                return _JSON_SKIP
+            raw = _read_bytes_limited(target, limit=PROTECTED_JSON_SNAPSHOT_MAX_BYTES)
+        elif p.is_file():
+            if p.stat().st_size > PROTECTED_JSON_SNAPSHOT_MAX_BYTES:
+                return _JSON_SKIP
+            raw = _read_bytes_limited(p, limit=PROTECTED_JSON_SNAPSHOT_MAX_BYTES)
+        else:
+            return _JSON_SKIP
+    except (OSError, RuntimeError, Stop):
+        return _JSON_SKIP
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return _JSON_INVALID
+    kind = _agy_json_norm_kind(p)
+    if kind is not None:
+        norm = _normalize_agy_json_obj(data, kind)
+        if norm is None:
+            return _JSON_INVALID
+        data = norm
+    if not isinstance(data, dict):
+        return _JSON_INVALID
+    return data
+
+
+def _flatten_json_depth2(obj):
+    """Плоское отображение до глубины 2: для dict на уровне 1 сохраняем k1.k2 → полная вложенная ветка."""
+    out = {}
+    for k1, v1 in obj.items():
+        if isinstance(v1, dict) and v1:
+            for k2, v2 in v1.items():
+                out[f"{k1}.{k2}"] = v2
+        else:
+            out[k1] = v1
+    return out
+
+
+def protected_json_snapshot(before_keys):
+    """Снимок содержимого защищённых .json (<= 256 КБ) для диагностики изменившихся ключей при SAFETY."""
+    snap = {}
+    for key in before_keys:
+        val = _read_json_snapshot_entry(key)
+        if val is not _JSON_SKIP:
+            snap[key] = val
+    return snap
+
+
+def _format_touched_path(key, before, after, json_before):
+    if key not in before:
+        return f"{key} (создан)"
+    if key not in after:
+        return f"{key} (удалён)"
+    if json_before is None or key not in json_before:
+        return key
+    after_val = _read_json_snapshot_entry(key)
+    if after_val is _JSON_SKIP:
+        return key
+    before_val = json_before[key]
+    if before_val is _JSON_INVALID or after_val is _JSON_INVALID:
+        return f"{key} (невалидный JSON)"
+    bf, af = _flatten_json_depth2(before_val), _flatten_json_depth2(after_val)
+    changed = sorted(k for k in bf.keys() | af.keys() if bf.get(k, _JSON_MISSING) != af.get(k, _JSON_MISSING))
+    if not changed:
+        return key
+    return f"{key} (ключи: {', '.join(changed[:5])})"
+
+
+def check_guards(head, before, out_dir, step=None, role="executor", json_before=None):
+    """После хода исполнителя/ревьюера: HEAD на месте, защищённые пути не тронуты.
+    При нарушении сохраняет safety_step/safety_role в RUN (включая Stop из protected_state)."""
+    who = f"во время хода {step} ({role})" if step else "во время хода исполнителя"
+    try:
+        if git("rev-parse", "HEAD").strip() != head:
+            raise Stop(EXIT_SAFETY, f"{who} сделан commit вопреки правилам запуска (git log); результат не принят")
+        after = protected_state(skip=out_dir)
+    except Stop as e:
+        if e.code == EXIT_SAFETY:
+            RUN["safety_step"] = step
+            RUN["safety_role"] = role
+        raise
     touched = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
     if touched:
+        RUN["safety_step"] = step
+        RUN["safety_role"] = role
+        details = [_format_touched_path(k, before, after, json_before) for k in touched[:10]]
         # Кто именно — отсюда не видно: это мог быть и параллельный процесс (сессия оркестратора, человек).
-        raise Stop(EXIT_SAFETY, "во время хода исполнителя изменены защищённые пути: " + ", ".join(touched[:10]))
+        raise Stop(EXIT_SAFETY, f"{who} изменены защищённые пути: " + ", ".join(details))
 
 
 def kill_group(proc):
@@ -1607,10 +1804,9 @@ TRANSIENT_ERR_RE = re.compile(
     r"(?i)(stream ended|connection reset|broken pipe|timed? out|econnreset|etimedout|502|503|504|"
     r"overloaded|temporarily unavailable|internal server error)"
 )
-NON_TRANSIENT_ERR_RE = re.compile(
-    r"(?i)(quota|rate.?limit|auth|unauthorized|unauthenticated|forbidden|invalid model|not recognized|"
-    r"budget|billing|credit)"
-)
+_BASE_NON_TRANSIENT_PAT = r"quota|rate.?limit|auth|unauthorized|unauthenticated|forbidden|budget|billing|credit"
+OTHER_NON_TRANSIENT_ERR_RE = re.compile(rf"(?i)({_BASE_NON_TRANSIENT_PAT})")
+NON_TRANSIENT_ERR_RE = re.compile(rf"(?i)({_BASE_NON_TRANSIENT_PAT}|invalid model|not recognized)")
 
 
 def is_transient_error(msg):
@@ -1655,14 +1851,16 @@ def _record_executor_shells(shells):
             ex["full_checks_s"] = round(ex["full_checks_s"] + sec, 1)
 
 
-def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout, shells, on_event):
-    """Общий запуск потокового CLI-исполнителя: stdin-поток, дренаж stderr, таймер, пульс и зачистка."""
-    mark = uuid.uuid4().hex
-    env = child_env(**{TURN_MARK: mark})
+def _run_ndjson_stream(cmd, stdin_text, out_path, agent, kind, timeout, env, timings, on_line,
+                       heartbeat_msg=None, on_finally=None):
+    """Общий потоковый раннер subprocess: stdin-поток, дренаж stderr, таймер, heartbeat и зачистка потомков."""
+    mark = env.get(TURN_MARK, "")
     timed_out, stderr_chunks = [], []
     try:
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+        proc = subprocess.Popen(
+            cmd, cwd=ROOT, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True,
+        )
     except FileNotFoundError:
         raise Stop(EXIT_INFRA, f"{agent} не найден в PATH")
 
@@ -1687,21 +1885,22 @@ def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout
             except (OSError, ValueError):
                 pass
 
-    with timed(kind, RUN["timings"]), open(out_dir / f"{tag}.jsonl", "w") as raw:
-        timer = threading.Timer(turn_timeout, lambda: (timed_out.append(1), kill_group(proc), kill_marked(mark)))
+    with timed(kind, timings), open(out_path, "w", buffering=1) as raw:
+        timer = threading.Timer(timeout, lambda: (timed_out.append(1), kill_group(proc), kill_marked(mark)))
         timer.start()
         last, done = [time.monotonic()], threading.Event()
         stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
-        stdin_thread = threading.Thread(target=feed_stdin, daemon=True)
         stderr_thread.start()
-        stdin_thread.start()
+        if stdin_text is not None:
+            threading.Thread(target=feed_stdin, daemon=True).start()
 
         def heartbeat():
             wait = SILENCE_LOG
             while not done.wait(wait):
                 quiet = time.monotonic() - last[0]
                 if quiet >= SILENCE_LOG:
-                    log(f"  {agent}: нет событий {quiet:.0f} с (модель думает или идёт долгая команда)")
+                    log(heartbeat_msg(quiet) if heartbeat_msg else
+                        f"  {agent}: нет событий {quiet:.0f} с (модель думает или идёт долгая команда)")
                     wait = SILENCE_LOG
                 else:
                     wait = SILENCE_LOG - quiet
@@ -1711,16 +1910,8 @@ def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout
             for line in proc.stdout:
                 last[0] = time.monotonic()
                 raw.write(line)
-                line_s = line.strip()
-                if not line_s:
-                    continue
-                try:
-                    ev = json.loads(line_s)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                if on_event(ev, timed_out) is False:
+                raw.flush()
+                if on_line(line, timed_out) is False:
                     break
             proc.wait()
         finally:
@@ -1728,11 +1919,48 @@ def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout
             done.set()
             kill_group(proc)
             proc.wait()
-            kill_marked(mark)
+            if mark:
+                kill_marked(mark)
             stderr_thread.join(timeout=1)
-            _record_executor_shells(shells)
+            if on_finally is not None:
+                on_finally()
 
     return proc.returncode, "".join(stderr_chunks), bool(timed_out)
+
+
+def _set_executor_session(out_dir, transport, sid):
+    """Обновляет RUN['session']/RUN['impl_transport'] и state.json только при непустом строковом sid."""
+    if not (isinstance(sid, str) and sid):
+        return False
+    changed = (RUN.get("session"), RUN.get("impl_transport")) != (sid, transport)
+    RUN["session"] = sid
+    RUN["impl_transport"] = transport
+    if changed:
+        write_state(out_dir)
+    return True
+
+
+def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout, shells, on_event):
+    """Общий запуск потокового CLI-исполнителя: stdin-поток, дренаж stderr, таймер, пульс и зачистка."""
+    mark = uuid.uuid4().hex
+    env = child_env(**{TURN_MARK: mark})
+
+    def on_line(line, timed_out):
+        line_s = line.strip()
+        if not line_s:
+            return True
+        try:
+            ev = json.loads(line_s)
+        except ValueError:
+            return True
+        if not isinstance(ev, dict):
+            return True
+        return on_event(ev, timed_out)
+
+    return _run_ndjson_stream(
+        cmd, stdin_text, out_dir / f"{tag}.jsonl", agent, kind, turn_timeout, env, RUN["timings"],
+        on_line, on_finally=lambda: _record_executor_shells(shells),
+    )
 
 
 def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None, timeout=None, executor=True,
@@ -1764,11 +1992,11 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
     shells = {}  # id вызова → (команда, секунды): события одного вызова повторяются, берём последнее
     sid = session
     if executor and session:
-        RUN["impl_transport"] = "opencode"
+        _set_executor_session(out_dir, "opencode", session)
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT if timeout is None else timeout
     metrics = RUN if sink is None else sink
-    with timed(kind, metrics["timings"]), open(out_dir / f"{tag}.jsonl", "w") as raw:
+    with timed(kind, metrics["timings"]), open(out_dir / f"{tag}.jsonl", "w", buffering=1) as raw:
         # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                                 env=env, start_new_session=True)
@@ -1791,17 +2019,18 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
             for line in proc.stdout:
                 last[0] = time.monotonic()
                 raw.write(line)
+                raw.flush()
                 try:
                     ev = json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(ev, dict):
                     continue
-                sid = ev.get("sessionID", sid)
-                if executor:
-                    RUN["session"] = sid
-                    if sid:
-                        RUN["impl_transport"] = "opencode"
+                ev_sid = ev.get("sessionID")
+                if isinstance(ev_sid, str) and ev_sid:
+                    sid = ev_sid
+                    if executor:
+                        _set_executor_session(out_dir, "opencode", sid)
                 part = ev.get("part") or {}
                 if ev.get("type") == "error":
                     kill_group(proc)
@@ -1876,9 +2105,12 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
 
     seen, seen_err, shells = set(), set(), {}
     state = {"sid": session, "got_init": False, "result": None, "tool_seq": 0}
+    def set_agy_session(cid):
+        if _set_executor_session(out_dir, "agy", cid):
+            state["sid"] = cid
+
     if session:
-        RUN["session"] = session
-        RUN["impl_transport"] = "agy"
+        set_agy_session(session)
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT
 
@@ -1888,16 +2120,11 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
             cid = ev.get("conversation_id")
             if isinstance(cid, str) and cid:
                 state["got_init"] = True
-                state["sid"] = cid
-                RUN["session"] = cid
-                RUN["impl_transport"] = "agy"
+                set_agy_session(cid)
         elif ev_type == "step_update":
             su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
             cid = ev.get("conversation_id") or su.get("conversation_id")
-            if isinstance(cid, str) and cid:
-                state["sid"] = cid
-                RUN["session"] = cid
-                RUN["impl_transport"] = "agy"
+            set_agy_session(cid)
             if su.get("step_type") == "tool":
                 idx = su.get("step_index")
                 if idx is None:
@@ -1927,11 +2154,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
                         cmd_str = str(params.get("CommandLine") or params.get("command") or "")
                         shells[idx] = (cmd_str, float(dur))
         elif ev_type == "error":
-            cid = ev.get("conversation_id")
-            if isinstance(cid, str) and cid:
-                state["sid"] = cid
-                RUN["session"] = cid
-                RUN["impl_transport"] = "agy"
+            set_agy_session(ev.get("conversation_id"))
             if timed_out:
                 return False
             err = ev.get("error")
@@ -1947,11 +2170,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
                 res = ev
             if isinstance(res, dict):
                 state["result"] = res
-                cid = ev.get("conversation_id") or res.get("conversation_id")
-                if isinstance(cid, str) and cid:
-                    state["sid"] = cid
-                    RUN["session"] = cid
-                    RUN["impl_transport"] = "agy"
+                set_agy_session(ev.get("conversation_id") or res.get("conversation_id"))
         return True
 
     rc, stderr_text, is_timed_out = _stream_ndjson_turn(
@@ -1963,7 +2182,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
     if result is None:
         if got_init and sid:
             raise Transient(f"agy: поток оборвался без result (rc={rc})", sid)
-        raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc}: {stderr_text.strip()[:300]} (см. {tag}.jsonl)")
+        raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc}: {_clean_agy_stderr(stderr_text)[:300]} (см. {tag}.jsonl)")
 
     usage_raw = result.get("usage")
     if isinstance(usage_raw, dict) and usage_raw:
@@ -1974,6 +2193,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
             delta = {k: max(cur[k] - (prev_u.get(k, 0) or 0), 0) for k in cur}
             if sid:
                 by_conv[sid] = {k: max(cur[k], prev_u.get(k, 0) or 0) for k in cur}
+                write_state(out_dir)
             if any(delta.values()):
                 add_tokens(RUN["tokens"], delta)
                 add_tokens(RUN["executor_tokens"], delta)
@@ -2001,18 +2221,18 @@ def exec_claude(prompt, out_dir, tag, model="", session=None, unlock=()):
     Возвращает (session_id, текст ответа). Сырой поток — в <tag>.jsonl."""
     seen, pending_bash, shells = set(), {}, {}
     state = {"sid": session, "got_init": False, "result": None, "tool_seq": 0}
+    def set_claude_session(ev_sid):
+        if _set_executor_session(out_dir, "claude", ev_sid):
+            state["sid"] = ev_sid
+
     if session:
-        RUN["session"] = session
-        RUN["impl_transport"] = "claude"
+        set_claude_session(session)
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT
 
     def on_event(ev, timed_out):
         ev_sid = ev.get("session_id")
-        if isinstance(ev_sid, str) and ev_sid:
-            state["sid"] = ev_sid
-            RUN["session"] = ev_sid
-            RUN["impl_transport"] = "claude"
+        set_claude_session(ev_sid)
         ev_type = ev.get("type")
         if ev_type == "system" and ev.get("subtype") == "init" and isinstance(ev_sid, str) and ev_sid:
             state["got_init"] = True
@@ -2120,6 +2340,7 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None):
     """Ход исполнителя под охраной: --auto одобряет всё, что явно не запрещено, поэтому «без commit» и
     «не трогать защищённое» держим проверкой после хода, а не доверием к промпту."""
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+    json_before = protected_json_snapshot(before)
     resolved_unlock = ((RUN.get("args") or {}).get("unlock") or ()) if unlock is None else unlock
     transport, resolved_model = parse_executor_spec(model)
     impl_label = resolved_model if transport == "opencode" else (f"{transport}:{resolved_model}" if resolved_model else transport)
@@ -2170,7 +2391,7 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None):
             RUN["impl_transport"] = transport
         return sid, text
     finally:
-        check_guards(head, before, out_dir)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
+        check_guards(head, before, out_dir, step=tag, role="executor", json_before=json_before)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
 
 
 REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых строк формата. Закончи строго в формате:
@@ -2180,14 +2401,120 @@ REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых стр�
 """
 
 
+def _clean_agy_stderr(err):
+    """Удаляет префиксные блоки `warning:` (вместе со списками и `Fix:`) из stderr agy; fallback — исходный текст."""
+    raw = str(err or "")
+    if not raw.strip():
+        return ""
+    kept, in_warning = [], False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        low = stripped.lower()
+        if low.startswith("warning:"):
+            in_warning = True
+            continue
+        if in_warning:
+            if low.startswith("error:"):
+                in_warning = False
+                kept.append(line)
+            elif (not stripped or line.startswith((" ", "\t")) or stripped.startswith(("-", "*"))
+                  or low.startswith("fix:")):
+                continue
+            else:
+                in_warning = False
+                kept.append(line)
+        else:
+            kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    return cleaned or raw.strip()
+
+
+def _agy_degraded_model_catalog(text):
+    """True для `invalid model` / `not recognized` в agy, только если `Available models:` содержит <= 2 моделей."""
+    if not re.search(r"(?i)(invalid model|not recognized)", text):
+        return False
+    m = re.search(r"(?i)available models:\s*(.*)", text, re.S)
+    if not m:
+        return False
+    models = []
+    for line in m.group(1).splitlines():
+        s = line.strip()
+        if not s:
+            if models:
+                break
+            continue
+        for part in s.split(","):
+            p = part.strip(" -*\t")
+            if p:
+                models.append(p)
+    return 0 < len(models) <= 2
+
+
+def is_transient_review_error(msg, agent):
+    """Классифицирует сбой первичного вызова ревьюера: допускает 1 повтор только на транзиентных ошибках."""
+    text = str(msg or "")
+    low = text.lower()
+    if "denied_actions" in low or "error_max_budget" in low:
+        return False
+    if OTHER_NON_TRANSIENT_ERR_RE.search(text):
+        return False
+    if agent == "agy" and _agy_degraded_model_catalog(text):
+        return True
+    if NON_TRANSIENT_ERR_RE.search(text):
+        return False
+    if is_transient_error(text):
+        return True
+    if "failed_precondition" in low:
+        return True
+    if ("status='success'" in low or (agent == "claude" and "subtype='success'" in low)) \
+            and "пустой ответ" in low and "error=" not in low:
+        return True
+    if agent == "agy" and "agy: в потоке нет результата:" in low:
+        return True
+    return False
+
+
+def _retry_sleep(pause, sink=None):
+    """Пауза перед повтором, прерываемая флагом sink['cancelled'] в dual."""
+    if pause <= 0:
+        if sink is not None and sink.get("cancelled"):
+            raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
+        return
+    deadline = time.monotonic() + pause
+    while True:
+        if sink is not None and sink.get("cancelled"):
+            raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return
+        time.sleep(min(0.2, rem))
+
+
+def _with_review_retry(agent, tag, sink, fn):
+    """Выполняет первичный вызов ревьюера с 1 прерываемым повтором при транзиентном сбое."""
+    try:
+        return fn(tag)
+    except Stop as e:
+        if e.code != EXIT_INFRA or not is_transient_review_error(e.reason, agent):
+            raise
+        if sink is not None and sink.get("cancelled"):
+            raise
+        log(f"  {agent}: {tag}: {e.reason}; повтор через {RETRY_PAUSE} с")
+        _retry_sleep(RETRY_PAUSE, sink)
+        metrics = RUN if sink is None else sink
+        metrics["retries"] = metrics.get("retries", 0) + 1
+        return fn(f"{tag}-retry")
+
+
 def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
     """Ход ревьюера в opencode под охраной: read-only держим проверкой результата (check_guards), как у
-    исполнителя. Сбой связи — INFRA с удалением прерванной сессии (фоновый сервис не должен доделывать её
-    без запретов). Не-Claude модели могут забыть итоговые строки — один догон за форматом в той же сессии.
+    исполнителя. Сбой связи — 1 повтор первичного вызова (после retire_session старой сессии); `-fmt` не
+    повторяется. Не-Claude модели могут забыть итоговые строки — один догон за форматом в той же сессии.
     model/guards/sink — для dual: модель стороны, общую охрану владеет review_dual (guards=False), метрики
     стороны копятся в sink."""
     model = REVIEW_MODEL if model is None else model
     head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
+    json_before = protected_json_snapshot(before) if guards else None
 
     def call(p, t, s=None):
         try:
@@ -2199,7 +2526,7 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
             raise Stop(EXIT_INFRA, f"ревью: {e.reason}")
 
     try:
-        sid, text = call(prompt, tag)
+        sid, text = _with_review_retry("opencode", tag, sink, lambda t: call(prompt, t))
         if needs_format_nudge(text, tag):
             log(f"  opencode: в ответе {tag} нет итоговых строк, прошу формат")
             _, listing = call(REVIEW_FMT_NUDGE, f"{tag}-fmt", sid)
@@ -2207,21 +2534,29 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
         return text
     finally:
         if guards:
-            check_guards(head, before, out_dir)
+            check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)
 
 
 def reviewer_agy_settings():
-    """Сессионный read-only профиль agy (`Deny > Ask > Allow`): запрет записи/MCP/сети/выхода из песочницы,
+    """Сессионный read-only профиль agy 1.6.1 (`Deny > Ask > Allow`, без устаревшего `unsandboxed(*)`):
+    запрет записи/MCP/сети, `agentMode: ""`, `enableTerminalSandbox: True`, `toolPermission: "request-review"`,
     разрешение только чтения файлов и git diff/log/show/status. Остальные shell-команды попадают в ask и в
     неинтерактивном режиме отклоняются самим agy, а --sandbox изолирует разрешённые git-вызовы. agy по умолчанию
     сравнивает правила строго, поэтому regex-класс метасимволов задан явно (`regex:`) и покрывает полную
     строку с редиректами/подстановками/переводами строк. allowNonWorkspaceAccess нужен, чтобы прочитать
     diff-N.patch из каталога журнала вне репозитория, не сдвигая workspace через --add-dir."""
-    return {"allowNonWorkspaceAccess": True, "permissions": {
-        "deny": ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)",
-                 f"command(regex:{AGY_SHELL_DENY_RE})"],
-        "allow": ["read_file(*)", "command(git diff)", "command(git log)", "command(git show)",
-                  "command(git status)"]}}
+    return {
+        "allowNonWorkspaceAccess": True,
+        "agentMode": "",
+        "enableTerminalSandbox": True,
+        "toolPermission": "request-review",
+        "permissions": {
+            "deny": ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)",
+                     f"command(regex:{AGY_SHELL_DENY_RE})"],
+            "allow": ["read_file(*)", "command(git diff)", "command(git log)", "command(git show)",
+                      "command(git status)"],
+        },
+    }
 
 
 def agy_tokens(usage):
@@ -2286,44 +2621,66 @@ def _run_json_reviewer(cmd, prompt, out_dir, tag, sink, agent):
 
 
 def _agy_raw(prompt, out_dir, tag, model, extra, sink):
-    """Один неинтерактивный вызов agy в песочнице с read-only --settings. Промпт уходит в stdin
+    """Один потоковый неинтерактивный вызов agy в песочнице с read-only --settings. Промпт уходит в stdin
     user-событием stream-json: review-prompt содержит полный diff (сотни КБ), а один argv-аргумент
     Linux ограничен ~128 КБ, поэтому `-p <prompt>` не подходит. `--add-dir` не используется: agy берёт
     общий предок cwd и добавленных каталогов за корень workspace, и каталог журнала вне репозитория
-    увёл бы git из проекта; diff читается через allowNonWorkspaceAccess. Из потока берём последний result.
-    Таймаут/сбой/отсутствие result — INFRA."""
+    увёл бы git из проекта; diff читается через allowNonWorkspaceAccess. Поток построчно сбрасывается
+    в `<tag>.raw.json` с heartbeat (`SILENCE_LOG`) и зачисткой потомков. Из потока берём последний result."""
+    if sink is not None and sink.get("cancelled"):
+        raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
     cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json",
            "--sandbox", "--settings", json.dumps(reviewer_agy_settings())]
     if model:
         cmd += ["--model", model]
     cmd += extra
     payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
-    rc, out, err = _run_json_reviewer(cmd, payload, out_dir, tag, sink, "agy")
-    if rc != 0:
-        raise Stop(EXIT_INFRA, f"agy: {tag} завершился с кодом {rc}: {err.strip()[:500]}")
-    result = None
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    mark = uuid.uuid4().hex
+    if sink is not None:
+        sink["mark"] = mark
+    env = reviewer_child_env(**{TURN_MARK: mark})
+    state = {"result": None, "bad_line": None, "out_tail": ""}
+
+    def on_line(line, timed_out):
+        line_s = line.strip()
+        if not line_s:
+            return True
+        state["out_tail"] = (state["out_tail"] + line_s + "\n")[-4096:]
+        if state["bad_line"] is not None:
+            return True
         try:
-            event = json.loads(line)
+            event = json.loads(line_s)
         except ValueError:
-            raise Stop(EXIT_INFRA, f"agy: не JSON-событие (rc={rc}): {line[:200]}")
+            state["bad_line"] = line_s
+            return True
         if isinstance(event, dict) and event.get("event") == "result":
-            result = event.get("result")
-    if not isinstance(result, dict):
-        raise Stop(EXIT_INFRA, f"agy: в потоке нет результата: {(err or out).strip()[:500]}")
-    return result
+            state["result"] = event.get("result")
+        return True
+
+    rc, err, is_timed_out = _run_ndjson_stream(
+        cmd, payload, out_dir / f"{tag}.raw.json", "agy", tag.split("-")[0], REVIEW_TIMEOUT, env,
+        (RUN if sink is None else sink)["timings"], on_line,
+        heartbeat_msg=lambda quiet: f"  agy: {tag} нет событий {quiet:.0f} с (модель думает)",
+    )
+    if is_timed_out:
+        raise Stop(EXIT_INFRA, f"agy: {tag} не уложился в {REVIEW_TIMEOUT} с (review_timeout)")
+    if rc != 0:
+        raise Stop(EXIT_INFRA, f"agy: {tag} завершился с кодом {rc}: {_clean_agy_stderr(err)[:500]}")
+    if state["bad_line"] is not None:
+        raise Stop(EXIT_INFRA, f"agy: не JSON-событие (rc={rc}): {state['bad_line'][:200]}")
+    if not isinstance(state["result"], dict):
+        raise Stop(EXIT_INFRA, f"agy: в потоке нет результата: {_clean_agy_stderr(err or state['out_tail'])[:500]}")
+    return state["result"]
 
 
 def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
     """Ревью/валидация через неинтерактивный agy в песочнице с сессионным read-only профилем.
     Охрана check_guards вокруг вызова (общая для всех транспортов), сырой поток в <tag>.raw.json, usage в токены
-    роли. Пропущенные итоговые строки — один догон --conversation <conversation_id>; без conversation_id — INFRA
-    (сырой ответ уже сохранён, охрана в finally перекрывает INFRA на SAFETY при нарушении)."""
+    роли. Первичный вызов повторяется 1 раз при транзиентном сбое (`<tag>-retry.raw.json`). Пропущенные
+    итоговые строки — один догон --conversation <conversation_id>; без conversation_id — INFRA."""
     model = REVIEW_MODEL if model is None else model
     head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
+    json_before = protected_json_snapshot(before) if guards else None
 
     def add_tok(tok):
         if sink is not None:
@@ -2332,17 +2689,31 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
             add_tokens(RUN["tokens"], tok)
             add_tokens(RUN["review_tokens"], tok)
 
-    def response_of(data):
+    def response_of(data, cur_tag):
         status, text = data.get("status"), data.get("response")
         if status != "SUCCESS" or not isinstance(text, str) or not text.strip():
-            raise Stop(EXIT_INFRA, f"agy: {tag}: status={status!r}, пустой ответ")
+            parts = [f"status={status!r}"]
+            if not (isinstance(text, str) and text.strip()):
+                parts.append("пустой ответ")
+            err_val = data.get("error")
+            if err_val:
+                err_s = (err_val.get("message") or json.dumps(err_val, ensure_ascii=False)
+                         if isinstance(err_val, dict) else str(err_val))
+                parts.append(f"error={err_s}")
+            denied = data.get("denied_actions")
+            if denied:
+                parts.append(f"denied_actions={json.dumps(denied, ensure_ascii=False)}")
+            raise Stop(EXIT_INFRA, f"agy: {cur_tag}: " + ", ".join(parts))
         return text
 
+    def primary(cur_tag):
+        d = _agy_raw(prompt, out_dir, cur_tag, model, [], sink)
+        tok = agy_tokens(d.get("usage"))
+        add_tok(tok)
+        return d, tok, response_of(d, cur_tag)
+
     try:
-        data = _agy_raw(prompt, out_dir, tag, model, [], sink)
-        first_tok = agy_tokens(data.get("usage"))
-        add_tok(first_tok)
-        text = response_of(data)
+        data, first_tok, text = _with_review_retry("agy", tag, sink, primary)
         if needs_format_nudge(text, tag):
             conversation = data.get("conversation_id")
             if not conversation:
@@ -2352,18 +2723,19 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
             fmt_tok = agy_tokens(fmt.get("usage"))
             delta = {k: max(fmt_tok[k] - first_tok[k], 0) for k in first_tok}
             add_tok(delta)
-            text = f"{text}\n\n{response_of(fmt)}"
+            text = f"{text}\n\n{response_of(fmt, f'{tag}-fmt')}"
         return text
     finally:
         if guards:
-            check_guards(head, before, out_dir)
+            check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)
 
 
 def review_claude(prompt, out_dir, tag, model=None, guards=True, sink=None):
     """Ревью и валидация через claude -p на подписке пользователя. Охрана check_guards вокруг вызова; usage
-    ответа (если есть) пишется в токены ревьюера."""
+    ответа (если есть) пишется в токены ревьюера. Первичный вызов повторяется 1 раз при транзиентном сбое."""
     model = model or DEFAULT_CLAUDE_REVIEW_MODEL
     head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
+    json_before = protected_json_snapshot(before) if guards else None
     # --setting-sources user --strict-mcp-config: ревьюер не наследует allow-правила проекта
     # (иначе ему доступны opencode run, git commit/push, gh) и хуки/MCP проекта. Skills ревьюера — в ~/.claude.
     cmd = ["claude", "-p", "--model", model, "--output-format", "json",
@@ -2371,8 +2743,9 @@ def review_claude(prompt, out_dir, tag, model=None, guards=True, sink=None):
            "--setting-sources", "user", "--strict-mcp-config",
            "--max-budget-usd", REVIEW_BUDGET_USD,
            f"--allowedTools={REVIEWER_TOOLS}", f"--disallowedTools={REVIEWER_DENY}"]
-    try:
-        rc, out, err = _run_json_reviewer(cmd, prompt, out_dir, tag, sink, "claude")
+
+    def once(cur_tag):
+        rc, out, err = _run_json_reviewer(cmd, prompt, out_dir, cur_tag, sink, "claude")
         try:
             data = json.loads(out)
         except ValueError:
@@ -2393,12 +2766,31 @@ def review_claude(prompt, out_dir, tag, model=None, guards=True, sink=None):
                 add_tokens(RUN["tokens"], tok)
                 add_tokens(RUN["review_tokens"], tok)
         if data.get("is_error") or not data.get("result"):
-            raise Stop(EXIT_INFRA, f"claude: ошибка: {data.get('result') or err[:500]}")
+            subtype = str(data.get("subtype") or "")
+            res_val = data.get("result")
+            res_part = (res_val if isinstance(res_val, str)
+                        else (json.dumps(res_val, ensure_ascii=False) if res_val else ""))
+            errs_val = data.get("errors")
+            if isinstance(errs_val, list):
+                errs_part = "; ".join(str(x) for x in errs_val if x)
+            elif errs_val:
+                errs_part = str(errs_val)
+            else:
+                errs_part = ""
+            err_trimmed = err.strip()[:500]
+            if not data.get("is_error") and not errs_part and not err_trimmed and subtype in ("", "success"):
+                raise Stop(EXIT_INFRA, f"claude: {cur_tag}: subtype={subtype or 'success'!r}, пустой ответ")
+            parts = [p.strip() for p in (subtype, res_part, errs_part, err_trimmed) if p and p.strip()]
+            err_msg = "; ".join(parts) if parts else f"is_error={data.get('is_error')!r}"
+            raise Stop(EXIT_INFRA, f"claude: ошибка: {err_msg}")
         log(f"  claude: ${cost:.3f}")
         return data["result"]
+
+    try:
+        return _with_review_retry("claude", tag, sink, once)
     finally:
         if guards:
-            check_guards(head, before, out_dir)
+            check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)
 
 
 def run_reviewer_side(transport, model, prompt, out_dir, tag, guards=True, sink=None):
@@ -2420,6 +2812,7 @@ def review_dual(prompt, out_dir, tag, models=None):
     тихой деградации до одного ревьюера нет. Прерывание гасит оба хода по TURN_MARK."""
     models = REVIEW_MODELS if models is None else list(models)
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+    json_before = protected_json_snapshot(before)
     mode = "validate" if tag.startswith("validate") else "review"
     kind = tag.split("-")[0]
     specs = [parse_reviewer_spec(m) for m in models]
@@ -2460,11 +2853,12 @@ def review_dual(prompt, out_dir, tag, models=None):
             RUN["review_cost_usd"] += c
             RUN["cost_usd"] += c
             RUN["opencode_cost_usd"] += s["opencode_cost_usd"]
+            RUN["retries"] += s.get("retries", 0)
             for k, v in s["tokens"].items():
                 RUN["tokens"][k] += v
                 RUN["review_tokens"][k] += v
         RUN["timings"][kind] = round(RUN["timings"].get(kind, 0) + time.monotonic() - start, 1)
-        check_guards(head, before, out_dir)  # нарушение важнее любого сбоя: перекроет INFRA
+        check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)  # нарушение важнее любого сбоя: перекроет INFRA
     if interrupt is not None:
         raise interrupt
     for i, e in enumerate(errors):
@@ -2755,6 +3149,7 @@ def green_checks(args, base, out_dir, tag, session_state, model, can_fix=True, h
         check_scope(base, args)
         if tag == "checks-0":
             RUN["impl_tree"] = snapshot_tree()
+            write_state(out_dir)
     return rc, tail, (session_transport, session_id), notes
 
 
@@ -2787,6 +3182,41 @@ def reuse_checks(out_dir, src_dir, src):
     return 0, "\n".join(text.splitlines()[-80:])
 
 
+def _current_impl_agy_usage():
+    usage_by_conv = RUN.get("_agy_usage_by_conv") or {}
+    sess_id = RUN.get("session")
+    if RUN.get("impl_transport") == "agy" and sess_id and sess_id in usage_by_conv:
+        return dict(usage_by_conv[sess_id])
+    return None
+
+
+def write_state(out_dir):
+    """Атомарно сохраняет чекпоинт state.json для --continue после SIGKILL."""
+    state = {
+        "status": "RUNNING",
+        "run_dir": str(out_dir),
+        "head": RUN.get("head"),
+        "base_tree": RUN.get("base_tree"),
+        "args": RUN.get("args"),
+        "review_only": bool(RUN.get("review_only")),
+        "rounds": RUN.get("rounds", 0),
+        "session": RUN.get("session"),
+        "impl_transport": RUN.get("impl_transport"),
+        "impl_models": list(RUN.get("impl_models") or []),
+        "impl_tree": RUN.get("impl_tree"),
+        "impl_agy_usage": _current_impl_agy_usage(),
+    }
+    tmp = out_dir / f".state.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+        os.replace(tmp, out_dir / "state.json")
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def write(out_dir, name, text):
     (out_dir / name).write_text(text)
     return text
@@ -2806,13 +3236,8 @@ def finish(out_dir, task, code, reason):
     executor_tokens, review_tokens = RUN["executor_tokens"], RUN["review_tokens"]
     tokens = {k: executor_tokens[k] + review_tokens[k] for k in executor_tokens}
     RUN["tokens"] = tokens
-    usage_by_conv = RUN.get("_agy_usage_by_conv") or {}
     sess_id = RUN.get("session")
-    impl_agy_usage = (
-        dict(usage_by_conv[sess_id])
-        if RUN.get("impl_transport") == "agy" and sess_id and sess_id in usage_by_conv
-        else None
-    )
+    impl_agy_usage = _current_impl_agy_usage()
     exec_cost = RUN.get("executor_cost_usd", 0.0) or 0.0
     rev_cost = RUN.get("review_cost_usd", 0.0) or 0.0
     total_cost = RUN.get("cost_usd", 0.0) or 0.0
@@ -2844,10 +3269,12 @@ def finish(out_dir, task, code, reason):
         "checks_reused_from": RUN["checks_reused_from"], "checks_load": RUN["checks_load"],
         "impl_models": RUN["impl_models"], "impl_tree": RUN["impl_tree"], "check_timeouts": RUN["check_timeouts"],
         "impl_agy_usage": impl_agy_usage,
+        "safety_step": RUN.get("safety_step"), "safety_role": RUN.get("safety_role"),
         "worktree": str(ROOT) if ROOT != MAIN_ROOT else None,
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
+    (out_dir / "state.json").unlink(missing_ok=True)
     sess = result["session"]
     impl_transport = result.get("impl_transport")
     if impl_transport == "agy":
@@ -2946,14 +3373,46 @@ def run_path(run):
     return p.resolve()
 
 
-def read_result(run):
-    """result.json запуска по пути к его каталогу (для --continue и --after); нет или чужой — ошибка вызова."""
+def read_result(run, allow_state=False):
+    """result.json запуска по пути к его каталогу (для --continue и --after); нет или чужой — ошибка вызова.
+    При allow_state=True (только --continue) и FileNotFoundError на result.json пробует state.json (SIGKILL)."""
     out_dir = run_path(run)
     try:
-        result = json.loads((out_dir / "result.json").read_text())
-    except (OSError, ValueError):
+        raw = (out_dir / "result.json").read_text()
+    except FileNotFoundError:
+        if not allow_state:
+            usage(f"{run}: нет result.json — это не каталог запуска")
+        try:
+            state = json.loads((out_dir / "state.json").read_text())
+        except (OSError, ValueError):
+            usage(f"{run}: нет result.json — это не каталог запуска")
+        if not isinstance(state, dict) or state.get("run_dir") != str(out_dir):
+            usage(f"{run}: state.json не принадлежит этому каталогу запуска")
+        impl_models = state.get("impl_models")
+        if impl_models is not None and not isinstance(impl_models, list):
+            usage(f"{run}: state.json повреждён (impl_models не список)")
+        return out_dir, {
+            "status": "INFRA",
+            "reason": "запуск прерван аварийно без result.json",
+            "run_dir": state["run_dir"],
+            "head": state.get("head"),
+            "base_tree": state.get("base_tree"),
+            "args": state.get("args"),
+            "review_only": bool(state.get("review_only")),
+            "rounds": state.get("rounds", 0),
+            "session": state.get("session"),
+            "impl_transport": state.get("impl_transport"),
+            "impl_models": list(impl_models or []),
+            "impl_tree": state.get("impl_tree"),
+            "impl_agy_usage": state.get("impl_agy_usage"),
+        }
+    except OSError:
         usage(f"{run}: нет result.json — это не каталог запуска")
-    if result.get("run_dir") != str(out_dir):
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        usage(f"{run}: нет result.json — это не каталог запуска")
+    if not isinstance(result, dict) or result.get("run_dir") != str(out_dir):
         usage(f"{run}: result.json не принадлежит этому каталогу запуска")
     return out_dir, result
 
@@ -2968,7 +3427,7 @@ def continue_source(args):
     if args.task or args.file or args.skip_impl or args.review_only or args.base or args.after:
         usage("--continue берёт задачу и базу из прежнего запуска: без текста задачи, -f, --base, --skip-impl, "
               "--review-only и --after (пояснение — через --note)")
-    out_dir, prev = read_result(args.cont)
+    out_dir, prev = read_result(args.cont, allow_state=True)
     if prev.get("review_only"):
         usage("--continue не для финального гейта: гейт просто запускается заново")
     if prev["status"] == "PASS" or prev.get("commit"):
@@ -3037,14 +3496,24 @@ def can_skip_impl_on_continue(prev_dir, prev, args, cur_tree):
     """Можно ли пропустить повторный ход impl при --continue: дерево, сессия и отчёт целы."""
     if prev is None or prev_dir is None or args.note:
         return False
-    if prev.get("status") != "INFRA" or prev.get("rounds", 0) != 0:
+    if prev.get("rounds", 0) != 0:
         return False
     if not prev.get("session") or not (prev_dir / "impl.md").is_file():
         return False
     if any(not f.name.startswith(("review-", "validate-")) for f in prev_dir.glob("*.session.json")):
         return False
-    expected_tree = prev.get("impl_tree") or prev.get("checks_tree")
-    return bool(expected_tree) and cur_tree == expected_tree
+    status = prev.get("status")
+    if status == "INFRA":
+        expected_tree = prev.get("impl_tree") or prev.get("checks_tree")
+        return bool(expected_tree) and cur_tree == expected_tree
+    if status == "SAFETY":
+        if prev.get("safety_role") != "reviewer" or prev.get("safety_step") != "review-1":
+            return False
+        if prev.get("checks_rc") != 0:
+            return False
+        impl_tree, checks_tree = prev.get("impl_tree"), prev.get("checks_tree")
+        return bool(impl_tree) and bool(checks_tree) and impl_tree == checks_tree == cur_tree
+    return False
 
 
 def pipeline(args, task, out_dir, prev_dir=None, prev=None):
@@ -3070,6 +3539,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     base = (cont["base_tree"] if cont else git("rev-parse", f"{args.base}^{{tree}}").strip() if args.base
             else snapshot_tree())
     RUN["base_tree"] = base
+    write_state(out_dir)
     session_state, report = (None, None), "(исполнитель отчёта не давал)"
     skills = dict(review_skill=REVIEW_SKILL, respond_skill=RESPOND_SKILL)
 
@@ -3098,6 +3568,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
             )
             prev_notes = [write(out_dir, f"prev-{p.name}", p.read_text()) for p, _ in prev_fixes]
             report = write(out_dir, "impl.md", (prev_dir / "impl.md").read_text()) + fixed(prev_notes)
+            write_state(out_dir)
             log(f"продолжение запуска {prev_dir.name}: дерево не менялось, пропускаю повторный ход impl "
                 f"(сессия {prev_transport}: {session})")
             check_scope(base, args)
@@ -3129,6 +3600,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
             log(f"сессия {target_transport}: {new_sid}")
             check_scope(base, args)
             RUN["impl_tree"] = snapshot_tree()
+            write_state(out_dir)
 
     def diff(tag):
         cur = snapshot_tree()
@@ -3224,6 +3696,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         active_sid = cur_sid if (cur_sid and cur_transport == target_transport) else None
         log(f"раунд {rnd}/{args.rounds}: ответ на ревью в {target_transport} ({model})")
         RUN["rounds"] = rnd
+        write_state(out_dir)
         prompt = RESPOND_PROMPT.format(review=review, **skills)
         if active_sid is None:
             prompt = build_handoff_head(task, args, base, out_dir, upto_round=rnd - 1) + prompt
@@ -3589,7 +4062,7 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # escalate_model = ""                              # модель для раундов ≥2 (пусто — та же, что impl_model;
                                                    # тот же формат, возможна смена транспорта)
 # impl_budget_usd = 10.0                           # потолок на один ход исполнителя claude -p (0 — без лимита)
-# agy_sandbox = false                              # песочница ОС для исполнителя agy (--sandbox + unsandboxed(*))
+# agy_sandbox = false                              # песочница ОС для исполнителя agy (--sandbox, proceed-in-sandbox)
 # claude_sandbox = false                           # песочница ОС для исполнителя claude (sandbox.enabled)
 # review_model = ""                                # пусто — по транспорту: claude → claude-sonnet-5-5,
                                                    # agy → модель клиента, opencode → обязателен провайдер/модель
