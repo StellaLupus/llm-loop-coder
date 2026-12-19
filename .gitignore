@@ -1,3 +1,7 @@
 __pycache__/
 .pytest_cache/
 .llm-loop/
+opencode.json
+.agents/skills/.openspec-target
+.agents/skills/openspec-*/
+.agents/workflows/opsx-*.md

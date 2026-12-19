@@ -72,6 +72,8 @@ forbidden_extra = ["openspec/specs/*"]
 | `gate_review_models` | `[]` | Эскалация ревьюера для финального гейта ветки (`--review-only`): 1 спецификация (одиночный ревьюер) или 2 различные спецификации (автоматический `dual`); перекрывается `LLM_LOOP_GATE_REVIEW_MODELS`. Пусто — используется обычный ревьюер |
 | `review_budget_usd` | `3.0` | Потолок на один вызов `claude -p` (только для `claude`; у `opencode` и `agy` действует `review_timeout`) |
 | `review_skill` | `code-review-and-quality` | Имя skill для ревью |
+| `diff_collapse`, `diff_collapse_extra` | lock-файлы (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`, `uv.lock`, `go.sum`) | Шаблоны путей/имён файлов, чьи крупные diff сворачиваются в заголовок со статистикой (`--numstat --no-renames -z`) |
+| `diff_collapse_min_bytes` | `8192` | Порог размера diff файла (в байтах, целое `>= 0`), начиная с которого срабатывает `diff_collapse`; мелкие правки остаются инлайн |
 
 ### Оркестратор (`llm-loop epic`)
 
@@ -90,7 +92,7 @@ forbidden_extra = ["openspec/specs/*"]
 | `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml` | Пути под контролем SHA-256 до/после хода; отслеживаемые шаблоны (`.env.example`, `*.sample` и др.) не защищаются |
 | `executor_deny` | `execute`, `opencode_worktree_*`, `opencode_session_*` | Инструменты `opencode`, запрещённые исполнителю |
 | `executor_mcp_allow` | `[]` | Строгий белый список MCP-серверов исполнителя для всех трёх клиентов (по умолчанию запрещены все) |
-| `agy_sandbox` | `false` | ОС-песочница для исполнителя `agy` (`--sandbox` + запрет `unsandboxed(*)`); разовое отключение: `LLM_LOOP_AGY_SANDBOX=0` |
+| `agy_sandbox` | `false` | ОС-песочница для исполнителя `agy` (`--sandbox`, `enableTerminalSandbox: true`, `proceed-in-sandbox` без `command(*)`); разовое отключение: `LLM_LOOP_AGY_SANDBOX=0` |
 | `claude_sandbox` | `false` | ОС-песочница для исполнителя `claude` (`sandbox.enabled = true`, `allowUnsandboxedCommands = false`); разовое отключение: `LLM_LOOP_CLAUDE_SANDBOX=0` |
 | `shared_service` | `false` | Общий фоновый сервис `opencode` вместо `--standalone` (превентивные запреты `opencode` не действуют) |
 
@@ -195,7 +197,7 @@ llm-loop epic "прогони пункты 3.1–3.5 из docs/plan.md"
 | Клиент | Необходимые разрешения | Пояснение |
 |---|---|---|
 | **Claude Code** | `Bash(llm-loop:*)`, `Bash(git commit:*)`, `Bash(git push origin <префикс>/*)` | Для PR также `Bash(gh pr create:*)`, `Bash(gh pr edit:*)`, `Bash(gh pr list:*)`. Из обычной сессии (не `llm-loop epic`) добавьте `Read(~/.local/state/llm-loop/**)`. |
-| **Antigravity CLI (`agy`)** | `unsandboxed(llm-loop)` / `BypassSandbox` для `llm-loop`, `git commit`/`push`, `gh pr` | Терминальная песочница `agy` монтирует домашние каталоги read-only и режет сеть; чтение `git status`/`diff`/`log` остаётся в песочнице. |
+| **Antigravity CLI (`agy`)** | `command(llm-loop)`, `command(git commit)`, `command(git push)`, `command(gh pr)` + `BypassSandbox: true` | В `agy 1.6.1` устаревшее `unsandboxed(...)` заменено на `command(...)` вместе с `BypassSandbox: true`; терминальная песочница `agy` монтирует домашние каталоги read-only и режет сеть, чтение `git status`/`diff`/`log` остаётся в песочнице. |
 
 ---
 

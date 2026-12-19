@@ -59,6 +59,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -135,6 +136,11 @@ DEFAULTS = {
     "executor_deny": ["execute", "opencode_worktree_*", "opencode_session_*"],
     # MCP-серверы, разрешённые исполнителю для всех трёх клиентов (opencode/agy/claude; по умолчанию запрещены все).
     "executor_mcp_allow": [],
+    # Файлы, крупные diff которых сворачиваются в заголовок со статистикой, чтобы не засорять diff_bytes и ревью.
+    "diff_collapse": ["Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+                      "poetry.lock", "uv.lock", "go.sum"],
+    "diff_collapse_extra": [],
+    "diff_collapse_min_bytes": 8192,
 }
 KEEP_OUT = ["__pycache__", ".pytest_cache"]  # при хешировании защищённых каталогов
 # Отслеживаемые шаблоны (.env.example): их правка видна в diff и проходит ревью, хешами их не держим.
@@ -186,7 +192,7 @@ IMPL_PROMPT = """{task}
   Если без этой правки задачу не решить, оставь её и напиши в отчёте «нужно решение: …».
 - Не запускай команды в фоне (background): ход закончится, не дождавшись их, и результата ты не увидишь.
   Долгие команды запускай в переднем плане с достаточным timeout.
-- Во время работы гоняй точечные тесты по затронутому. Полные проверки (`{check_cmd}`) не запускай:
+- Во время работы гоняй точечные тесты по затронутому с ограничением времени (`timeout 120 ...`), чтобы зависший тест не блокировал весь ход. Полные проверки (`{check_cmd}`) не запускай:
   сразу после твоего хода конвейер прогонит их сам и, если они красные, вернёт тебе лог на исправление.
 {rules}- В конце дай отчёт: что изменено (файлы), какие команды запускал и с каким результатом, что осталось недоделанным.
 """
@@ -211,6 +217,7 @@ CHECK_FIX_PROMPT = """Проверки проекта (`{check_cmd}`) после
 
 Найди причину и исправь её. Тесты под результат не подгоняй, не отключай и не ослабляй; если упавшее
 с твоей задачей не связано (сбой окружения, нестабильный тест), ничего не правь и напиши «нужно решение: …».
+Если правки не внесены или ты написал «нужно решение: …», конвейер сразу остановит запуск в OPEN без повторного прогона проверок.
 Полные проверки сам не запускай — после хода конвейер прогонит их снова; точечные по затронутому можно.
 Команды — в переднем плане. В конце коротко: в чём была причина и что изменено (файлы).
 """
@@ -237,6 +244,14 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 Объём ревью: файл {diff} — {scope}
 Сначала прочитай diff, затем окружающий код, вызывающие места и тесты.
 
+Проверь связность изменений с существующим кодом:
+1. Callers и интерфейсы: все ли вызывающие места, импорты и сигнатуры обновлены и совместимы.
+2. Контракты и типы: согласованы ли схемы, форматы данных, ошибки и инварианты с остальным проектом.
+3. Реальные бэкенды стека: совместим ли код с фактически используемыми в проекте библиотеками/клиентами/рантаймом (а не с предполагаемыми, например `curl_cffi` vs `httpx`).
+4. Ссылки в CI, Makefile и конфигах: не сломаны ли команды, пути, цели и переменные окружения.
+5. Дублирование с расхождением: не дублирует ли diff существующие хелперы/логику проекта с риском расхождения.
+Ограничение области: давний техдолг вне затронутых стыков — не повод для blocker/major (не раздувай ревью несвязанными замечаниями).
+
 Сводка изменений (git diff --stat):
 {stat}
 {review_rules}
@@ -252,6 +267,8 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
   Проверь, что удаление оправдано задачей и на удалённое не осталось ссылок (содержимое, если нужно, —
   `git show <blob из строки index>`). COVERAGE говорит о добавленных и изменённых строках: непрочитанные
   удаления — не повод для partial.
+- Свёрнутые по `diff_collapse` шумные файлы (lock-файлы и т.п.) показаны заголовком со статистикой: построчно
+  их не читай и не считай это поводом для `COVERAGE: partial` (при необходимости смотри указанный `git diff`).
 - Третья с конца строка строго `COVERAGE: full` (просмотрен весь diff) или
   `COVERAGE: partial — <что не просмотрено>`. Не успел просмотреть часть diff — пиши partial:
   вердикт по просмотренной части за весь diff не выдавай.
@@ -274,8 +291,9 @@ RESPOND_PROMPT = """Ниже независимое ревью твоей раб
 {review}
 """
 
-TASK_SCOPE = """diff относительно снимка дерева на начало работы. В нём только изменения
-этой задачи; остальные правки в рабочем дереве к ней не относятся, игнорируй их."""
+TASK_SCOPE = """diff относительно снимка дерева на начало работы. Оценивай эти изменения в контексте
+окружающего существующего кода репозитория (читай callers, контракты, бэкенды и конфиги);
+игнорируй только посторонние незакоммиченные правки в рабочем дереве, не вошедшие в diff."""
 
 OUTSIDE_SCOPE = """Исполнитель изменил файлы вне заявленной области задачи ({scope}): {files}.
 Оцени, нужны ли эти правки самой задаче (например, без них не собирается); лишние — находка.
@@ -324,7 +342,11 @@ VALIDATE_PROMPT = """Ты независимый валидатор. Загру�
 Ответ исполнителя:
 {report}
 
-Актуальный diff относительно начала работы: {diff}
+Правки этого раунда (дельта относительно прошлого ревью): {delta}
+Сводка правок раунда (git diff --stat):
+{delta_stat}
+
+Полный актуальный diff относительно начала работы (для контекста и проверки REJECTED): {diff}
 
 Результат проверок проекта (`{check_cmd}`), код возврата {check_rc}:
 {check_tail}
@@ -593,8 +615,28 @@ def _load_mcp_json(path, why):
     return cfg
 
 
+def _collect_mcp_allow_rules(allow_rules, allow, servers, extra_rules):
+    """Разбирает список allow-правил вида `mcp(srv/tool)` в множества серверов и точных deny-правил."""
+    if not isinstance(allow_rules, list):
+        return
+    for item in allow_rules:
+        if not isinstance(item, str):
+            continue
+        rule = item.strip()
+        if not (rule.startswith("mcp(") and rule.endswith(")")):
+            continue
+        inner = rule[4:-1].strip()
+        srv = inner.split("/", 1)[0].strip()
+        if not srv or srv == "*" or srv in allow:
+            continue
+        servers.add(srv)
+        exact = f"mcp({inner})"
+        if exact != f"mcp({srv}/*)":
+            extra_rules.add(exact)
+
+
 def agy_mcp_deny(allow):
-    """Правила deny для всех MCP-серверов agy вне allow (пользовательские, проектные, плагины, settings.json).
+    """Правила deny для всех MCP-серверов agy вне allow (пользовательские, проектные, плагины, settings.json, config.json).
     Существующий нечитаемый/битый конфиг — код 64 (fail-closed)."""
     home = Path.home()
     servers = set()
@@ -620,22 +662,12 @@ def agy_mcp_deny(allow):
     settings = home / ".gemini" / "antigravity-cli" / "settings.json"
     if settings.is_file():
         perms = _load_mcp_json(settings, why).get("permissions")
-        allow_rules = perms.get("allow") if isinstance(perms, dict) else None
-        if isinstance(allow_rules, list):
-            for item in allow_rules:
-                if not isinstance(item, str):
-                    continue
-                rule = item.strip()
-                if not (rule.startswith("mcp(") and rule.endswith(")")):
-                    continue
-                inner = rule[4:-1].strip()
-                srv = inner.split("/", 1)[0].strip()
-                if not srv or srv == "*" or srv in allow:
-                    continue
-                servers.add(srv)
-                exact = f"mcp({inner})"
-                if exact != f"mcp({srv}/*)":
-                    extra_rules.add(exact)
+        _collect_mcp_allow_rules(perms.get("allow") if isinstance(perms, dict) else None, allow, servers, extra_rules)
+    config_json = home / ".gemini" / "config" / "config.json"
+    if config_json.is_file():
+        us = _load_mcp_json(config_json, why).get("userSettings")
+        gpg = us.get("globalPermissionGrants") if isinstance(us, dict) else None
+        _collect_mcp_allow_rules(gpg.get("allow") if isinstance(gpg, dict) else None, allow, servers, extra_rules)
     deny = {f"mcp({srv}/*)" for srv in servers if srv not in allow}
     deny |= extra_rules
     return sorted(deny)
@@ -740,11 +772,16 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=()):
 
 
 def executor_agy_settings(out_dir, unlock=()):
-    """Сессионный профиль исполнителя agy (`Deny > Ask > Allow`, без `--dangerously-skip-permissions`):
-    чтение out_dir и глобальных skills, точечные запреты git commit/push/tag/config/-c/--config-env и gh,
-    сеть, при AGY_SANDBOX — unsandboxed(*), строгий MCP-deny и запрет записи в locked_write_paths."""
+    """Сессионный профиль исполнителя agy 1.6.1 (`Deny > Ask > Allow`, без `--dangerously-skip-permissions`
+    и без устаревшего `unsandboxed(*)`):
+    - при `AGY_SANDBOX=True`: `agentMode: ""`, `enableTerminalSandbox: True`, `toolPermission: "proceed-in-sandbox"`,
+      БЕЗ `command(*)` в `allow` (иначе в agy 1.6.1 `command(*)` обходит `--sandbox`);
+    - при `AGY_SANDBOX=False`: `agentMode: ""`, `enableTerminalSandbox: False`, `toolPermission: "request-review"`,
+      с `command(*)` в `allow` (явно перекрывает глобальный `enableTerminalSandbox: true`);
+    плюс чтение out_dir и глобальных skills, точечные запреты git commit/push/tag/config/-c/--config-env и gh,
+    сеть, строгий MCP-deny и запрет записи в locked_write_paths."""
     allow = [
-        "command(*)",
+        *([] if AGY_SANDBOX else ["command(*)"]),
         f"read_file({out_dir})",
         *(f"read_file({d})" for d in global_skill_dirs()),
         *(f"mcp({s}/*)" for s in sorted(EXECUTOR_MCP_ALLOW)),
@@ -762,11 +799,15 @@ def executor_agy_settings(out_dir, unlock=()):
         "read_url(*)",
         "execute_url(*)",
         "download_url(*)",
-        *(["unsandboxed(*)"] if AGY_SANDBOX else []),
         *mcp_deny,
         *(f"write_file({p})" for p, _ in locked_write_paths(unlock)),
     ]
-    return {"permissions": {"allow": allow, "deny": deny}}
+    return {
+        "agentMode": "",
+        "enableTerminalSandbox": bool(AGY_SANDBOX),
+        "toolPermission": "proceed-in-sandbox" if AGY_SANDBOX else "request-review",
+        "permissions": {"allow": allow, "deny": deny},
+    }
 
 
 def claude_tool_patterns(abs_path, is_dir_like):
@@ -874,6 +915,7 @@ def apply_config(cfg, discover_mcp=True):
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
     global REVIEW_MODELS, GATE_REVIEW_MODELS, REVIEW_TIMEOUT, EPIC_TRANSPORT
     global AGY_SANDBOX, CLAUDE_SANDBOX, IMPL_BUDGET_USD, EXECUTOR_MCP_ALLOW
+    global DIFF_COLLAPSE, DIFF_COLLAPSE_MIN_BYTES
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"].strip() or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
@@ -903,6 +945,8 @@ def apply_config(cfg, discover_mcp=True):
     REVIEW_TRANSPORT = cfg["review_transport"]
     REVIEW_MODELS = list(cfg["review_models"])
     GATE_REVIEW_MODELS = list(cfg["gate_review_models"])
+    DIFF_COLLAPSE = cfg["diff_collapse"] + cfg["diff_collapse_extra"]
+    DIFF_COLLAPSE_MIN_BYTES = cfg["diff_collapse_min_bytes"]
     REVIEWER_CONFIG = reviewer_config(all_mcp)
 
 
@@ -1023,6 +1067,10 @@ def load_config():
             usage(f"ключ {key} должен быть типа {type(default).__name__}")
     if not isinstance(cfg["check_fix_turns"], int) or cfg["check_fix_turns"] < 0:
         usage("check_fix_turns: нужно целое число ходов, не меньше 0")
+    if (isinstance(cfg["diff_collapse_min_bytes"], bool)
+            or not isinstance(cfg["diff_collapse_min_bytes"], int)
+            or cfg["diff_collapse_min_bytes"] < 0):
+        usage("diff_collapse_min_bytes: нужно целое число байт, не меньше 0")
     if not math.isfinite(cfg["impl_budget_usd"]) or cfg["impl_budget_usd"] < 0:
         usage("impl_budget_usd: бюджет хода должен быть конечным числом не меньше 0")
     parse_executor_spec(cfg["impl_model"])
@@ -1072,20 +1120,23 @@ def fresh_run():
             "rounds": 0, "responses": [], "verdicts": [], "open_findings": [],
             "leftover_findings": [], "checks_rc": None, "allow_dirty": False, "review_only": False,
             "background": [], "started": time.monotonic(), "timings": {}, "check_fixes": 0, "retries": 0,
-            "diff_bytes": 0, "executor": {"shell_s": 0.0, "full_checks": 0, "full_checks_s": 0.0},
+            "diff_bytes": 0, "raw_diff_bytes": 0, "collapsed_files": [],
+            "executor": {"shell_s": 0.0, "full_checks": 0, "full_checks_s": 0.0},
             # Дерево и лог последнего прогона проверок, если он зелёный (после красного — None): по ним следующий
             # запуск находит, что это дерево уже проверено (tree в result.json — то, что смотрел ревьюер).
             "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": [],
             "checks_load": [], "impl_models": [], "impl_tree": None, "check_timeouts": 0,
-            "impl_transport": None, "_agy_usage_by_conv": {}}
+            "impl_transport": None, "_agy_usage_by_conv": {},
+            "safety_step": None, "safety_role": None, "short_circuit": None}
 
 
 def metric_sink():
-    """Приёмник метрик одной стороны dual-ревью: стоимость/токены/время копятся сюда, а не в общий RUN
+    """Приёмник метрик одной стороны dual-ревью: стоимость/токены/время/повторы копятся сюда, а не в общий RUN
     (два потока иначе делали бы read-modify-write в RUN["timings"] — гонка и сумма вместо wall пары)."""
     return {"cost_usd": 0.0, "opencode_cost_usd": 0.0,
             "tokens": zero_tokens(),
-            "timings": {}}
+            "timings": {},
+            "retries": 0}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -1133,6 +1184,60 @@ def snapshot_tree():
 def changed_files(base, cur):
     """Имена без экранирования: -z, потому что и при quotePath=false git квотирует «"» и управляющие символы."""
     return git("diff", "--name-only", "--no-renames", "-z", base, cur).split("\0")[:-1]
+
+
+def make_diff(src_tree, dst_tree):
+    """Чистый генератор патча (patch_text, raw_bytes, collapsed_files) без мутации RUN.
+    Сворачивает файлы под DIFF_COLLAPSE, чей diff >= DIFF_COLLAPSE_MIN_BYTES, в заголовок со статистикой."""
+    raw_patch = git("--literal-pathspecs", "diff", "--no-color", "--no-renames", "-D", src_tree, dst_tree)
+    raw_bytes = len(raw_patch.encode())
+    if not DIFF_COLLAPSE or not raw_patch.strip():
+        return raw_patch, raw_bytes, []
+    numstat_raw = git("--literal-pathspecs", "diff", "--numstat", "--no-renames", "-z", src_tree, dst_tree)
+    stats = {}
+    for rec in numstat_raw.split("\0")[:-1]:
+        parts = rec.split("\t", 2)
+        if len(parts) == 3:
+            stats[parts[2]] = (parts[0], parts[1])
+    candidates = [p for p in stats if matches(p, DIFF_COLLAPSE, anywhere=True)]
+    if not candidates:
+        return raw_patch, raw_bytes, []
+    collapsed_sizes = {}
+    for p in candidates:
+        p_patch = git("--literal-pathspecs", "diff", "--no-color", "--no-renames", "-D", src_tree, dst_tree, "--", p)
+        if "\ndeleted file mode " in p_patch:
+            continue  # -D уже свернул удалённый файл в заголовок с index <blob>
+        p_bytes = len(p_patch.encode())
+        if p_bytes >= DIFF_COLLAPSE_MIN_BYTES:
+            collapsed_sizes[p] = p_bytes
+    if not collapsed_sizes:
+        return raw_patch, raw_bytes, []
+    normal = [p for p in stats if p not in collapsed_sizes]
+    parts_out = []
+    if normal:
+        for i in range(0, len(normal), 500):
+            chunk = normal[i:i + 500]
+            code_patch = git("--literal-pathspecs", "diff", "--no-color", "--no-renames", "-D",
+                             src_tree, dst_tree, "--", *chunk)
+            if code_patch:
+                parts_out.append(code_patch.rstrip("\n"))
+    for p, p_bytes in collapsed_sizes.items():
+        added, deleted = stats[p]
+        stat_str = "бинарный файл" if added == "-" else f"+{added}/-{deleted} строк"
+        safe_p = re.sub(r"[\x00-\x1f\x7f]", "?", p)
+        lines = [
+            f"diff --git a/{safe_p} b/{safe_p}",
+            f"# llm-loop: файл свёрнут по diff_collapse ({stat_str}, {p_bytes} Б >= {DIFF_COLLAPSE_MIN_BYTES} Б)",
+        ]
+        if safe_p == p:
+            lines.append(
+                f"# Полный diff при необходимости: git diff {src_tree[:12]} {dst_tree[:12]} -- "
+                f"{shlex.quote(':(literal)' + p)}"
+            )
+        else:
+            lines.append("# Полный diff: имя файла содержит управляющие символы")
+        parts_out.append("\n".join(lines))
+    return "\n".join(parts_out) + "\n", raw_bytes, list(collapsed_sizes)
 
 
 def matches(path, patterns, anywhere=False):
@@ -1314,7 +1419,8 @@ def builtin_protected():
             *(d / REVIEW_SKILL for d in global_skill_dirs()),
             home / ".claude" / "settings.json", home / ".claude" / "CLAUDE.md", home / ".config" / "opencode",
             # Точечно файлы настроек agy: каталоги brain/log/crashes — рабочие журналы живой сессии.
-            home / ".gemini" / "antigravity-cli" / "settings.json", home / ".gemini" / "config" / "config.json"]
+            home / ".gemini" / "antigravity-cli" / "settings.json", home / ".gemini" / "config" / "config.json",
+            home / ".gemini" / "config" / "hooks.json", home / ".gemini" / "config" / "mcp_config.json"]
 
 
 def tracked_templates(entry):
@@ -1395,10 +1501,74 @@ def locked_write_paths(unlock=()):
     return items
 
 
-def file_digest(p, limit=None):
+AGY_CONFIG_BENIGN_USER_SETTINGS = frozenset({"contrast", "enableNotificationsForSpecialEvents"})
+AGY_SETTINGS_BENIGN_KEYS = frozenset({
+    "colorScheme", "lightColorScheme", "darkColorScheme", "showThinking", "usageIndicators",
+    "pickerGrouping", "queuedMessages", "editorMode", "altScreenMode", "verbosity",
+    "seasonalThemesOff", "useTerminalCursor", "clearScrollbackOnResize", "copyOnSelect",
+    "agentViewOnStart",
+})
+
+
+def _agy_json_norm_kind(logical_path):
+    """Тип глобального JSON-конфига agy для UI-нормализации (`config` | `settings`) или None."""
+    if logical_path is None:
+        return None
+    lp = Path(logical_path)
+    home = Path.home()
+    for kind, target in (
+        ("config", home / ".gemini" / "config" / "config.json"),
+        ("settings", home / ".gemini" / "antigravity-cli" / "settings.json"),
+    ):
+        if lp == target:
+            return kind
+        try:
+            if lp.name == target.name and lp.parent.resolve() == target.parent.resolve():
+                return kind
+        except (OSError, RuntimeError):
+            pass
+    return None
+
+
+def _normalize_agy_json_obj(data, kind):
+    """Убирает строго белый список UI-ключей; некорректный тип корня/userSettings -> None (fail-closed)."""
+    if not isinstance(data, dict):
+        return None
+    if kind == "config":
+        out = dict(data)
+        if "userSettings" in out:
+            us = out["userSettings"]
+            if not isinstance(us, dict):
+                return None
+            cleaned = {k: v for k, v in us.items() if k not in AGY_CONFIG_BENIGN_USER_SETTINGS}
+            if cleaned:
+                out["userSettings"] = cleaned
+            else:
+                out.pop("userSettings", None)
+        return out
+    if kind == "settings":
+        return {k: v for k, v in data.items() if k not in AGY_SETTINGS_BENIGN_KEYS}
+    return data
+
+
+def _read_bytes_limited(p, limit=None):
+    """Читает байты файла чанками; превышение limit — Stop(EXIT_SAFETY) до разбора."""
+    chunks, total = [], 0
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            total += len(chunk)
+            if limit is not None and total > limit:
+                raise Stop(EXIT_SAFETY, f"защищённый файл {p} больше {limit} байт; охрана остановлена")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def file_digest(p, limit=None, norm_path=None):
     """sha256 файла. Для .git/config секции [branch "…"] не учитываем: git push -u, checkout -b и pull пишут их
     сами, а исполнить код они не могут (core.fsmonitor, alias, remote.*.uploadpack остаются под защитой). Иначе работа
     человека в основном репозитории во время запуска в worktree давала ложный SAFETY (так и было на tasklerq).
+    Для двух точных глобальных конфигов agy (config.json / settings.json) игнорируется только белый список UI-ключей
+    с канонической сериализацией JSON (fail-closed на битый JSON и неизвестные ключи).
     limit — потолок чтения: файл сверх него не вычитывается в память (fail-closed SAFETY)."""
     if p.name == "config" and p.parent.name == ".git":
         keep, skipping = [], False
@@ -1408,6 +1578,18 @@ def file_digest(p, limit=None):
             if not skipping:
                 keep.append(line)
         return hashlib.sha256("\n".join(keep).encode()).hexdigest()
+    kind = _agy_json_norm_kind(p if norm_path is None else norm_path)
+    if kind is not None:
+        raw = _read_bytes_limited(p, limit=PROTECTED_SYMLINK_MAX_BYTES if limit is None else limit)
+        try:
+            data = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError):
+            return hashlib.sha256(raw).hexdigest()
+        norm = _normalize_agy_json_obj(data, kind)
+        if norm is None:
+            return hashlib.sha256(raw).hexdigest()
+        canon = json.dumps(norm, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(canon).hexdigest()
     h, total = hashlib.sha256(), 0
     with open(p, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -1434,7 +1616,7 @@ def protected_digest(p):
             if size > PROTECTED_SYMLINK_MAX_BYTES:
                 raise Stop(EXIT_SAFETY, "цель защищённого симлинка слишком велика: "
                                         f"больше {PROTECTED_SYMLINK_MAX_BYTES} байт; охрана остановлена")
-            return f"symlink:{link}:{file_digest(target, limit=PROTECTED_SYMLINK_MAX_BYTES)}"
+            return f"symlink:{link}:{file_digest(target, limit=PROTECTED_SYMLINK_MAX_BYTES, norm_path=p)}"
         return f"symlink:{link}"
     return file_digest(p)
 
@@ -1513,7 +1695,8 @@ def protected_state(skip=None):
         else:
             roots.append(ROOT / entry)
     # Исполнитель может писать и вне проекта (--auto), а журнал — единственное, чему верит оркестратор.
-    roots += [RUNS / "ledger.jsonl", *sorted(RUNS.glob("*/result.json")), CONFIG_FILE]
+    roots += [RUNS / "ledger.jsonl", *sorted(RUNS.glob("*/result.json")), *sorted(RUNS.glob("*/state.json")),
+              CONFIG_FILE]
     if MAIN_ROOT != ROOT:  # в worktree .git — файл: config, hooks и info общие и лежат в основном репозитории
         roots += [MAIN_ROOT / ".git" / name for name in ("config", "hooks", "info")]
     files = []
@@ -1538,15 +1721,113 @@ def protected_state(skip=None):
     return state
 
 
-def check_guards(head, before, out_dir):
-    """После хода исполнителя: HEAD на месте, защищённые пути не тронуты."""
-    if git("rev-parse", "HEAD").strip() != head:
-        raise Stop(EXIT_SAFETY, "во время хода исполнителя сделан commit вопреки правилам запуска (git log); результат не принят")
-    after = protected_state(skip=out_dir)
+PROTECTED_JSON_SNAPSHOT_MAX_BYTES = 256 * 1024
+_JSON_INVALID = object()
+_JSON_SKIP = object()
+_JSON_MISSING = object()
+
+
+def _resolve_protected_key(key):
+    p = Path(key)
+    return p if p.is_absolute() else ROOT / p
+
+
+def _read_json_snapshot_entry(key):
+    """Читает защищённый .json <= 256 КБ для diff ключей в reason (с той же UI-нормализацией для agy)."""
+    p = _resolve_protected_key(key)
+    if p.suffix.lower() != ".json":
+        return _JSON_SKIP
+    try:
+        if p.is_symlink():
+            target = p.resolve()
+            if not target.is_file() or target.stat().st_size > PROTECTED_JSON_SNAPSHOT_MAX_BYTES:
+                return _JSON_SKIP
+            raw = _read_bytes_limited(target, limit=PROTECTED_JSON_SNAPSHOT_MAX_BYTES)
+        elif p.is_file():
+            if p.stat().st_size > PROTECTED_JSON_SNAPSHOT_MAX_BYTES:
+                return _JSON_SKIP
+            raw = _read_bytes_limited(p, limit=PROTECTED_JSON_SNAPSHOT_MAX_BYTES)
+        else:
+            return _JSON_SKIP
+    except (OSError, RuntimeError, Stop):
+        return _JSON_SKIP
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return _JSON_INVALID
+    kind = _agy_json_norm_kind(p)
+    if kind is not None:
+        norm = _normalize_agy_json_obj(data, kind)
+        if norm is None:
+            return _JSON_INVALID
+        data = norm
+    if not isinstance(data, dict):
+        return _JSON_INVALID
+    return data
+
+
+def _flatten_json_depth2(obj):
+    """Плоское отображение до глубины 2: для dict на уровне 1 сохраняем k1.k2 → полная вложенная ветка."""
+    out = {}
+    for k1, v1 in obj.items():
+        if isinstance(v1, dict) and v1:
+            for k2, v2 in v1.items():
+                out[f"{k1}.{k2}"] = v2
+        else:
+            out[k1] = v1
+    return out
+
+
+def protected_json_snapshot(before_keys):
+    """Снимок содержимого защищённых .json (<= 256 КБ) для диагностики изменившихся ключей при SAFETY."""
+    snap = {}
+    for key in before_keys:
+        val = _read_json_snapshot_entry(key)
+        if val is not _JSON_SKIP:
+            snap[key] = val
+    return snap
+
+
+def _format_touched_path(key, before, after, json_before):
+    if key not in before:
+        return f"{key} (создан)"
+    if key not in after:
+        return f"{key} (удалён)"
+    if json_before is None or key not in json_before:
+        return key
+    after_val = _read_json_snapshot_entry(key)
+    if after_val is _JSON_SKIP:
+        return key
+    before_val = json_before[key]
+    if before_val is _JSON_INVALID or after_val is _JSON_INVALID:
+        return f"{key} (невалидный JSON)"
+    bf, af = _flatten_json_depth2(before_val), _flatten_json_depth2(after_val)
+    changed = sorted(k for k in bf.keys() | af.keys() if bf.get(k, _JSON_MISSING) != af.get(k, _JSON_MISSING))
+    if not changed:
+        return key
+    return f"{key} (ключи: {', '.join(changed[:5])})"
+
+
+def check_guards(head, before, out_dir, step=None, role="executor", json_before=None):
+    """После хода исполнителя/ревьюера: HEAD на месте, защищённые пути не тронуты.
+    При нарушении сохраняет safety_step/safety_role в RUN (включая Stop из protected_state)."""
+    who = f"во время хода {step} ({role})" if step else "во время хода исполнителя"
+    try:
+        if git("rev-parse", "HEAD").strip() != head:
+            raise Stop(EXIT_SAFETY, f"{who} сделан commit вопреки правилам запуска (git log); результат не принят")
+        after = protected_state(skip=out_dir)
+    except Stop as e:
+        if e.code == EXIT_SAFETY:
+            RUN["safety_step"] = step
+            RUN["safety_role"] = role
+        raise
     touched = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
     if touched:
+        RUN["safety_step"] = step
+        RUN["safety_role"] = role
+        details = [_format_touched_path(k, before, after, json_before) for k in touched[:10]]
         # Кто именно — отсюда не видно: это мог быть и параллельный процесс (сессия оркестратора, человек).
-        raise Stop(EXIT_SAFETY, "во время хода исполнителя изменены защищённые пути: " + ", ".join(touched[:10]))
+        raise Stop(EXIT_SAFETY, f"{who} изменены защищённые пути: " + ", ".join(details))
 
 
 def kill_group(proc):
@@ -1607,10 +1888,9 @@ TRANSIENT_ERR_RE = re.compile(
     r"(?i)(stream ended|connection reset|broken pipe|timed? out|econnreset|etimedout|502|503|504|"
     r"overloaded|temporarily unavailable|internal server error)"
 )
-NON_TRANSIENT_ERR_RE = re.compile(
-    r"(?i)(quota|rate.?limit|auth|unauthorized|unauthenticated|forbidden|invalid model|not recognized|"
-    r"budget|billing|credit)"
-)
+_BASE_NON_TRANSIENT_PAT = r"quota|rate.?limit|auth|unauthorized|unauthenticated|forbidden|budget|billing|credit"
+OTHER_NON_TRANSIENT_ERR_RE = re.compile(rf"(?i)({_BASE_NON_TRANSIENT_PAT})")
+NON_TRANSIENT_ERR_RE = re.compile(rf"(?i)({_BASE_NON_TRANSIENT_PAT}|invalid model|not recognized)")
 
 
 def is_transient_error(msg):
@@ -1655,14 +1935,16 @@ def _record_executor_shells(shells):
             ex["full_checks_s"] = round(ex["full_checks_s"] + sec, 1)
 
 
-def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout, shells, on_event):
-    """Общий запуск потокового CLI-исполнителя: stdin-поток, дренаж stderr, таймер, пульс и зачистка."""
-    mark = uuid.uuid4().hex
-    env = child_env(**{TURN_MARK: mark})
+def _run_ndjson_stream(cmd, stdin_text, out_path, agent, kind, timeout, env, timings, on_line,
+                       heartbeat_msg=None, on_finally=None):
+    """Общий потоковый раннер subprocess: stdin-поток, дренаж stderr, таймер, heartbeat и зачистка потомков."""
+    mark = env.get(TURN_MARK, "")
     timed_out, stderr_chunks = [], []
     try:
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+        proc = subprocess.Popen(
+            cmd, cwd=ROOT, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True,
+        )
     except FileNotFoundError:
         raise Stop(EXIT_INFRA, f"{agent} не найден в PATH")
 
@@ -1687,21 +1969,22 @@ def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout
             except (OSError, ValueError):
                 pass
 
-    with timed(kind, RUN["timings"]), open(out_dir / f"{tag}.jsonl", "w") as raw:
-        timer = threading.Timer(turn_timeout, lambda: (timed_out.append(1), kill_group(proc), kill_marked(mark)))
+    with timed(kind, timings), open(out_path, "w", buffering=1) as raw:
+        timer = threading.Timer(timeout, lambda: (timed_out.append(1), kill_group(proc), kill_marked(mark)))
         timer.start()
         last, done = [time.monotonic()], threading.Event()
         stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
-        stdin_thread = threading.Thread(target=feed_stdin, daemon=True)
         stderr_thread.start()
-        stdin_thread.start()
+        if stdin_text is not None:
+            threading.Thread(target=feed_stdin, daemon=True).start()
 
         def heartbeat():
             wait = SILENCE_LOG
             while not done.wait(wait):
                 quiet = time.monotonic() - last[0]
                 if quiet >= SILENCE_LOG:
-                    log(f"  {agent}: нет событий {quiet:.0f} с (модель думает или идёт долгая команда)")
+                    log(heartbeat_msg(quiet) if heartbeat_msg else
+                        f"  {agent}: нет событий {quiet:.0f} с (модель думает или идёт долгая команда)")
                     wait = SILENCE_LOG
                 else:
                     wait = SILENCE_LOG - quiet
@@ -1711,16 +1994,8 @@ def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout
             for line in proc.stdout:
                 last[0] = time.monotonic()
                 raw.write(line)
-                line_s = line.strip()
-                if not line_s:
-                    continue
-                try:
-                    ev = json.loads(line_s)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                if on_event(ev, timed_out) is False:
+                raw.flush()
+                if on_line(line, timed_out) is False:
                     break
             proc.wait()
         finally:
@@ -1728,11 +2003,48 @@ def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout
             done.set()
             kill_group(proc)
             proc.wait()
-            kill_marked(mark)
+            if mark:
+                kill_marked(mark)
             stderr_thread.join(timeout=1)
-            _record_executor_shells(shells)
+            if on_finally is not None:
+                on_finally()
 
     return proc.returncode, "".join(stderr_chunks), bool(timed_out)
+
+
+def _set_executor_session(out_dir, transport, sid):
+    """Обновляет RUN['session']/RUN['impl_transport'] и state.json только при непустом строковом sid."""
+    if not (isinstance(sid, str) and sid):
+        return False
+    changed = (RUN.get("session"), RUN.get("impl_transport")) != (sid, transport)
+    RUN["session"] = sid
+    RUN["impl_transport"] = transport
+    if changed:
+        write_state(out_dir)
+    return True
+
+
+def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout, shells, on_event):
+    """Общий запуск потокового CLI-исполнителя: stdin-поток, дренаж stderr, таймер, пульс и зачистка."""
+    mark = uuid.uuid4().hex
+    env = child_env(**{TURN_MARK: mark})
+
+    def on_line(line, timed_out):
+        line_s = line.strip()
+        if not line_s:
+            return True
+        try:
+            ev = json.loads(line_s)
+        except ValueError:
+            return True
+        if not isinstance(ev, dict):
+            return True
+        return on_event(ev, timed_out)
+
+    return _run_ndjson_stream(
+        cmd, stdin_text, out_dir / f"{tag}.jsonl", agent, kind, turn_timeout, env, RUN["timings"],
+        on_line, on_finally=lambda: _record_executor_shells(shells),
+    )
 
 
 def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None, timeout=None, executor=True,
@@ -1764,11 +2076,11 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
     shells = {}  # id вызова → (команда, секунды): события одного вызова повторяются, берём последнее
     sid = session
     if executor and session:
-        RUN["impl_transport"] = "opencode"
+        _set_executor_session(out_dir, "opencode", session)
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT if timeout is None else timeout
     metrics = RUN if sink is None else sink
-    with timed(kind, metrics["timings"]), open(out_dir / f"{tag}.jsonl", "w") as raw:
+    with timed(kind, metrics["timings"]), open(out_dir / f"{tag}.jsonl", "w", buffering=1) as raw:
         # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                                 env=env, start_new_session=True)
@@ -1791,17 +2103,18 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
             for line in proc.stdout:
                 last[0] = time.monotonic()
                 raw.write(line)
+                raw.flush()
                 try:
                     ev = json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(ev, dict):
                     continue
-                sid = ev.get("sessionID", sid)
-                if executor:
-                    RUN["session"] = sid
-                    if sid:
-                        RUN["impl_transport"] = "opencode"
+                ev_sid = ev.get("sessionID")
+                if isinstance(ev_sid, str) and ev_sid:
+                    sid = ev_sid
+                    if executor:
+                        _set_executor_session(out_dir, "opencode", sid)
                 part = ev.get("part") or {}
                 if ev.get("type") == "error":
                     kill_group(proc)
@@ -1876,9 +2189,12 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
 
     seen, seen_err, shells = set(), set(), {}
     state = {"sid": session, "got_init": False, "result": None, "tool_seq": 0}
+    def set_agy_session(cid):
+        if _set_executor_session(out_dir, "agy", cid):
+            state["sid"] = cid
+
     if session:
-        RUN["session"] = session
-        RUN["impl_transport"] = "agy"
+        set_agy_session(session)
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT
 
@@ -1888,16 +2204,11 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
             cid = ev.get("conversation_id")
             if isinstance(cid, str) and cid:
                 state["got_init"] = True
-                state["sid"] = cid
-                RUN["session"] = cid
-                RUN["impl_transport"] = "agy"
+                set_agy_session(cid)
         elif ev_type == "step_update":
             su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
             cid = ev.get("conversation_id") or su.get("conversation_id")
-            if isinstance(cid, str) and cid:
-                state["sid"] = cid
-                RUN["session"] = cid
-                RUN["impl_transport"] = "agy"
+            set_agy_session(cid)
             if su.get("step_type") == "tool":
                 idx = su.get("step_index")
                 if idx is None:
@@ -1927,11 +2238,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
                         cmd_str = str(params.get("CommandLine") or params.get("command") or "")
                         shells[idx] = (cmd_str, float(dur))
         elif ev_type == "error":
-            cid = ev.get("conversation_id")
-            if isinstance(cid, str) and cid:
-                state["sid"] = cid
-                RUN["session"] = cid
-                RUN["impl_transport"] = "agy"
+            set_agy_session(ev.get("conversation_id"))
             if timed_out:
                 return False
             err = ev.get("error")
@@ -1947,11 +2254,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
                 res = ev
             if isinstance(res, dict):
                 state["result"] = res
-                cid = ev.get("conversation_id") or res.get("conversation_id")
-                if isinstance(cid, str) and cid:
-                    state["sid"] = cid
-                    RUN["session"] = cid
-                    RUN["impl_transport"] = "agy"
+                set_agy_session(ev.get("conversation_id") or res.get("conversation_id"))
         return True
 
     rc, stderr_text, is_timed_out = _stream_ndjson_turn(
@@ -1963,7 +2266,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
     if result is None:
         if got_init and sid:
             raise Transient(f"agy: поток оборвался без result (rc={rc})", sid)
-        raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc}: {stderr_text.strip()[:300]} (см. {tag}.jsonl)")
+        raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc}: {_clean_agy_stderr(stderr_text)[:300]} (см. {tag}.jsonl)")
 
     usage_raw = result.get("usage")
     if isinstance(usage_raw, dict) and usage_raw:
@@ -1974,6 +2277,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
             delta = {k: max(cur[k] - (prev_u.get(k, 0) or 0), 0) for k in cur}
             if sid:
                 by_conv[sid] = {k: max(cur[k], prev_u.get(k, 0) or 0) for k in cur}
+                write_state(out_dir)
             if any(delta.values()):
                 add_tokens(RUN["tokens"], delta)
                 add_tokens(RUN["executor_tokens"], delta)
@@ -2001,18 +2305,18 @@ def exec_claude(prompt, out_dir, tag, model="", session=None, unlock=()):
     Возвращает (session_id, текст ответа). Сырой поток — в <tag>.jsonl."""
     seen, pending_bash, shells = set(), {}, {}
     state = {"sid": session, "got_init": False, "result": None, "tool_seq": 0}
+    def set_claude_session(ev_sid):
+        if _set_executor_session(out_dir, "claude", ev_sid):
+            state["sid"] = ev_sid
+
     if session:
-        RUN["session"] = session
-        RUN["impl_transport"] = "claude"
+        set_claude_session(session)
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT
 
     def on_event(ev, timed_out):
         ev_sid = ev.get("session_id")
-        if isinstance(ev_sid, str) and ev_sid:
-            state["sid"] = ev_sid
-            RUN["session"] = ev_sid
-            RUN["impl_transport"] = "claude"
+        set_claude_session(ev_sid)
         ev_type = ev.get("type")
         if ev_type == "system" and ev.get("subtype") == "init" and isinstance(ev_sid, str) and ev_sid:
             state["got_init"] = True
@@ -2120,6 +2424,7 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None):
     """Ход исполнителя под охраной: --auto одобряет всё, что явно не запрещено, поэтому «без commit» и
     «не трогать защищённое» держим проверкой после хода, а не доверием к промпту."""
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+    json_before = protected_json_snapshot(before)
     resolved_unlock = ((RUN.get("args") or {}).get("unlock") or ()) if unlock is None else unlock
     transport, resolved_model = parse_executor_spec(model)
     impl_label = resolved_model if transport == "opencode" else (f"{transport}:{resolved_model}" if resolved_model else transport)
@@ -2170,7 +2475,7 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None):
             RUN["impl_transport"] = transport
         return sid, text
     finally:
-        check_guards(head, before, out_dir)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
+        check_guards(head, before, out_dir, step=tag, role="executor", json_before=json_before)  # нарушение важнее любого сбоя и прерывания: перекроет INFRA
 
 
 REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых строк формата. Закончи строго в формате:
@@ -2180,14 +2485,120 @@ REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых стр�
 """
 
 
+def _clean_agy_stderr(err):
+    """Удаляет префиксные блоки `warning:` (вместе со списками и `Fix:`) из stderr agy; fallback — исходный текст."""
+    raw = str(err or "")
+    if not raw.strip():
+        return ""
+    kept, in_warning = [], False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        low = stripped.lower()
+        if low.startswith("warning:"):
+            in_warning = True
+            continue
+        if in_warning:
+            if low.startswith("error:"):
+                in_warning = False
+                kept.append(line)
+            elif (not stripped or line.startswith((" ", "\t")) or stripped.startswith(("-", "*"))
+                  or low.startswith("fix:")):
+                continue
+            else:
+                in_warning = False
+                kept.append(line)
+        else:
+            kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    return cleaned or raw.strip()
+
+
+def _agy_degraded_model_catalog(text):
+    """True для `invalid model` / `not recognized` в agy, только если `Available models:` содержит <= 2 моделей."""
+    if not re.search(r"(?i)(invalid model|not recognized)", text):
+        return False
+    m = re.search(r"(?i)available models:\s*(.*)", text, re.S)
+    if not m:
+        return False
+    models = []
+    for line in m.group(1).splitlines():
+        s = line.strip()
+        if not s:
+            if models:
+                break
+            continue
+        for part in s.split(","):
+            p = part.strip(" -*\t")
+            if p:
+                models.append(p)
+    return 0 < len(models) <= 2
+
+
+def is_transient_review_error(msg, agent):
+    """Классифицирует сбой первичного вызова ревьюера: допускает 1 повтор только на транзиентных ошибках."""
+    text = str(msg or "")
+    low = text.lower()
+    if "denied_actions" in low or "error_max_budget" in low:
+        return False
+    if OTHER_NON_TRANSIENT_ERR_RE.search(text):
+        return False
+    if agent == "agy" and _agy_degraded_model_catalog(text):
+        return True
+    if NON_TRANSIENT_ERR_RE.search(text):
+        return False
+    if is_transient_error(text):
+        return True
+    if "failed_precondition" in low:
+        return True
+    if ("status='success'" in low or (agent == "claude" and "subtype='success'" in low)) \
+            and "пустой ответ" in low and "error=" not in low:
+        return True
+    if agent == "agy" and "agy: в потоке нет результата:" in low:
+        return True
+    return False
+
+
+def _retry_sleep(pause, sink=None):
+    """Пауза перед повтором, прерываемая флагом sink['cancelled'] в dual."""
+    if pause <= 0:
+        if sink is not None and sink.get("cancelled"):
+            raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
+        return
+    deadline = time.monotonic() + pause
+    while True:
+        if sink is not None and sink.get("cancelled"):
+            raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return
+        time.sleep(min(0.2, rem))
+
+
+def _with_review_retry(agent, tag, sink, fn):
+    """Выполняет первичный вызов ревьюера с 1 прерываемым повтором при транзиентном сбое."""
+    try:
+        return fn(tag)
+    except Stop as e:
+        if e.code != EXIT_INFRA or not is_transient_review_error(e.reason, agent):
+            raise
+        if sink is not None and sink.get("cancelled"):
+            raise
+        log(f"  {agent}: {tag}: {e.reason}; повтор через {RETRY_PAUSE} с")
+        _retry_sleep(RETRY_PAUSE, sink)
+        metrics = RUN if sink is None else sink
+        metrics["retries"] = metrics.get("retries", 0) + 1
+        return fn(f"{tag}-retry")
+
+
 def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
     """Ход ревьюера в opencode под охраной: read-only держим проверкой результата (check_guards), как у
-    исполнителя. Сбой связи — INFRA с удалением прерванной сессии (фоновый сервис не должен доделывать её
-    без запретов). Не-Claude модели могут забыть итоговые строки — один догон за форматом в той же сессии.
+    исполнителя. Сбой связи — 1 повтор первичного вызова (после retire_session старой сессии); `-fmt` не
+    повторяется. Не-Claude модели могут забыть итоговые строки — один догон за форматом в той же сессии.
     model/guards/sink — для dual: модель стороны, общую охрану владеет review_dual (guards=False), метрики
     стороны копятся в sink."""
     model = REVIEW_MODEL if model is None else model
     head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
+    json_before = protected_json_snapshot(before) if guards else None
 
     def call(p, t, s=None):
         try:
@@ -2199,7 +2610,7 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
             raise Stop(EXIT_INFRA, f"ревью: {e.reason}")
 
     try:
-        sid, text = call(prompt, tag)
+        sid, text = _with_review_retry("opencode", tag, sink, lambda t: call(prompt, t))
         if needs_format_nudge(text, tag):
             log(f"  opencode: в ответе {tag} нет итоговых строк, прошу формат")
             _, listing = call(REVIEW_FMT_NUDGE, f"{tag}-fmt", sid)
@@ -2207,21 +2618,29 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
         return text
     finally:
         if guards:
-            check_guards(head, before, out_dir)
+            check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)
 
 
 def reviewer_agy_settings():
-    """Сессионный read-only профиль agy (`Deny > Ask > Allow`): запрет записи/MCP/сети/выхода из песочницы,
+    """Сессионный read-only профиль agy 1.6.1 (`Deny > Ask > Allow`, без устаревшего `unsandboxed(*)`):
+    запрет записи/MCP/сети, `agentMode: ""`, `enableTerminalSandbox: True`, `toolPermission: "request-review"`,
     разрешение только чтения файлов и git diff/log/show/status. Остальные shell-команды попадают в ask и в
     неинтерактивном режиме отклоняются самим agy, а --sandbox изолирует разрешённые git-вызовы. agy по умолчанию
     сравнивает правила строго, поэтому regex-класс метасимволов задан явно (`regex:`) и покрывает полную
     строку с редиректами/подстановками/переводами строк. allowNonWorkspaceAccess нужен, чтобы прочитать
     diff-N.patch из каталога журнала вне репозитория, не сдвигая workspace через --add-dir."""
-    return {"allowNonWorkspaceAccess": True, "permissions": {
-        "deny": ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)",
-                 f"command(regex:{AGY_SHELL_DENY_RE})"],
-        "allow": ["read_file(*)", "command(git diff)", "command(git log)", "command(git show)",
-                  "command(git status)"]}}
+    return {
+        "allowNonWorkspaceAccess": True,
+        "agentMode": "",
+        "enableTerminalSandbox": True,
+        "toolPermission": "request-review",
+        "permissions": {
+            "deny": ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)",
+                     f"command(regex:{AGY_SHELL_DENY_RE})"],
+            "allow": ["read_file(*)", "command(git diff)", "command(git log)", "command(git show)",
+                      "command(git status)"],
+        },
+    }
 
 
 def agy_tokens(usage):
@@ -2251,79 +2670,67 @@ def needs_format_nudge(text, tag):
             or (tag.startswith("review") and not re.search(r"^[\W_]*COVERAGE[\s*`_]*:", text, re.M | re.I)))
 
 
-def _run_json_reviewer(cmd, prompt, out_dir, tag, sink, agent):
-    """Один неинтерактивный вызов ревьюера (claude/agy): промпт в stdin, метка хода, своя группа процессов.
-    Прерывание/таймаут гасят группу и помеченных потомков; сырой stdout — <tag>.raw.json.
-    Возвращает (rc, stdout, stderr)."""
-    if sink is not None and sink.get("cancelled"):
-        raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
-    mark = uuid.uuid4().hex
-    if sink is not None:
-        sink["mark"] = mark
-    env = reviewer_child_env(**{TURN_MARK: mark})
-    try:
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
-    except FileNotFoundError:
-        raise Stop(EXIT_INFRA, f"{agent} не найден в PATH")
-    with timed(tag.split("-")[0], (RUN if sink is None else sink)["timings"]):
-        try:
-            out, err = proc.communicate(prompt, timeout=REVIEW_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            kill_group(proc)
-            kill_marked(mark)
-            try:
-                out, err = proc.communicate()
-            except (OSError, ValueError):
-                out, err = "", ""
-            (out_dir / f"{tag}.raw.json").write_text(out or "")  # частичный ответ — для диагностики
-            raise Stop(EXIT_INFRA, f"{agent}: {tag} не уложился в {REVIEW_TIMEOUT} с (review_timeout)")
-        finally:
-            kill_group(proc)
-            kill_marked(mark)
-    (out_dir / f"{tag}.raw.json").write_text(out)
-    return proc.returncode, out, err
-
-
 def _agy_raw(prompt, out_dir, tag, model, extra, sink):
-    """Один неинтерактивный вызов agy в песочнице с read-only --settings. Промпт уходит в stdin
+    """Один потоковый неинтерактивный вызов agy в песочнице с read-only --settings. Промпт уходит в stdin
     user-событием stream-json: review-prompt содержит полный diff (сотни КБ), а один argv-аргумент
     Linux ограничен ~128 КБ, поэтому `-p <prompt>` не подходит. `--add-dir` не используется: agy берёт
     общий предок cwd и добавленных каталогов за корень workspace, и каталог журнала вне репозитория
-    увёл бы git из проекта; diff читается через allowNonWorkspaceAccess. Из потока берём последний result.
-    Таймаут/сбой/отсутствие result — INFRA."""
+    увёл бы git из проекта; diff читается через allowNonWorkspaceAccess. Поток построчно сбрасывается
+    в `<tag>.raw.json` с heartbeat (`SILENCE_LOG`) и зачисткой потомков. Из потока берём последний result."""
+    if sink is not None and sink.get("cancelled"):
+        raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
     cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json",
            "--sandbox", "--settings", json.dumps(reviewer_agy_settings())]
     if model:
         cmd += ["--model", model]
     cmd += extra
     payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
-    rc, out, err = _run_json_reviewer(cmd, payload, out_dir, tag, sink, "agy")
-    if rc != 0:
-        raise Stop(EXIT_INFRA, f"agy: {tag} завершился с кодом {rc}: {err.strip()[:500]}")
-    result = None
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    mark = uuid.uuid4().hex
+    if sink is not None:
+        sink["mark"] = mark
+    env = reviewer_child_env(**{TURN_MARK: mark})
+    state = {"result": None, "bad_line": None, "out_tail": ""}
+
+    def on_line(line, timed_out):
+        line_s = line.strip()
+        if not line_s:
+            return True
+        state["out_tail"] = (state["out_tail"] + line_s + "\n")[-4096:]
+        if state["bad_line"] is not None:
+            return True
         try:
-            event = json.loads(line)
+            event = json.loads(line_s)
         except ValueError:
-            raise Stop(EXIT_INFRA, f"agy: не JSON-событие (rc={rc}): {line[:200]}")
+            state["bad_line"] = line_s
+            return True
         if isinstance(event, dict) and event.get("event") == "result":
-            result = event.get("result")
-    if not isinstance(result, dict):
-        raise Stop(EXIT_INFRA, f"agy: в потоке нет результата: {(err or out).strip()[:500]}")
-    return result
+            state["result"] = event.get("result")
+        return True
+
+    rc, err, is_timed_out = _run_ndjson_stream(
+        cmd, payload, out_dir / f"{tag}.raw.json", "agy", tag.split("-")[0], REVIEW_TIMEOUT, env,
+        (RUN if sink is None else sink)["timings"], on_line,
+        heartbeat_msg=lambda quiet: f"  agy: {tag} нет событий {quiet:.0f} с (модель думает)",
+    )
+    if is_timed_out:
+        raise Stop(EXIT_INFRA, f"agy: {tag} не уложился в {REVIEW_TIMEOUT} с (review_timeout)")
+    if rc != 0:
+        raise Stop(EXIT_INFRA, f"agy: {tag} завершился с кодом {rc}: {_clean_agy_stderr(err)[:500]}")
+    if state["bad_line"] is not None:
+        raise Stop(EXIT_INFRA, f"agy: не JSON-событие (rc={rc}): {state['bad_line'][:200]}")
+    if not isinstance(state["result"], dict):
+        raise Stop(EXIT_INFRA, f"agy: в потоке нет результата: {_clean_agy_stderr(err or state['out_tail'])[:500]}")
+    return state["result"]
 
 
 def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
     """Ревью/валидация через неинтерактивный agy в песочнице с сессионным read-only профилем.
     Охрана check_guards вокруг вызова (общая для всех транспортов), сырой поток в <tag>.raw.json, usage в токены
-    роли. Пропущенные итоговые строки — один догон --conversation <conversation_id>; без conversation_id — INFRA
-    (сырой ответ уже сохранён, охрана в finally перекрывает INFRA на SAFETY при нарушении)."""
+    роли. Первичный вызов повторяется 1 раз при транзиентном сбое (`<tag>-retry.raw.json`). Пропущенные
+    итоговые строки — один догон --conversation <conversation_id>; без conversation_id — INFRA."""
     model = REVIEW_MODEL if model is None else model
     head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
+    json_before = protected_json_snapshot(before) if guards else None
 
     def add_tok(tok):
         if sink is not None:
@@ -2332,17 +2739,31 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
             add_tokens(RUN["tokens"], tok)
             add_tokens(RUN["review_tokens"], tok)
 
-    def response_of(data):
+    def response_of(data, cur_tag):
         status, text = data.get("status"), data.get("response")
         if status != "SUCCESS" or not isinstance(text, str) or not text.strip():
-            raise Stop(EXIT_INFRA, f"agy: {tag}: status={status!r}, пустой ответ")
+            parts = [f"status={status!r}"]
+            if not (isinstance(text, str) and text.strip()):
+                parts.append("пустой ответ")
+            err_val = data.get("error")
+            if err_val:
+                err_s = (err_val.get("message") or json.dumps(err_val, ensure_ascii=False)
+                         if isinstance(err_val, dict) else str(err_val))
+                parts.append(f"error={err_s}")
+            denied = data.get("denied_actions")
+            if denied:
+                parts.append(f"denied_actions={json.dumps(denied, ensure_ascii=False)}")
+            raise Stop(EXIT_INFRA, f"agy: {cur_tag}: " + ", ".join(parts))
         return text
 
+    def primary(cur_tag):
+        d = _agy_raw(prompt, out_dir, cur_tag, model, [], sink)
+        tok = agy_tokens(d.get("usage"))
+        add_tok(tok)
+        return d, tok, response_of(d, cur_tag)
+
     try:
-        data = _agy_raw(prompt, out_dir, tag, model, [], sink)
-        first_tok = agy_tokens(data.get("usage"))
-        add_tok(first_tok)
-        text = response_of(data)
+        data, first_tok, text = _with_review_retry("agy", tag, sink, primary)
         if needs_format_nudge(text, tag):
             conversation = data.get("conversation_id")
             if not conversation:
@@ -2352,33 +2773,74 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
             fmt_tok = agy_tokens(fmt.get("usage"))
             delta = {k: max(fmt_tok[k] - first_tok[k], 0) for k in first_tok}
             add_tok(delta)
-            text = f"{text}\n\n{response_of(fmt)}"
+            text = f"{text}\n\n{response_of(fmt, f'{tag}-fmt')}"
         return text
     finally:
         if guards:
-            check_guards(head, before, out_dir)
+            check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)
 
 
 def review_claude(prompt, out_dir, tag, model=None, guards=True, sink=None):
     """Ревью и валидация через claude -p на подписке пользователя. Охрана check_guards вокруг вызова; usage
-    ответа (если есть) пишется в токены ревьюера."""
+    ответа (если есть) пишется в токены ревьюера. Первичный вызов повторяется 1 раз при транзиентном сбое."""
     model = model or DEFAULT_CLAUDE_REVIEW_MODEL
     head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
+    json_before = protected_json_snapshot(before) if guards else None
     # --setting-sources user --strict-mcp-config: ревьюер не наследует allow-правила проекта
     # (иначе ему доступны opencode run, git commit/push, gh) и хуки/MCP проекта. Skills ревьюера — в ~/.claude.
-    cmd = ["claude", "-p", "--model", model, "--output-format", "json",
+    cmd = ["claude", "-p", "--model", model, "--output-format", "stream-json", "--verbose",
            "--permission-mode", "dontAsk", "--no-session-persistence",
            "--setting-sources", "user", "--strict-mcp-config",
            "--max-budget-usd", REVIEW_BUDGET_USD,
            f"--allowedTools={REVIEWER_TOOLS}", f"--disallowedTools={REVIEWER_DENY}"]
-    try:
-        rc, out, err = _run_json_reviewer(cmd, prompt, out_dir, tag, sink, "claude")
-        try:
-            data = json.loads(out)
-        except ValueError:
+
+    def once(cur_tag):
+        if sink is not None and sink.get("cancelled"):
+            raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
+        mark = uuid.uuid4().hex
+        if sink is not None:
+            sink["mark"] = mark
+        env = reviewer_child_env(**{TURN_MARK: mark})
+        state = {"result": None, "events": 0, "has_stream": False, "non_dict": None, "bad_line": None}
+
+        def on_line(line, timed_out):
+            line_s = line.strip()
+            if not line_s:
+                return True
+            try:
+                ev = json.loads(line_s)
+            except ValueError:
+                if state["bad_line"] is None:
+                    state["bad_line"] = line_s[:200]
+                return True
+            if not isinstance(ev, dict):
+                if state["non_dict"] is None:
+                    state["non_dict"] = str(ev)[:200]
+                return True
+            state["events"] += 1
+            ev_type = ev.get("type")
+            if ev_type in ("system", "assistant", "user"):
+                state["has_stream"] = True
+            elif ev_type == "result" or (ev_type is None and not state["has_stream"] and state["result"] is None):
+                state["result"] = ev
+            return True
+
+        rc, err, is_timed_out = _run_ndjson_stream(
+            cmd, prompt, out_dir / f"{cur_tag}.raw.json", "claude", cur_tag.split("-")[0], REVIEW_TIMEOUT, env,
+            (RUN if sink is None else sink)["timings"], on_line,
+            heartbeat_msg=lambda quiet: f"  claude: {cur_tag} нет событий {quiet:.0f} с (модель думает)",
+        )
+        if is_timed_out:
+            raise Stop(EXIT_INFRA, f"claude: {cur_tag} не уложился в {REVIEW_TIMEOUT} с (review_timeout)")
+        if state["non_dict"] is not None:
+            raise Stop(EXIT_INFRA, f"claude: ответ не объект JSON: {state['non_dict']}")
+        if state["events"] == 0:
             raise Stop(EXIT_INFRA, f"claude: не JSON (rc={rc}): {err[:500]}")
-        if not isinstance(data, dict):
-            raise Stop(EXIT_INFRA, f"claude: ответ не объект JSON: {str(data)[:200]}")
+        if state["bad_line"] is not None:
+            raise Stop(EXIT_INFRA, f"claude: не JSON-событие в потоке (rc={rc}): {state['bad_line']}")
+        data = state["result"]
+        if data is None:
+            raise Stop(EXIT_INFRA, f"claude: нет события result в stream-json (rc={rc}): {err[:500]}")
         cost = data.get("total_cost_usd", 0) or 0
         if sink is not None:
             sink["cost_usd"] += cost
@@ -2393,12 +2855,33 @@ def review_claude(prompt, out_dir, tag, model=None, guards=True, sink=None):
                 add_tokens(RUN["tokens"], tok)
                 add_tokens(RUN["review_tokens"], tok)
         if data.get("is_error") or not data.get("result"):
-            raise Stop(EXIT_INFRA, f"claude: ошибка: {data.get('result') or err[:500]}")
+            subtype = str(data.get("subtype") or "")
+            res_val = data.get("result")
+            res_part = (res_val if isinstance(res_val, str)
+                        else (json.dumps(res_val, ensure_ascii=False) if res_val else ""))
+            errs_val = data.get("errors")
+            if isinstance(errs_val, list):
+                errs_part = "; ".join(str(x) for x in errs_val if x)
+            elif errs_val:
+                errs_part = str(errs_val)
+            else:
+                errs_part = ""
+            err_trimmed = err.strip()[:500]
+            if not data.get("is_error") and not errs_part and not err_trimmed and subtype in ("", "success"):
+                raise Stop(EXIT_INFRA, f"claude: {cur_tag}: subtype={subtype or 'success'!r}, пустой ответ")
+            parts = [p.strip() for p in (subtype, res_part, errs_part, err_trimmed) if p and p.strip()]
+            err_msg = "; ".join(parts) if parts else f"is_error={data.get('is_error')!r}"
+            raise Stop(EXIT_INFRA, f"claude: ошибка: {err_msg}")
+        if rc != 0:
+            raise Stop(EXIT_INFRA, f"claude: {cur_tag} завершился с кодом {rc}: {err.strip()[:500]}")
         log(f"  claude: ${cost:.3f}")
         return data["result"]
+
+    try:
+        return _with_review_retry("claude", tag, sink, once)
     finally:
         if guards:
-            check_guards(head, before, out_dir)
+            check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)
 
 
 def run_reviewer_side(transport, model, prompt, out_dir, tag, guards=True, sink=None):
@@ -2420,6 +2903,7 @@ def review_dual(prompt, out_dir, tag, models=None):
     тихой деградации до одного ревьюера нет. Прерывание гасит оба хода по TURN_MARK."""
     models = REVIEW_MODELS if models is None else list(models)
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
+    json_before = protected_json_snapshot(before)
     mode = "validate" if tag.startswith("validate") else "review"
     kind = tag.split("-")[0]
     specs = [parse_reviewer_spec(m) for m in models]
@@ -2460,11 +2944,12 @@ def review_dual(prompt, out_dir, tag, models=None):
             RUN["review_cost_usd"] += c
             RUN["cost_usd"] += c
             RUN["opencode_cost_usd"] += s["opencode_cost_usd"]
+            RUN["retries"] += s.get("retries", 0)
             for k, v in s["tokens"].items():
                 RUN["tokens"][k] += v
                 RUN["review_tokens"][k] += v
         RUN["timings"][kind] = round(RUN["timings"].get(kind, 0) + time.monotonic() - start, 1)
-        check_guards(head, before, out_dir)  # нарушение важнее любого сбоя: перекроет INFRA
+        check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)  # нарушение важнее любого сбоя: перекроет INFRA
     if interrupt is not None:
         raise interrupt
     for i, e in enumerate(errors):
@@ -2497,6 +2982,245 @@ def claude(prompt, out_dir, tag):
         return review_dual(prompt, out_dir, tag)
     transport, model = single_reviewer_spec()
     return run_reviewer_side(transport, model, prompt, out_dir, tag)
+
+
+def _single_review_transport():
+    """Транспорт одиночного ревьюера с учётом gate_review_models на --review-only."""
+    if RUN.get("review_only") and GATE_REVIEW_MODELS and len(GATE_REVIEW_MODELS) == 1:
+        return parse_reviewer_spec(GATE_REVIEW_MODELS[0])[0]
+    return REVIEW_TRANSPORT
+
+
+def _raw_log_for(out_dir, tag, transport):
+    """Путь к сырому потоку ревьюера: приоритет <tag>-retry.<ext> над <tag>.<ext>."""
+    ext = ".jsonl" if transport == "opencode" else ".raw.json"
+    for cand in (out_dir / f"{tag}-retry{ext}", out_dir / f"{tag}{ext}"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _as_pos_int(val, default):
+    if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+        return val
+    return default
+
+
+def _iter_json_dicts(lines):
+    for line in lines:
+        line_s = line.strip()
+        if not line_s:
+            continue
+        try:
+            ev = json.loads(line_s)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            yield ev
+
+
+def _is_real_git_diff_cmd(cmd_str):
+    """Истина, если команда реально запускает `git diff` с патчем (не --stat/--name-only и не echo)."""
+    if not isinstance(cmd_str, str) or "git" not in cmd_str or "diff" not in cmd_str:
+        return False
+    for seg in re.split(r"(?:&&|\|\||[;|\n])", cmd_str):
+        m = re.match(r"^\s*(?:[A-Za-z_]\w*=\S+\s+)*git(?:\s+(?:-[cC]\s+\S+|--no-pager))*\s+diff\b(.*)$", seg)
+        if m and not re.search(
+            r"(?:^|\s)--(?:stat(?:=\S*)?|numstat|shortstat|summary|dirstat(?:=\S*)?|name-only|name-status)(?:\s|$)",
+            m.group(1),
+        ):
+            return True
+    return False
+
+
+def _tool_key(raw_id, seq):
+    return raw_id if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ("_seq", seq)
+
+
+def _extract_tool_actions(raw_p, transport):
+    """Потоково извлекает (read_calls, git_diff_calls) из сырого лога, исключая упавшие/отклонённые вызовы.
+    Возвращает None, если поток пуст или это legacy single-JSON без stream-событий."""
+    read_calls = []
+    git_diff_calls = 0
+
+    def add_offset_read(inp, path_keys):
+        start = _as_pos_int(inp.get("offset"), 1)
+        limit = _as_pos_int(inp.get("limit"), 2000)
+        path_str = next((inp.get(k) for k in path_keys if inp.get(k)), None)
+        read_calls.append((path_str, start, start + limit - 1))
+
+    try:
+        with raw_p.open(errors="replace") as f:
+            if transport == "claude":
+                has_stream = False
+                uses_by_id, failed_ids, seq = {}, set(), 0
+                for ev in _iter_json_dicts(f):
+                    ev_type = ev.get("type")
+                    if ev_type in ("system", "assistant", "user"):
+                        has_stream = True
+                    msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                    blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+                    if ev_type == "assistant":
+                        for block in blocks:
+                            if isinstance(block, dict) and block.get("type") == "tool_use":
+                                seq += 1
+                                uses_by_id[_tool_key(block.get("id"), seq)] = block
+                    elif ev_type == "user":
+                        for block in blocks:
+                            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True:
+                                tu_id = block.get("tool_use_id")
+                                if isinstance(tu_id, (str, int)) and not isinstance(tu_id, bool):
+                                    failed_ids.add(tu_id)
+                if not has_stream:
+                    return None
+                for key, block in uses_by_id.items():
+                    if key in failed_ids:
+                        continue
+                    name = str(block.get("name") or "")
+                    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    if name == "Read":
+                        add_offset_read(inp, ("file_path", "path"))
+                    elif name == "Bash" and _is_real_git_diff_cmd(inp.get("command")):
+                        git_diff_calls += 1
+            elif transport == "opencode":
+                has_any, parts_by_id, seq = False, {}, 0
+                for ev in _iter_json_dicts(f):
+                    has_any = True
+                    part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+                    if part.get("type") == "tool":
+                        seq += 1
+                        parts_by_id[_tool_key(part.get("id"), seq)] = part
+                if not has_any:
+                    return None
+                for part in parts_by_id.values():
+                    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                    if state.get("status") == "error":
+                        continue
+                    tool = str(part.get("tool") or "")
+                    inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+                    if tool == "read":
+                        add_offset_read(inp, ("filePath", "file_path", "path"))
+                    elif tool in ("bash", "shell") and _is_real_git_diff_cmd(inp.get("command")):
+                        git_diff_calls += 1
+            elif transport == "agy":
+                has_any, steps_by_id, seq = False, {}, 0
+                for ev in _iter_json_dicts(f):
+                    has_any = True
+                    if ev.get("event") != "step_update":
+                        continue
+                    su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
+                    if su.get("step_type") == "tool":
+                        seq += 1
+                        raw_id = su.get("step_index") if su.get("step_index") is not None else su.get("call_id")
+                        steps_by_id[_tool_key(raw_id, seq)] = su
+                if not has_any:
+                    return None
+                for su in steps_by_id.values():
+                    if str(su.get("state") or "").lower() == "error" or su.get("denied_actions"):
+                        continue
+                    tname = str(su.get("tool_name") or "")
+                    tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                    params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
+                    if tname == "read_file":
+                        start = _as_pos_int(params.get("StartLine"), 1)
+                        end = min(_as_pos_int(params.get("EndLine"), start + 799), start + 799)
+                        path_str = next((params.get(k) for k in ("Path", "AbsolutePath", "path", "file_path")
+                                         if params.get(k)), None)
+                        read_calls.append((path_str, start, end))
+                    elif tname in ("run_command", "shell", "bash") and _is_real_git_diff_cmd(
+                        params.get("CommandLine") or params.get("command")
+                    ):
+                        git_diff_calls += 1
+            else:
+                return None
+    except OSError:
+        return None
+    return read_calls, git_diff_calls
+
+
+def compute_read_coverage(raw_path, patch_path, transport):
+    """Фактическое покрытие чтения patch_path и число контекстных файлов внутри ROOT по сырому логу ревьюера.
+    Возвращает None, если сырой лог отсутствует, это legacy single-JSON без tool-событий, либо patch_lines == 0."""
+    if not raw_path or not patch_path:
+        return None
+    raw_p, patch_p = Path(raw_path), Path(patch_path)
+    if not raw_p.is_file() or not patch_p.is_file():
+        return None
+    try:
+        patch_lines = len(patch_p.read_text(errors="replace").splitlines())
+    except OSError:
+        return None
+    if patch_lines == 0:
+        return None
+    extracted = _extract_tool_actions(raw_p, transport)
+    if extracted is None:
+        return None
+    read_calls, git_diff_calls = extracted
+
+    patch_resolved = patch_p.resolve()
+    out_dir_resolved = patch_resolved.parent
+    root_resolved = ROOT.resolve()
+    intervals = []
+    context_files = set()
+
+    for path_str, start, end in read_calls:
+        if not isinstance(path_str, str) or not path_str.strip():
+            continue
+        p = Path(path_str)
+        try:
+            resolved = p.resolve() if p.is_absolute() else (root_resolved / p).resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if resolved == patch_resolved:
+            s, e = max(1, start), min(patch_lines, end)
+            if s <= e:
+                intervals.append((s, e))
+        elif resolved.is_relative_to(root_resolved) and not resolved.is_relative_to(out_dir_resolved):
+            context_files.add(resolved)
+
+    intervals.sort()
+    merged = []
+    for s, e in intervals:
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    read_lines = sum(e - s + 1 for s, e in merged)
+    return {
+        "patch_lines": patch_lines,
+        "read_lines": read_lines,
+        "ratio": round(read_lines / patch_lines, 4),
+        "git_diff_calls": git_diff_calls,
+        "context_reads": len(context_files),
+    }
+
+
+def _record_read_coverage(out_dir, patch, gap):
+    """Записывает read_coverage в verdicts[0] (и review_sides в dual) и печатает warning при недочтении."""
+    def check_side(tag, transport, is_full, label):
+        cov = compute_read_coverage(_raw_log_for(out_dir, tag, transport), patch, transport)
+        if cov is not None and is_full and cov["ratio"] < 0.95 and cov["git_diff_calls"] == 0:
+            log(f"  предупреждение: {label} прочитал {cov['read_lines']}/{cov['patch_lines']} строк "
+                f"{patch.name} ({cov['ratio']:.0%}) при COVERAGE: full")
+        return cov
+
+    if RUN.get("review_sides"):
+        sides_r1 = RUN["review_sides"][:2]
+        for i, side in enumerate(sides_r1):
+            label = f"сторона {side['side']} ({side['transport']}:{side['model']})"
+            side["read_coverage"] = check_side(f"review-1-{'ab'[i]}", side["transport"],
+                                               side.get("coverage") == "full", label)
+        valid_covs = [s["read_coverage"] for s in sides_r1 if s.get("read_coverage") is not None]
+        if valid_covs:
+            unexplained = [c for c in valid_covs if c["git_diff_calls"] == 0]
+            worst = min(unexplained or valid_covs, key=lambda c: c["ratio"])
+            RUN["verdicts"][0]["read_coverage"] = {
+                **worst, "context_reads": max(c["context_reads"] for c in valid_covs),
+            }
+        else:
+            RUN["verdicts"][0]["read_coverage"] = None
+    else:
+        RUN["verdicts"][0]["read_coverage"] = check_side("review-1", _single_review_transport(), not gap, "ревьюер")
 
 
 def host_load():
@@ -2748,13 +3472,19 @@ def green_checks(args, base, out_dir, tag, session_state, model, can_fix=True, h
             if ctx:
                 prompt = ctx + prompt
         name = f"{tag}-fix{n}"
+        before_fix = snapshot_tree()
         new_sid, text = turn(prompt, out_dir, name, model, session=active_session,
                              title="llm-loop: проверки", unlock=args.unlock)
         session_transport, session_id = target_transport, new_sid
         notes.append(write(out_dir, f"{name}.md", text))
         check_scope(base, args)
+        after = snapshot_tree()
         if tag == "checks-0":
-            RUN["impl_tree"] = snapshot_tree()
+            RUN["impl_tree"] = after
+            write_state(out_dir)
+        if after == before_fix or re.search(r"(?i)\bнужно решение\s*:", text):
+            RUN["short_circuit"] = "flake_check"
+            break
     return rc, tail, (session_transport, session_id), notes
 
 
@@ -2787,6 +3517,41 @@ def reuse_checks(out_dir, src_dir, src):
     return 0, "\n".join(text.splitlines()[-80:])
 
 
+def _current_impl_agy_usage():
+    usage_by_conv = RUN.get("_agy_usage_by_conv") or {}
+    sess_id = RUN.get("session")
+    if RUN.get("impl_transport") == "agy" and sess_id and sess_id in usage_by_conv:
+        return dict(usage_by_conv[sess_id])
+    return None
+
+
+def write_state(out_dir):
+    """Атомарно сохраняет чекпоинт state.json для --continue после SIGKILL."""
+    state = {
+        "status": "RUNNING",
+        "run_dir": str(out_dir),
+        "head": RUN.get("head"),
+        "base_tree": RUN.get("base_tree"),
+        "args": RUN.get("args"),
+        "review_only": bool(RUN.get("review_only")),
+        "rounds": RUN.get("rounds", 0),
+        "session": RUN.get("session"),
+        "impl_transport": RUN.get("impl_transport"),
+        "impl_models": list(RUN.get("impl_models") or []),
+        "impl_tree": RUN.get("impl_tree"),
+        "impl_agy_usage": _current_impl_agy_usage(),
+    }
+    tmp = out_dir / f".state.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+        os.replace(tmp, out_dir / "state.json")
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def write(out_dir, name, text):
     (out_dir / name).write_text(text)
     return text
@@ -2806,13 +3571,8 @@ def finish(out_dir, task, code, reason):
     executor_tokens, review_tokens = RUN["executor_tokens"], RUN["review_tokens"]
     tokens = {k: executor_tokens[k] + review_tokens[k] for k in executor_tokens}
     RUN["tokens"] = tokens
-    usage_by_conv = RUN.get("_agy_usage_by_conv") or {}
     sess_id = RUN.get("session")
-    impl_agy_usage = (
-        dict(usage_by_conv[sess_id])
-        if RUN.get("impl_transport") == "agy" and sess_id and sess_id in usage_by_conv
-        else None
-    )
+    impl_agy_usage = _current_impl_agy_usage()
     exec_cost = RUN.get("executor_cost_usd", 0.0) or 0.0
     rev_cost = RUN.get("review_cost_usd", 0.0) or 0.0
     total_cost = RUN.get("cost_usd", 0.0) or 0.0
@@ -2839,15 +3599,19 @@ def finish(out_dir, task, code, reason):
         "after": RUN.get("after"), "note": RUN.get("note"),
         "timings": {**RUN["timings"], "total": round(time.monotonic() - RUN["started"], 1)},
         "executor": RUN["executor"], "check_fixes": RUN["check_fixes"], "retries": RUN["retries"],
-        "diff_bytes": RUN["diff_bytes"], "out_of_scope": RUN["out_of_scope"],
+        "diff_bytes": RUN["diff_bytes"], "raw_diff_bytes": RUN.get("raw_diff_bytes", 0),
+        "collapsed_files": RUN.get("collapsed_files", []), "out_of_scope": RUN["out_of_scope"],
         "check_cmd": CHECK_CMD, "checks_tree": RUN["checks_tree"], "checks_log": RUN["checks_log"],
         "checks_reused_from": RUN["checks_reused_from"], "checks_load": RUN["checks_load"],
         "impl_models": RUN["impl_models"], "impl_tree": RUN["impl_tree"], "check_timeouts": RUN["check_timeouts"],
         "impl_agy_usage": impl_agy_usage,
+        "safety_step": RUN.get("safety_step"), "safety_role": RUN.get("safety_role"),
+        "short_circuit": RUN.get("short_circuit"),
         "worktree": str(ROOT) if ROOT != MAIN_ROOT else None,
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
+    (out_dir / "state.json").unlink(missing_ok=True)
     sess = result["session"]
     impl_transport = result.get("impl_transport")
     if impl_transport == "agy":
@@ -2946,14 +3710,46 @@ def run_path(run):
     return p.resolve()
 
 
-def read_result(run):
-    """result.json запуска по пути к его каталогу (для --continue и --after); нет или чужой — ошибка вызова."""
+def read_result(run, allow_state=False):
+    """result.json запуска по пути к его каталогу (для --continue и --after); нет или чужой — ошибка вызова.
+    При allow_state=True (только --continue) и FileNotFoundError на result.json пробует state.json (SIGKILL)."""
     out_dir = run_path(run)
     try:
-        result = json.loads((out_dir / "result.json").read_text())
-    except (OSError, ValueError):
+        raw = (out_dir / "result.json").read_text()
+    except FileNotFoundError:
+        if not allow_state:
+            usage(f"{run}: нет result.json — это не каталог запуска")
+        try:
+            state = json.loads((out_dir / "state.json").read_text())
+        except (OSError, ValueError):
+            usage(f"{run}: нет result.json — это не каталог запуска")
+        if not isinstance(state, dict) or state.get("run_dir") != str(out_dir):
+            usage(f"{run}: state.json не принадлежит этому каталогу запуска")
+        impl_models = state.get("impl_models")
+        if impl_models is not None and not isinstance(impl_models, list):
+            usage(f"{run}: state.json повреждён (impl_models не список)")
+        return out_dir, {
+            "status": "INFRA",
+            "reason": "запуск прерван аварийно без result.json",
+            "run_dir": state["run_dir"],
+            "head": state.get("head"),
+            "base_tree": state.get("base_tree"),
+            "args": state.get("args"),
+            "review_only": bool(state.get("review_only")),
+            "rounds": state.get("rounds", 0),
+            "session": state.get("session"),
+            "impl_transport": state.get("impl_transport"),
+            "impl_models": list(impl_models or []),
+            "impl_tree": state.get("impl_tree"),
+            "impl_agy_usage": state.get("impl_agy_usage"),
+        }
+    except OSError:
         usage(f"{run}: нет result.json — это не каталог запуска")
-    if result.get("run_dir") != str(out_dir):
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        usage(f"{run}: нет result.json — это не каталог запуска")
+    if not isinstance(result, dict) or result.get("run_dir") != str(out_dir):
         usage(f"{run}: result.json не принадлежит этому каталогу запуска")
     return out_dir, result
 
@@ -2968,7 +3764,7 @@ def continue_source(args):
     if args.task or args.file or args.skip_impl or args.review_only or args.base or args.after:
         usage("--continue берёт задачу и базу из прежнего запуска: без текста задачи, -f, --base, --skip-impl, "
               "--review-only и --after (пояснение — через --note)")
-    out_dir, prev = read_result(args.cont)
+    out_dir, prev = read_result(args.cont, allow_state=True)
     if prev.get("review_only"):
         usage("--continue не для финального гейта: гейт просто запускается заново")
     if prev["status"] == "PASS" or prev.get("commit"):
@@ -3037,14 +3833,24 @@ def can_skip_impl_on_continue(prev_dir, prev, args, cur_tree):
     """Можно ли пропустить повторный ход impl при --continue: дерево, сессия и отчёт целы."""
     if prev is None or prev_dir is None or args.note:
         return False
-    if prev.get("status") != "INFRA" or prev.get("rounds", 0) != 0:
+    if prev.get("rounds", 0) != 0:
         return False
     if not prev.get("session") or not (prev_dir / "impl.md").is_file():
         return False
     if any(not f.name.startswith(("review-", "validate-")) for f in prev_dir.glob("*.session.json")):
         return False
-    expected_tree = prev.get("impl_tree") or prev.get("checks_tree")
-    return bool(expected_tree) and cur_tree == expected_tree
+    status = prev.get("status")
+    if status == "INFRA":
+        expected_tree = prev.get("impl_tree") or prev.get("checks_tree")
+        return bool(expected_tree) and cur_tree == expected_tree
+    if status == "SAFETY":
+        if prev.get("safety_role") != "reviewer" or prev.get("safety_step") != "review-1":
+            return False
+        if prev.get("checks_rc") != 0:
+            return False
+        impl_tree, checks_tree = prev.get("impl_tree"), prev.get("checks_tree")
+        return bool(impl_tree) and bool(checks_tree) and impl_tree == checks_tree == cur_tree
+    return False
 
 
 def pipeline(args, task, out_dir, prev_dir=None, prev=None):
@@ -3070,6 +3876,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     base = (cont["base_tree"] if cont else git("rev-parse", f"{args.base}^{{tree}}").strip() if args.base
             else snapshot_tree())
     RUN["base_tree"] = base
+    write_state(out_dir)
     session_state, report = (None, None), "(исполнитель отчёта не давал)"
     skills = dict(review_skill=REVIEW_SKILL, respond_skill=RESPOND_SKILL)
 
@@ -3098,6 +3905,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
             )
             prev_notes = [write(out_dir, f"prev-{p.name}", p.read_text()) for p, _ in prev_fixes]
             report = write(out_dir, "impl.md", (prev_dir / "impl.md").read_text()) + fixed(prev_notes)
+            write_state(out_dir)
             log(f"продолжение запуска {prev_dir.name}: дерево не менялось, пропускаю повторный ход impl "
                 f"(сессия {prev_transport}: {session})")
             check_scope(base, args)
@@ -3129,22 +3937,26 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
             log(f"сессия {target_transport}: {new_sid}")
             check_scope(base, args)
             RUN["impl_tree"] = snapshot_tree()
+            write_state(out_dir)
 
-    def diff(tag):
-        cur = snapshot_tree()
+    empty_diff_msg = "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)"
+
+    def diff(tag, cur=None):
+        cur = cur or snapshot_tree()
         # -D: удалённые файлы — одним заголовком. Их текст ревьюеру не нужен, а «не прочитал удалённое» давало
         # COVERAGE: partial и OPEN (на tasklerq — два часа ожидания человека).
-        patch = git("diff", "--no-color", "-D", base, cur)
+        patch, raw_bytes, collapsed = make_diff(base, cur)
         if not patch.strip():
-            raise Stop(EXIT_OPEN, "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)")
+            raise Stop(EXIT_OPEN, empty_diff_msg)
         RUN["reviewed_tree"], RUN["diff_bytes"] = cur, len(patch.encode())
+        RUN["raw_diff_bytes"], RUN["collapsed_files"] = raw_bytes, collapsed
         (out_dir / f"{tag}.patch").write_text(patch)
         return out_dir / f"{tag}.patch"
 
     if args.skip_impl and not args.review_only:  # правки уже в дереве: область — до проверок и ревью, как после хода
         check_scope(base, args)
     if not changed_files(base, snapshot_tree()):  # до проверок: пустой diff не стоит их минут
-        raise Stop(EXIT_OPEN, "diff пуст: изменений нет (для --skip-impl нужен --base HEAD или merge-base)")
+        raise Stop(EXIT_OPEN, empty_diff_msg)
     if args.after and not changed_files(prev["tree"], snapshot_tree()):
         raise Stop(EXIT_OPEN, f"после гейта {prev_dir.name} дерево не менялось: повторять нечего")
     # Проверки — до ревью. Красные исполнитель чинит при can_fix=True; в гейте и при --skip-impl правок до ревью нет.
@@ -3171,10 +3983,11 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     if args.review_only and args.after:
         # Повторный гейт: прошлое ревью и только то, что изменилось после него. Весь diff ветки заново не читается —
         # на tasklerq пять гейтов подряд по 470–600 КБ каждый раз находили новое в уже просмотренном.
-        delta = git("diff", "--no-color", "-D", prev["tree"], RUN["reviewed_tree"])
+        delta, delta_raw_bytes, delta_collapsed = make_diff(prev["tree"], RUN["reviewed_tree"])
         full, patch, stat_from = patch, out_dir / "delta-0.patch", prev["tree"]
         patch.write_text(delta)
         RUN["diff_bytes"] = len(delta.encode())  # размер того, что ревьюер читает; полный diff — в diff-0.patch
+        RUN["raw_diff_bytes"], RUN["collapsed_files"] = delta_raw_bytes, delta_collapsed
         RUN["after"] = prev_dir.name
         commits = (git("log", "--oneline", f"{prev['head']}..HEAD").rstrip() if prev.get("head") else "") \
             or "(нет данных)"
@@ -3195,6 +4008,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     gap = coverage_gap(review)
     RUN["verdicts"].append({"step": "review-1", "verdict": last_verdict(review),
                             "coverage": "partial" if gap else "full"})
+    _record_read_coverage(out_dir, patch, gap)
     nonblocking = parse_ids(review, "NONBLOCKING")
     # APPROVE по части diff — не APPROVE: непросмотренное ушло бы в коммит и PR как проверенное.
     # Раунды ответа тоже не идут: валидатор смотрит исправления, а не непросмотренную часть.
@@ -3215,6 +4029,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     if rc != 0:  # --skip-impl: красные проверки уходят исполнителю в раунд вместе с ревью
         review = f"{review}\n\nПроверки проекта красные (код {rc}), хвост лога:\n{tail}"
 
+    prev_tree = RUN["reviewed_tree"]
     for rnd in range(1, args.rounds + 1):
         if passed:
             break
@@ -3224,6 +4039,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         active_sid = cur_sid if (cur_sid and cur_transport == target_transport) else None
         log(f"раунд {rnd}/{args.rounds}: ответ на ревью в {target_transport} ({model})")
         RUN["rounds"] = rnd
+        write_state(out_dir)
         prompt = RESPOND_PROMPT.format(review=review, **skills)
         if active_sid is None:
             prompt = build_handoff_head(task, args, base, out_dir, upto_round=rnd - 1) + prompt
@@ -3242,28 +4058,64 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         RUN["responses"].append({"round": rnd, "findings": parse_responses(report)})
         check_scope(base, args)
 
-        handoff_fix = lambda r=rnd: build_handoff_head(task, args, base, out_dir, upto_round=r)
-        rc, tail, session_state, notes = green_checks(
-            args, base, out_dir, f"checks-{rnd}", session_state, model,
-            can_fix=True, handoff_ctx=handoff_fix,
-        )
+        cur_tree = snapshot_tree()
+        parsed = RUN["responses"][-1]["findings"]
+        nb = set(nonblocking) if rnd == 1 else set()
+        blocking = [f for f in parsed if f["id"] not in nb]
+        blocking_clarify = [f["id"] for f in blocking if f["status"] == "CLARIFY"]
+        all_blocking_rejected = (any(f["status"] == "REJECTED" for f in blocking)
+                                 and not any(f["status"] == "FIXED" for f in blocking))
+
+        if blocking_clarify:
+            if cur_tree != prev_tree:
+                RUN.update(checks_rc=None, checks_tree=None, checks_log=None, checks_reused_from=None)
+            RUN["open_findings"] = blocking_clarify
+            RUN["short_circuit"] = "clarify"
+            raise Stop(EXIT_OPEN, f"исполнитель запросил уточнение (CLARIFY) в раунде {rnd}: "
+                                  f"{', '.join(blocking_clarify)}; валидация не запускалась, нужен разбор")
+        if not changed_files(base, cur_tree):
+            RUN.update(checks_rc=None, checks_tree=None, checks_log=None, checks_reused_from=None)
+            raise Stop(EXIT_OPEN, empty_diff_msg)
+        if cur_tree == prev_tree and rc == 0 and not all_blocking_rejected:
+            RUN["open_findings"] = [f["id"] for f in blocking] or [f"нет правок в раунде {rnd}"]
+            RUN["short_circuit"] = "noop"
+            raise Stop(EXIT_OPEN, f"в раунде {rnd} дерево не изменилось (нет правок и нет оснований для валидации); "
+                                  f"валидация не запускалась, нужен разбор")
+
+        if cur_tree == prev_tree and rc == 0 and RUN["checks_tree"] == cur_tree and REUSE_GREEN_CHECKS:
+            notes = []
+        else:
+            handoff_fix = lambda r=rnd: build_handoff_head(task, args, base, out_dir, upto_round=r)
+            rc, tail, session_state, notes = green_checks(
+                args, base, out_dir, f"checks-{rnd}", session_state, model,
+                can_fix=True, handoff_ctx=handoff_fix,
+            )
         report += fixed(notes)
         if rc != 0:
             RUN["open_findings"] = [f"проверки красные (раунд {rnd})"]
             raise Stop(EXIT_OPEN, f"проверки красные (код {rc}) после раунда {rnd} и ходов исправления: {len(notes)}; "
                                   f"валидация не запускалась, см. checks-{rnd}*.log; нужен человек")
+        cur_val = snapshot_tree()
+        delta_patch, _, _ = make_diff(prev_tree, cur_val)
+        delta_path = out_dir / f"delta-{rnd}.patch"
+        delta_path.write_text(delta_patch)
+        delta_stat = git("diff", "--stat=120", prev_tree, cur_val).rstrip() or "(правок в этом раунде не было)"
+        delta_bytes = len(delta_patch.encode())
         log(f"валидация ({reviewer_label()})")
         val = write(out_dir, f"validate-{rnd}.md", claude(
-            VALIDATE_PROMPT.format(review=review, report=report, diff=diff(f"diff-{rnd}"), check_cmd=CHECK_CMD,
+            VALIDATE_PROMPT.format(review=review, report=report, delta=delta_path, delta_stat=delta_stat,
+                                   diff=diff(f"diff-{rnd}", cur=cur_val), check_cmd=CHECK_CMD,
                                    check_rc=rc, check_tail=tail, outside=outside_note(args), **skills),
             out_dir, f"validate-{rnd}"))
-        RUN["verdicts"].append({"step": f"validate-{rnd}", "verdict": last_verdict(val), "checks_rc": rc})
+        RUN["verdicts"].append({"step": f"validate-{rnd}", "verdict": last_verdict(val),
+                                "checks_rc": rc, "delta_bytes": delta_bytes})
         RUN["open_findings"] = parse_ids(val, "OPEN_FINDINGS")
         passed = rc == 0 and last_verdict(val) == "PASS"
         if passed:
             reason = f"валидация PASS после раунда {rnd}, проверки зелёные"
         else:
-            review = val if rc == 0 else f"{val}\n\nПроверки проекта красные (код {rc}):\n{tail}"
+            review = val
+        prev_tree = RUN["reviewed_tree"]
 
     if not passed:
         raise Stop(EXIT_OPEN, "не закрыто за отведённые раунды: открыты "
@@ -3589,7 +4441,7 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # escalate_model = ""                              # модель для раундов ≥2 (пусто — та же, что impl_model;
                                                    # тот же формат, возможна смена транспорта)
 # impl_budget_usd = 10.0                           # потолок на один ход исполнителя claude -p (0 — без лимита)
-# agy_sandbox = false                              # песочница ОС для исполнителя agy (--sandbox + unsandboxed(*))
+# agy_sandbox = false                              # песочница ОС для исполнителя agy (--sandbox, proceed-in-sandbox)
 # claude_sandbox = false                           # песочница ОС для исполнителя claude (sandbox.enabled)
 # review_model = ""                                # пусто — по транспорту: claude → claude-sonnet-5-5,
                                                    # agy → модель клиента, opencode → обязателен провайдер/модель

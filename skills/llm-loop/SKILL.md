@@ -16,7 +16,8 @@ description: Отправить одну задачу исполнителю (Op
 
 ## Запуск
 
-1. Сформулируй задачу для исполнителя самодостаточно (он стартует без контекста): что сделать, какие
+1. Сформулируй задачу для исполнителя самодостаточно (он стартует без контекста): что сделать (один пункт
+   или пакет из 2–4 связанных пунктов OpenSpec с выборочными чекбоксами `sourcePath:line`), какие
    файлы и документы читать, критерии готовности, чего не делать. Запиши в файл в scratchpad
    (образец — `docs/task-template.md` в репозитории llm-loop-coder).
 2. Дерево должно быть чистым (иначе код 3). Запусти в фоне (цикл идёт десятки минут):
@@ -31,9 +32,10 @@ description: Отправить одну задачу исполнителю (Op
    сессии (если транспорт исполнителя не менялся), с той же задачей, базой, `--scope` и `--unlock`.
    При смене транспорта в конфиге (или при межтранспортной эскалации) стартует новая сессия целевого
    клиента с передачей контекста (исходная задача, ограничения, `git diff --stat` и прежние отчёты,
-   включая `REJECTED`, без дублирования). Для `INFRA` с `rounds == 0` без `--note` и при неизменившемся
-   дереве повторный ход `impl` пропускается (а если проверки уже зелёные на этом дереве — конвейер
-   сразу переходит к ревью). Если продолжить нельзя (код 64) — новый запуск с `--allow-dirty --base HEAD`.
+   включая `REJECTED`, без дублирования). Для `INFRA` (либо `SAFETY` строго на `review-1` с `safety_role == "reviewer"`,
+   `checks_rc == 0` и `impl_tree == checks_tree` после проверки изменившихся ключей в `reason`) с `rounds == 0`
+   без `--note` и при неизменившемся дереве повторный ход `impl` пропускается (а если проверки уже зелёные
+   на этом дереве — конвейер сразу переходит к ревью). Если продолжить нельзя (код 64) — новый запуск с `--allow-dirty --base HEAD`.
    Реализация уже в дереве — `--skip-impl --base HEAD`. Только ревью и проверки ветки —
    `--review-only --base <коммит>` (merge-base с main или начало серии; ревьюер получит
    список коммитов и `--stat`). Гейт идёт только на чистом дереве: сначала закоммить пункты, иначе SAFETY;
@@ -78,18 +80,21 @@ description: Отправить одну задачу исполнителю (Op
   - `opencode`: `opencode run --standalone` с запретом `execute` (Code Mode); `shared_service = true`
     возвращает общий сервис opencode без запретов.
   - `agy`: запускается без `--dangerously-skip-permissions` (`permissions.deny` + чтение `out_dir` и
-    глобальных skills); `agy_sandbox = true` добавляет `--sandbox` и `unsandboxed(*)` (на хостах без
-    поддержки песочницы сам `agy` CLI может игнорировать `--sandbox`, при этом `permissions.deny` и
-    `check_guards` продолжают действовать).
+    глобальных skills); при `agy_sandbox = true` задаются `--sandbox`, `"agentMode": ""`, `"enableTerminalSandbox": true`,
+    `"toolPermission": "proceed-in-sandbox"` без `"command(*)"` (в `agy 1.5.5+/1.6+` на хостах без Linux namespaces
+    `proceed-in-sandbox` откатывается на `request-review` — тогда разово `LLM_LOOP_AGY_SANDBOX=0`); при
+    `agy_sandbox = false` задаются `"agentMode": ""`, `"enableTerminalSandbox": false`, `"toolPermission": "request-review"`
+    с `"command(*)"`. `permissions.deny` и `check_guards` продолжают действовать.
   - `claude`: `claude -p --permission-mode dontAsk --strict-mcp-config`, `--disallowedTools` на
     `git`/`gh`/сеть/защищённые и запрещённые пути; `claude_sandbox = true` включает `sandbox.enabled = true`
     и `allowUnsandboxedCommands = false`; `impl_budget_usd` (по умолчанию `10.0`, `0` — без `--max-budget-usd`,
     отрицательное значение — код 64) задаёт потолок хода.
   - **Строгая fail-closed изоляция `executor_mcp_allow`:** по умолчанию запрещены все MCP-серверы; при
     непустом списке на всех трёх клиентах разрешаются только перечисленные (в `opencode` остальные `<сервер>_*`
-    и `execute` в `deny`, в `agy` остальные серверы из `mcp_config.json`/плагинов/`settings.json` попадают в
+    и `execute` в `deny`, в `agy` остальные серверы из `mcp_config.json`/плагинов/`settings.json`/
+    `~/.gemini/config/config.json` (`userSettings.globalPermissionGrants.allow`) попадают в
     `permissions.deny`, в `claude` только разрешённые передаются во временном `0600` `--mcp-config` под
-    `--strict-mcp-config`). Битый JSON MCP-конфига завершает запуск с кодом 64 до создания `out_dir`.
+    `--strict-mcp-config`). Битый JSON MCP-конфига или `config.json` завершает запуск с кодом 64 до создания `out_dir`.
   - **Разовое управление песочницей:** `LLM_LOOP_AGY_SANDBOX=0` / `LLM_LOOP_CLAUDE_SANDBOX=0` отключает
     песочницу на один запуск (и `=1` — включает), не меняя `.llm-loop.toml`.
 - Ревьюер видит только чтение и `git diff/log/show/status` и не наследует разрешения проекта.
@@ -103,9 +108,12 @@ description: Отправить одну задачу исполнителю (Op
   «подтверждено двумя»; валидация PASS = оба PASS. Отказ стороны — INFRA с именем стороны, без тихой
   деградации до одного ревьюера. Исполнитель получает merged-ревью (`review-1.md`); стороны — `review-1-a/b.md`,
   `review_sides` в result.json.
+  Для эскалации гейтов без смены конфига используется `gate_review_models` (1 спецификация или пара различных
+  для `dual`): применяется на всех `--review-only` запусках (включая цепочки `--after`), не влияя на обычные
+  задачи. Разово отключить эскалацию гейта можно через `LLM_LOOP_GATE_REVIEW_MODELS=""`.
 - **Песочница `agy`.** В сессии Antigravity терминальная песочница монтирует домашние каталоги read-only
   (`EROFS`) и режет сеть. Запускай `llm-loop`, `git commit/push` и `gh pr` вне песочницы (`BypassSandbox: true`
-  или правило `unsandboxed(llm-loop)`); чтение `git status/diff/log` можно оставить в песочнице.
+  или правила `command(llm-loop)`, `command(git commit)`, `command(git push)`, `command(gh pr)`); чтение `git status/diff/log` можно оставить в песочнице.
 - Защищённые пути (`.env*`, `.claude`, `.agents`, `.git/hooks`, `.git/info`, `opencode.json`, `.opencode`, `.llm-loop.toml`, сам инструмент, глобальные настройки
   и skills всех трёх клиентов) сверяются по sha256 до и после хода исполнителя; нарушение — код 3.
   Отслеживаемые git шаблоны под этими glob-путями (`.env.example`, `*.sample`, `*.template`, `*.dist`) не защищены:
@@ -116,6 +124,6 @@ description: Отправить одну задачу исполнителю (Op
   не ставь таймеры и не создавай worktree (`ScheduleWakeup`, cron, `EnterWorktree` пишут в защищённые `.claude`
   и `.git/info`).
 - Настройки: `.llm-loop.toml` и переменные `LLM_LOOP_<КЛЮЧ>` (`CHECK_CMD`, `IMPL_MODEL`, `ESCALATE_MODEL`,
-  `IMPL_BUDGET_USD`, `AGY_SANDBOX`, `CLAUDE_SANDBOX`, `REVIEW_MODEL`, `REVIEW_TRANSPORT`,
+  `IMPL_BUDGET_USD`, `AGY_SANDBOX`, `CLAUDE_SANDBOX`, `REVIEW_MODEL`, `REVIEW_TRANSPORT`, `GATE_REVIEW_MODELS`,
   `REVIEW_TIMEOUT`/`CLAUDE_TIMEOUT`, `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …).
   Полный список — в `llm-loop --help` и README.

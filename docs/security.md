@@ -41,10 +41,15 @@ flowchart LR
 |---|---|
 | **Проект** | `.env*`, `.claude`, `.git/hooks`, `.git/info` (включая `exclude`), `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml`, `.agents` + `protected_extra` |
 | **Инструмент и журнал** | `ledger.jsonl` и `result.json` журнала; `bin/`, `skills/`, `.git/config`, `.git/hooks`, `.git/info` самого `llm-loop-coder` |
-| **Глобальные конфиги** | `<review_skill>` во всех каталогах skills (`~/.claude`, `~/.config/opencode`, `~/.gemini/config`, `~/.agents`), `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.config/opencode`, статические настройки `agy` (`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`; живые `brain`/`log`/`crashes` не хешируются) |
+| **Глобальные конфиги** | `<review_skill>` во всех каталогах skills (`~/.claude`, `~/.config/opencode`, `~/.gemini/config`, `~/.agents`), `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, `~/.config/opencode`, статические настройки `agy` (`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/config/config.json`, `~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`; живые `brain`/`log`/`crashes` не хешируются) |
+
+- **Fail-closed нормализация UI-ключей `agy`:** для точных глобальных путей `~/.gemini/config/config.json` и `~/.gemini/antigravity-cli/settings.json` (включая симлинки с соблюдением лимита 32 МБ, но не одноимённые файлы проекта) JSON сериализуется канонически (`sort_keys=True`) без белого списка чисто UI-полей:
+  - `config.json` (`userSettings`): `contrast`, `enableNotificationsForSpecialEvents`;
+  - `settings.json`: `colorScheme`, `lightColorScheme`, `darkColorScheme`, `showThinking`, `usageIndicators`, `pickerGrouping`, `queuedMessages`, `editorMode`, `altScreenMode`, `verbosity`, `seasonalThemesOff`, `useTerminalCursor`, `clearScrollbackOnResize`, `copyOnSelect`, `agentViewOnStart`.
+  Все security-поля (`plugins`, `sidecars`, `globalPermissionGrants`, `permissions`, `statusLine`, `sandboxProxy`, `trustedWorkspaces`, `model`), неизвестные ключи и битый JSON остаются под строгим fail-closed хешом (сырые байты).
 
 - **Fail-closed при симлинках и ошибках:** симлинк на файл хешируется вместе со ссылкой и целью (цель > 32 МБ → `SAFETY`); каталог-симлинк обходится с бюджетом файлов/байт/глубины и защитой от циклов (превышение бюджета или ошибка чтения → `SAFETY`, не `INFRA`).
-- **Приоритет `SAFETY`:** изменение защищённого пути перекрывает любой сбой исполнителя (падение клиента, прерывание). Конвейер не отличает правку исполнителя от параллельного процесса.
+- **Приоритет `SAFETY`:** изменение защищённого пути перекрывает любой сбой исполнителя (падение клиента, прерывание). В `result.json` сохраняются `safety_step` и `safety_role` (`"executor"` / `"reviewer"`), а `reason` указывает фактический шаг и (для изменённых JSON-файлов ≤ 256 КБ) список изменившихся ключей до глубины 2 (или `(невалидный JSON)` / `(создан)` / `(удалён)`). Конвейер не отличает правку исполнителя от параллельного процесса.
 - **Исключения:** `.claude/scheduled_tasks.lock` не хешируется (пишется Claude Code для `ScheduleWakeup`/cron); отслеживаемые git шаблоны под glob-путями (`.env.example`, `*.sample`, `*.template`, `*.dist`) не защищаются — их правки идут в diff и проходят ревью.
 
 ### 4. Область правок (`forbidden` и `--scope`)
@@ -59,7 +64,7 @@ flowchart LR
 | Клиент | Режим запуска | Что разрешено | Что заблокировано |
 |---|---|---|---|
 | **`opencode`** | `opencode run --standalone` | Инструменты правки и shell в рамках проекта | `git commit/push/tag/config`, `gh *`, правка `protected`/`forbidden` (кроме `--unlock`), все MCP (`<srv>_*` кроме `executor_mcp_allow`), `execute` (Code Mode) |
-| **`agy`** | `--input-format stream-json --output-format stream-json` *(без `--dangerously-skip-permissions`)* | `command(*)`, чтение `out_dir`, глобальных skills и `mcp(<srv>/*)` из `executor_mcp_allow`; запись вне workspace остаётся в `Ask` и отклоняется | `git commit/push/tag/config/-c/--config-env` (литералы + RE2-regex с учётом глобальных флагов `git`, не задевая `git diff config.py` и `git log --grep "fix commit"`), `gh`, `read_url`/`execute_url`/`download_url`, запись в `protected`/`forbidden` |
+| **`agy`** | `--input-format stream-json --output-format stream-json` *(без `--dangerously-skip-permissions` и `unsandboxed(*)`)* | При `agy_sandbox = false`: `agentMode: ""`, `enableTerminalSandbox: false`, `toolPermission: "request-review"`, `command(*)`; при `agy_sandbox = true`: `--sandbox`, `agentMode: ""`, `enableTerminalSandbox: true`, `toolPermission: "proceed-in-sandbox"` без `command(*)`; чтение `out_dir`, глобальных skills и `mcp(<srv>/*)` из `executor_mcp_allow` | `git commit/push/tag/config/-c/--config-env` (литералы + RE2-regex с учётом глобальных флагов `git`, не задевая `git diff config.py` и `git log --grep "fix commit"`), `gh`, `read_url`/`execute_url`/`download_url`, запись в `protected`/`forbidden` |
 | **`claude`** | `-p --output-format stream-json --verbose --permission-mode dontAsk --setting-sources user --strict-mcp-config` | `Read,Edit,Write,Bash,Glob,Grep,Skill`, `Read` для `out_dir` и skills (`//<путь>/**`), `mcp__<srv>__*` из `executor_mcp_allow`; лимит `impl_budget_usd` | `Bash(git commit\|push\|tag\|config\|-c\|--config-env:*)`, `Bash(gh:*)`, `WebFetch`, `WebSearch`, `NotebookEdit`, `Edit`/`Write` по `protected`/`forbidden` и `executor_deny` |
 
 ---
@@ -71,14 +76,14 @@ flowchart LR
 - При непустом `executor_mcp_allow` доступны только перечисленные серверы:
   - в `agy` все остальные (включая глобально одобренные) явно добавляются в `permissions.deny`;
   - в `claude` отобранные серверы передаются через временный `--mcp-config` (`0600` вне `out_dir`, удаляется в `finally`, секреты не попадают в `argv` и артефакты) со `--strict-mcp-config`.
-- **Fail-closed:** повреждённый JSON MCP-конфига (`opencode.json`, конфиги/плагины `agy`, `~/.claude.json`, `.mcp.json`) останавливает запуск с кодом `64` до создания `out_dir`.
+- **Fail-closed:** повреждённый JSON MCP-конфига (`opencode.json`, конфиги/плагины `agy`, `settings.json`, `~/.gemini/config/config.json` → `userSettings.globalPermissionGrants.allow`, `~/.claude.json`, `.mcp.json`) останавливает запуск с кодом `64` до создания `out_dir`.
 
 ### Опциональные песочницы ОС
-- `agy_sandbox = true` — добавляет `--sandbox` и запрет `unsandboxed(*)` в `agy`.
+- `agy_sandbox = true` — добавляет `--sandbox`, `"agentMode": ""`, `"enableTerminalSandbox": true`, `"toolPermission": "proceed-in-sandbox"` без `"command(*)"` (в `agy 1.6.1` правило `"command(*)"` пробивает песочницу, а устаревшее `unsandboxed(*)` игнорируется и не используется). При `agy_sandbox = false` задаются `"agentMode": ""`, `"enableTerminalSandbox": false`, `"toolPermission": "request-review"` с `"command(*)"`.
 - `claude_sandbox = true` — включает `sandbox.enabled = true`, `allowUnsandboxedCommands = false` в `claude`.
 - Ключа `opencode_sandbox` нет (ошибка `64`), поэтому флаги удобно держать в `~/.config/llm-loop.toml` даже при сочетании с `opencode`.
-- Разовое управление (например, если тулчейн падает при записи в `$HOME`-кэши): `LLM_LOOP_AGY_SANDBOX=0|1`, `LLM_LOOP_CLAUDE_SANDBOX=0|1`.
-- На хостах без поддержки ОС-песочницы CLI `agy` может игнорировать `--sandbox` — `permissions.deny` и `check_guards` продолжают действовать.
+- Разовое управление (например, если тулчейн падает при записи в `$HOME`-кэши): `LLM_LOOP_AGY_SANDBOX=0|1`, `LLM_LOOP_CLAUDE_SANDBOX=0|1` (для `agy` `=0` явно ставит `"enableTerminalSandbox": false`, перекрывая глобальный `settings.json`).
+- В `agy 1.5.5+/1.6+` на хостах без поддержки Linux user namespaces режим `proceed-in-sandbox` откатывается на `request-review` (в headless-режиме shell-команды могут отклоняться); используйте `LLM_LOOP_AGY_SANDBOX=0`. `permissions.deny` и `check_guards` продолжают действовать.
 
 ---
 
