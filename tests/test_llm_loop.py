@@ -42,6 +42,8 @@ def repo(tmp_path, monkeypatch):
     home = tmp_path.parent / f"{tmp_path.name}-home"  # глобальный конфиг opencode пользователя не должен влиять
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    for var in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "LLM_LOOP_HOME"):
+        monkeypatch.delenv(var, raising=False)
     return tmp_path
 
 
@@ -418,7 +420,7 @@ def fake_opencode_bin(tmp_path, monkeypatch, body):
     bindir = tmp_path / "bin"
     bindir.mkdir(parents=True, exist_ok=True)
     exe = bindir / "opencode"
-    exe.write_text("#!/bin/sh\n" + body)
+    exe.write_text("#!/usr/bin/env bash\n" + body)
     exe.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bindir}:{os.environ['PATH']}")
 
