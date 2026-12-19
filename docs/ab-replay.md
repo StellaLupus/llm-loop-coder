@@ -39,6 +39,26 @@ tools/ab_replay.py \
 
 ---
 
+## Мультипроектная A/B-матрица (`tools/ab_matrix.py`)
+
+Для одновременного сравнения нескольких моделей/уровней effort в ролях **исполнителя (`impl`)** и **ревьюера (`review`)** на задачах из разных репозиториев используется `tools/ab_matrix.py` с TOML-манифестом.
+
+Главные отличия от `ab_replay.py`:
+- **Мультипроектность и изоляция:** один detached `git worktree` на репозиторий (автосимлинк содержимого gitignored `.venv` / `node_modules` — кеши внутри них делятся с основным репозиторием; отдельный `CARGO_TARGET_DIR` для Rust), изолированный `LLM_LOOP_HOME`, принудительная фиксация `LLM_LOOP_ESCALATE_MODEL = модель кандидата` и `LLM_LOOP_REUSE_GREEN_CHECKS=0`.
+- **Поддержка `agy` для ревьюера и судьи:** read-only вызов `agy --sandbox --input-format stream-json --output-format stream-json` с `reviewer_agy_settings()` (плюс `claude` и `opencode`).
+- **Отложенное N-way судейство (экономия квоты Claude):** сначала `run` собирает все артефакты и объективные метрики без вызовов судьи, затем `judge` делает **1 слепой N-way вызов на задачу** (вместо `C(N, 2)` парных) и строит таблицу баллов, средних рангов и попарную матрицу побед.
+
+```sh
+tools/ab_matrix.py validate suite.toml                       # проверить манифест, коммиты и внешние ссылки
+tools/ab_matrix.py run      suite.toml --out <dir>           # сбор данных (--phase impl|review|all, возобновляемо)
+tools/ab_matrix.py judge    suite.toml --out <dir> --dry-run # оценить число вызовов и объём промптов судьи
+tools/ab_matrix.py judge    suite.toml --out <dir>           # слепое N-way судейство поверх собранных данных
+tools/ab_matrix.py report   suite.toml --out <dir>           # пересобрать report.md и summary.json
+tools/ab_matrix.py cleanup  suite.toml                       # удалить временные worktree
+```
+
+---
+
 ## Ограничения
 
 > [!WARNING]

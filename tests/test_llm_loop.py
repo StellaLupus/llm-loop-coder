@@ -5600,6 +5600,108 @@ def test_green_checks_lazy_handoff_skips_when_green_or_active_session(dl, repo, 
     assert "задача" not in prompts[1][2]
 
 
+def test_gate_review_models_config_and_validation(dl, repo, monkeypatch, capsys):
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\n'
+        'review_transport = "agy"\n'
+        'review_model = "gemini-helium-xhigh"\n'
+        'gate_review_models = ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]\n'
+    )
+    cfg = dl.load_config()
+    assert cfg["gate_review_models"] == ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]
+    dl.apply_config(cfg, discover_mcp=False)
+    assert dl.GATE_REVIEW_MODELS == ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]
+
+    # LLM_LOOP_REVIEW_MODELS и LLM_LOOP_GATE_REVIEW_MODELS: запятые, JSON и пустой сброс
+    monkeypatch.setenv("LLM_LOOP_REVIEW_TRANSPORT", "dual")
+    monkeypatch.setenv("LLM_LOOP_REVIEW_MODELS", "agy:gemini-helium-xhigh,agy:gemini-4-neon-high")
+    assert dl.load_config()["review_models"] == ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]
+    monkeypatch.setenv("LLM_LOOP_REVIEW_MODELS", '["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]')
+    assert dl.load_config()["review_models"] == ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]
+
+    monkeypatch.setenv("LLM_LOOP_GATE_REVIEW_MODELS", "claude:claude-opus-5-5-high")
+    assert dl.load_config()["gate_review_models"] == ["claude:claude-opus-5-5-high"]
+    monkeypatch.setenv("LLM_LOOP_GATE_REVIEW_MODELS", "")
+    assert dl.load_config()["gate_review_models"] == []
+    monkeypatch.setenv("LLM_LOOP_GATE_REVIEW_MODELS", "[]")
+    assert dl.load_config()["gate_review_models"] == []
+
+    # Некорректные значения: битый JSON, не-строки, дубликаты (в т.ч. семантические), >2 моделей, неверный префикс
+    for bad in ("agy:m1,agy:m1", "agy:m1,agy:m2,agy:m3", "claude,claude:claude-sonnet-5-5", "[bad", "[1, 2]"):
+        monkeypatch.setenv("LLM_LOOP_GATE_REVIEW_MODELS", bad)
+        with pytest.raises(SystemExit) as e:
+            dl.load_config()
+        assert e.value.code == dl.EXIT_USAGE
+
+    # Ошибка в спецификации gate_review_models должна указывать именно gate_review_models (не review_models)
+    capsys.readouterr()
+    monkeypatch.setenv("LLM_LOOP_GATE_REVIEW_MODELS", "opencode:no-slash")
+    with pytest.raises(SystemExit) as e:
+        dl.load_config()
+    assert e.value.code == dl.EXIT_USAGE
+    assert "gate_review_models" in capsys.readouterr().err
+
+
+def test_gate_review_models_real_dual_dispatch(dl, repo, monkeypatch):
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\n'
+        'review_transport = "agy"\n'
+        'review_model = "gemini-helium-xhigh"\n'
+        'gate_review_models = ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]\n'
+    )
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.REVIEW_MODELS == []
+
+    seen = []
+    def fake_side(transport, model, prompt, out_dir, tag, guards=True, sink=None):
+        seen.append((transport, model, tag, guards))
+        return APPROVE
+
+    monkeypatch.setattr(dl, "run_reviewer_side", fake_side)
+    run_dir = dl.RUNS / "gate-dual-real"
+    run_dir.mkdir(parents=True)
+
+    # Обычный запуск — одиночный helium-xhigh, gate_review_models не включается
+    monkeypatch.setattr(dl, "RUN", {**dl.fresh_run(), "review_only": False})
+    assert dl.reviewer_label() == "agy:gemini-helium-xhigh"
+    dl.claude("prompt", run_dir, "review-1")
+    assert seen == [("agy", "gemini-helium-xhigh", "review-1", True)]
+
+    # Финальный гейт (--review-only) — реальный review_dual с models=GATE_REVIEW_MODELS при REVIEW_MODELS=[]
+    seen.clear()
+    monkeypatch.setattr(dl, "RUN", {**dl.fresh_run(), "review_only": True})
+    assert dl.reviewer_label() == "agy:gemini-helium-xhigh ∥ agy:gemini-4-neon-high"
+    merged = dl.claude("prompt", run_dir, "review-1")
+    assert "VERDICT: APPROVE" in merged
+    assert {(tr, m, g) for tr, m, _, g in seen} == {
+        ("agy", "gemini-helium-xhigh", False),
+        ("agy", "gemini-4-neon-high", False),
+    }
+    assert [s["model"] for s in dl.RUN["review_sides"]] == ["gemini-helium-xhigh", "gemini-4-neon-high"]
+
+    # Сбой стороны B в гейте — Stop.reason обязан назвать модель из GATE_REVIEW_MODELS[1]
+    def failing_side(transport, model, prompt, out_dir, tag, guards=True, sink=None):
+        if model == "gemini-4-neon-high":
+            raise dl.Stop(dl.EXIT_INFRA, "квота исчерпана")
+        return APPROVE
+
+    monkeypatch.setattr(dl, "run_reviewer_side", failing_side)
+    with pytest.raises(dl.Stop) as err:
+        dl.claude("prompt", run_dir, "review-2")
+    assert err.value.code == dl.EXIT_INFRA
+    assert "agy:gemini-4-neon-high" in err.value.reason
+
+    # Гейт с одной моделью — одиночный вызов этой модели
+    seen.clear()
+    monkeypatch.setattr(dl, "run_reviewer_side", fake_side)
+    monkeypatch.setattr(dl, "GATE_REVIEW_MODELS", ["claude:claude-opus-5-5-high"])
+    assert dl.reviewer_label() == "claude:claude-opus-5-5-high"
+    dl.claude("prompt", run_dir, "review-3")
+    assert seen == [("claude", "claude-opus-5-5-high", "review-3", True)]
+
+
+
+
 
 
 

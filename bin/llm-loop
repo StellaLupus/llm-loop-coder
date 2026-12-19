@@ -91,6 +91,7 @@ DEFAULTS = {
     # слияние вердиктов по OR.
     "review_transport": "claude",
     "review_models": [],                            # для dual: ровно две различные спецификации транспорта/модели
+    "gate_review_models": [],                       # эскалация --review-only (гейт): 1 модель или 2 различные (dual)
     "review_budget_usd": 3.0,                       # потолок на один вызов claude -p (только транспорт claude)
     "review_skill": "code-review-and-quality",      # skill ревьюера/валидатора в глобальных skills клиентов
     "respond_skill": "receiving-code-review",       # skill исполнителя при ответе на ревью
@@ -850,6 +851,8 @@ def reviewer_config(mcp=()):
 
 def reviewer_label():
     """Короткое имя ревьюера для логов: модель, пара через ∥ или agy/agy:модель."""
+    if RUN.get("review_only") and GATE_REVIEW_MODELS:
+        return " ∥ ".join(GATE_REVIEW_MODELS)
     if REVIEW_TRANSPORT == "dual":
         return " ∥ ".join(REVIEW_MODELS)
     if REVIEW_TRANSPORT == "claude":
@@ -866,7 +869,7 @@ def apply_config(cfg, discover_mcp=True):
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
     global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
-    global REVIEW_MODELS, REVIEW_TIMEOUT, EPIC_TRANSPORT
+    global REVIEW_MODELS, GATE_REVIEW_MODELS, REVIEW_TIMEOUT, EPIC_TRANSPORT
     global AGY_SANDBOX, CLAUDE_SANDBOX, IMPL_BUDGET_USD, EXECUTOR_MCP_ALLOW
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     ESCALATE_MODEL = cfg["escalate_model"].strip() or IMPL_MODEL
@@ -896,6 +899,7 @@ def apply_config(cfg, discover_mcp=True):
     EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN)  # --unlock — в pipeline
     REVIEW_TRANSPORT = cfg["review_transport"]
     REVIEW_MODELS = list(cfg["review_models"])
+    GATE_REVIEW_MODELS = list(cfg["gate_review_models"])
     REVIEWER_CONFIG = reviewer_config(all_mcp)
 
 
@@ -947,10 +951,10 @@ def _parse_transport_spec(spec, transports, label, default_claude=""):
     return transport, model
 
 
-def parse_reviewer_spec(spec):
-    """Спецификация ревьюера из review_models → (transport, model).
+def parse_reviewer_spec(spec, label="review_models"):
+    """Спецификация ревьюера из review_models/gate_review_models → (transport, model).
     Пустая модель claude разрешается в claude-sonnet-5-5, пустая у agy — модель клиента по умолчанию."""
-    return _parse_transport_spec(spec, REVIEW_TRANSPORTS, "review_models", DEFAULT_CLAUDE_REVIEW_MODEL)
+    return _parse_transport_spec(spec, REVIEW_TRANSPORTS, label, DEFAULT_CLAUDE_REVIEW_MODEL)
 
 
 def parse_executor_spec(spec):
@@ -988,6 +992,18 @@ def load_config():
             cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
         except ValueError:
             usage(f"LLM_LOOP_{key.upper()}={env!r}: ожидается {type(default).__name__}")
+    for list_key in ("review_models", "gate_review_models"):
+        env_name = "LLM_LOOP_" + list_key.upper()
+        if env_name not in os.environ:
+            continue
+        raw_val = os.environ[env_name].strip()
+        if raw_val.startswith("["):
+            try:
+                cfg[list_key] = json.loads(raw_val)
+            except ValueError as e:
+                usage(f"{env_name}: некорректный JSON ({e})")
+        else:
+            cfg[list_key] = [x.strip() for x in raw_val.split(",") if x.strip()]
     # Синоним таймаута на слое окружения: LLM_LOOP_REVIEW_TIMEOUT важнее LLM_LOOP_CLAUDE_TIMEOUT, но любая
     # из них перекрывает файловые слои и пишет оба ключа (типы уже проверены циклом выше).
     if "LLM_LOOP_REVIEW_TIMEOUT" in os.environ:
@@ -1024,6 +1040,11 @@ def load_config():
         specs = [parse_reviewer_spec(m) for m in cfg["review_models"]]
         if len(specs) != 2 or specs[0] == specs[1]:
             usage("review_models для review_transport=dual: ровно две различные спецификации транспорта "
+                  "(claude[:модель], agy[:модель], opencode:провайдер/модель или провайдер/модель)")
+    if cfg["gate_review_models"]:
+        gspecs = [parse_reviewer_spec(m, "gate_review_models") for m in cfg["gate_review_models"]]
+        if len(gspecs) not in (1, 2) or (len(gspecs) == 2 and gspecs[0] == gspecs[1]):
+            usage("gate_review_models: 1 спецификация или ровно две различные спецификации транспорта "
                   "(claude[:модель], agy[:модель], opencode:провайдер/модель или провайдер/модель)")
     return cfg
 
@@ -2376,15 +2397,16 @@ def run_reviewer_side(transport, model, prompt, out_dir, tag, guards=True, sink=
     usage(f"неизвестный транспорт ревьюера: {transport!r}")
 
 
-def review_dual(prompt, out_dir, tag):
-    """Параллельное ревью двумя моделями (REVIEW_MODELS) с детерминированным слиянием. Общая охрана
-    снимается до старта пары и проверяется после обеих; метрики сторон копятся в sink и сливаются в RUN
-    в один поток (без гонки), timings.<kind> — wall пары. Отказ любой стороны — INFRA с именем стороны,
+def review_dual(prompt, out_dir, tag, models=None):
+    """Параллельное ревью двумя моделями (REVIEW_MODELS или переданные models) с детерминированным слиянием.
+    Общая охрана снимается до старта пары и проверяется после обеих; метрики сторон копятся в sink и сливаются
+    в RUN в один поток (без гонки), timings.<kind> — wall пары. Отказ любой стороны — INFRA с именем стороны,
     тихой деградации до одного ревьюера нет. Прерывание гасит оба хода по TURN_MARK."""
+    models = REVIEW_MODELS if models is None else list(models)
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
     mode = "validate" if tag.startswith("validate") else "review"
     kind = tag.split("-")[0]
-    specs = [parse_reviewer_spec(m) for m in REVIEW_MODELS]
+    specs = [parse_reviewer_spec(m) for m in models]
     sinks = [metric_sink(), metric_sink()]
     texts, errors = [None, None], [None, None]
 
@@ -2432,7 +2454,7 @@ def review_dual(prompt, out_dir, tag):
     for i, e in enumerate(errors):
         if e is not None:
             reason = e.reason if isinstance(e, Stop) else str(e)
-            raise Stop(EXIT_INFRA, f"ревью: сторона {'AB'[i]} ({REVIEW_MODELS[i]}): {reason}")
+            raise Stop(EXIT_INFRA, f"ревью: сторона {'AB'[i]} ({models[i]}): {reason}")
     sides = []
     for i, text in enumerate(texts):
         (out_dir / f"{tag}-{'ab'[i]}.md").write_text(text)
@@ -2447,9 +2469,14 @@ def review_dual(prompt, out_dir, tag):
 
 
 def claude(prompt, out_dir, tag):
-    """Ревью и валидация: одиночный транспорт из review_transport/review_model (claude, opencode, agy) либо
-    dual — два независимых ревьюера параллельно со слиянием (review_models). Сигнатура — входная точка
-    конвейера; тесты подменяют её целиком."""
+    """Ревью и валидация: одиночный транспорт из review_transport/review_model (claude, opencode, agy),
+    dual (review_models) либо эскалация финального гейта (--review-only) через gate_review_models.
+    Сигнатура — входная точка конвейера; тесты подменяют её целиком."""
+    if RUN.get("review_only") and GATE_REVIEW_MODELS:
+        if len(GATE_REVIEW_MODELS) == 2:
+            return review_dual(prompt, out_dir, tag, models=GATE_REVIEW_MODELS)
+        transport, model = parse_reviewer_spec(GATE_REVIEW_MODELS[0])
+        return run_reviewer_side(transport, model, prompt, out_dir, tag)
     if REVIEW_TRANSPORT == "dual":
         return review_dual(prompt, out_dir, tag)
     transport, model = single_reviewer_spec()
@@ -3554,6 +3581,8 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # review_models = ["agy", "opencode:alibaba-token-plan/glm-5.3"]  # ровно две различные спецификации:
                                                    # claude[:модель], agy[:модель], opencode:провайдер/модель
                                                    # или голый провайдер/модель (как opencode)
+# gate_review_models = ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]  # эскалация финального гейта
+                                                   # (--review-only): 1 модель или 2 различные (dual)
 # review_budget_usd = 3.0                          # потолок на один вызов claude -p (транспорт claude)
 # review_timeout = 1200                            # секунд на ревью/валидацию; claude_timeout — синоним
 # claude_timeout = 1200                            # (на слое важнее review_timeout, окружение важнее файлов)
