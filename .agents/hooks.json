@@ -1,0 +1,25 @@
+{
+  "protect-checks": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/protect-checks.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "verify-on-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/on-stop.py",
+        "timeout": 180
+      }
+    ]
+  }
+}

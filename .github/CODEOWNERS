@@ -1,0 +1,11 @@
+# Файлы, определяющие правила проверок, ревью, CI и ядро конвейера.
+/.github/             @StellaLupus
+/.agents/             @StellaLupus
+/.claude/             @StellaLupus
+/scripts/check.sh     @StellaLupus
+/REVIEW.md            @StellaLupus
+/Makefile             @StellaLupus
+/install.sh           @StellaLupus
+/bin/llm-loop         @StellaLupus
+/skills/              @StellaLupus
+/tests/acceptance/    @StellaLupus

@@ -121,7 +121,7 @@ DEFAULTS = {
     "forbidden": ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "package.json", "package-lock.json",
                   "pnpm-lock.yaml", "yarn.lock", "pyproject.toml", "poetry.lock", "uv.lock",
                   "requirements*.txt", "go.mod", "go.sum", "Makefile", "Dockerfile", "docker-compose*.yml",
-                  ".gitlab-ci.yml", ".github/*", "migrations/*"],
+                  ".gitlab-ci.yml", ".github/*", ".forgejo/*", "migrations/*", "REVIEW.md", "scripts/check.sh"],
     "forbidden_extra": [],
     # Защищённые пути обычно в .gitignore, поэтому снимок дерева их не видит: сверяем sha256 до и после
     # хода исполнителя. Пути от корня репозитория (файл, каталог или glob) или абсолютные.
@@ -239,12 +239,14 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 
 Сводка изменений (git diff --stat):
 {stat}
-
+{review_rules}
 Правила:
 - Только чтение. Ничего не правь, сборку и тесты не запускай — их гоняют отдельно.
 - Если задача ссылается на спеку, сценарии или документацию, сверь поведение с ними.
+- Если diff ослабляет, отключает или удаляет существующие тесты или проверки вместо исправления причины — это blocker/major.
 - Каждая находка: id (F1, F2, ...), severity (blocker|major|minor|nit), file:line, в чём проблема,
   доказательство из кода, предлагаемое исправление. Без похвал и воды.
+- Ограничение по nit: сообщай не больше 5 замечаний уровня nit (стиль, именование), чтобы не раздувать циклы правок.
 - Пиши на языке задачи.
 - Удалённые файлы в diff показаны только заголовком (`deleted file mode`), без текста: построчно их не читай.
   Проверь, что удаление оправдано задачей и на удалённое не осталось ссылок (содержимое, если нужно, —
@@ -314,6 +316,7 @@ VALIDATE_PROMPT = """Ты независимый валидатор. Загру�
 Исполнитель получил ревью и ответил на него. Проверь по коду, а не по его словам:
 1. Каждая находка из ревью исправлена, либо отклонение обоснованно.
 2. Исправления не внесли регрессий.
+3. Существующие тесты и проверки не ослаблены и не удалены ради прохождения.
 
 Ревью:
 {review}
@@ -1276,6 +1279,19 @@ def outside_note(args):
     if not RUN["out_of_scope"]:
         return ""
     return OUTSIDE_SCOPE.format(scope=", ".join(args.scope), files=", ".join(RUN["out_of_scope"]))
+
+
+def base_review_rules(base, max_chars=8192):
+    """Читает REVIEW.md строго из базового дерева (до правок задачи/ветки), чтобы PR не мог ослабить свои правила."""
+    try:
+        text = git("cat-file", "blob", f"{base}:REVIEW.md").strip()
+    except (subprocess.CalledProcessError, UnicodeDecodeError):
+        return ""
+    if not text:
+        return ""
+    if len(text) > max_chars:
+        text = text[:max_chars].rstrip() + "\n… (REVIEW.md обрезан)"
+    return f"\nПравила ревью репозитория (REVIEW.md из базового дерева — следуй им строго):\n{text}\n"
 
 
 def global_skill_dirs():
@@ -3173,7 +3189,8 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     scope = outside_note(args) + scope + gate_decisions(args, prev)
     stat = git("diff", "--stat=120", stat_from, RUN["reviewed_tree"]).rstrip()
     review = write(out_dir, "review-1.md", claude(
-        REVIEW_PROMPT.format(task=task, report=report, diff=patch, scope=scope, stat=stat, **skills),
+        REVIEW_PROMPT.format(task=task, report=report, diff=patch, scope=scope, stat=stat,
+                             review_rules=base_review_rules(base), **skills),
         out_dir, "review-1"))
     gap = coverage_gap(review)
     RUN["verdicts"].append({"step": "review-1", "verdict": last_verdict(review),
@@ -3540,6 +3557,8 @@ def leftovers(args):
 
 def detect_check_cmd():
     """Подсказка для init: самая очевидная команда проверок по файлам проекта. Пусто — не угадали."""
+    if (ROOT / "scripts" / "check.sh").is_file():
+        return "bash scripts/check.sh"
     makefile = ROOT / "Makefile"
     if makefile.exists() and re.search(r"^test:", makefile.read_text(), re.M):
         return "make test"
