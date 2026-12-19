@@ -41,10 +41,10 @@
 | `checks-N.log` | Лог выполнения `check_cmd` |
 | `checks-N-fixK.jsonl` / `.md` / `.log` | Ход исправления красных проверок и их повторный прогон |
 | `prev-checks-0-fixK.md` | Отчёты доревьюшных исправлений, перенесённые при быстром `--continue` |
-| `diff-N.patch` | Diff задачи (`git diff -D`: удалённые файлы одним заголовком, без текста) |
-| `delta-0.patch` | Повторный гейт (`--after`): только изменения после прошлого гейта |
+| `diff-N.patch` | Diff задачи (`git diff -D`: удалённые файлы одним заголовком; крупные файлы из `diff_collapse` свёрнуты со статистикой) |
+| `delta-0.patch` / `delta-N.patch` | Повторный гейт (`--after`): изменения после прошлого гейта (`delta-0.patch`); в раундах ответа: дельта правок раунда для валидации (`delta-N.patch`) |
 | `review-1.md` | Текст ревью (при `dual`: `review-1-a.md`, `review-1-b.md` + объединённый `review-1.md`) |
-| `review-1.raw.json` / `review-1.jsonl` | Сырой ответ ревьюера (`raw.json` пишется потоково с `flush` для `agy`, `jsonl` для `opencode`; при повторе — `<tag>-retry.*`) |
+| `review-1.raw.json` / `review-1.jsonl` | Сырой ответ ревьюера (`raw.json` пишется потоково с `flush` для `claude` и `agy`, `jsonl` для `opencode`; при повторе — `<tag>-retry.*`) |
 | `state.json` | Атомарный чекпоинт незавершённого запуска (`SIGKILL`-восстановление для `--continue`; удаляется в `finish()`) |
 | `respond-N.md` / `validate-N.md` | Ответ исполнителя на ревью и валидация раунда |
 | `result.json` | Структурированный итог запуска (статус, находки, файлы, метрики, расходы) |
@@ -67,7 +67,7 @@
 
 | Группа | Поля | Описание |
 |---|---|---|
-| **Тайминги и проверки** | `timings`, `executor`, `check_fixes`, `retries`, `check_timeouts`, `diff_bytes`, `checks_reused_from` | Секунды по шагам (`impl`, `fix`, `checks`, `review`, `respond`, `validate`, `total`), время shell-команд исполнителя и число его полных прогонов проверок |
+| **Тайминги и проверки** | `timings`, `executor`, `check_fixes`, `retries`, `check_timeouts`, `diff_bytes`, `raw_diff_bytes`, `collapsed_files`, `checks_reused_from`, `short_circuit` | Секунды по шагам (`impl`, `fix`, `checks`, `review`, `respond`, `validate`, `total`), время shell-команд исполнителя, размер патча до/после `diff_collapse`, список свёрнутых файлов и причина короткого замыкания в `OPEN` (`"clarify"`, `"noop"`, `"flake_check"` или `null`) |
 | **Нагрузка машины** | `checks_load` | По прогону проверок: длительность, ожидание памяти/диска по PSI, load average и swap до/после — позволяет отличить медленные тесты от перегруженного хоста (сводка в `stats`) |
 | **Модели и продолжение** | `impl_models`, `impl_transport`, `impl_agy_usage`, `impl_tree`, `review_sides`, `safety_step`, `safety_role`, `head`, `args`, `note`, `worktree`, `background_turns` | Реально работавшие модели (`stats` сводит по ним), транспорт (`"opencode"`/`"agy"`/`"claude"`/`null`), кумулятивный `usage` для дельт `agy`, снимок дерева для быстрого `--continue`, разбивка сторон `dual`, атрибуция `SAFETY` (`step`/`role`) |
 | **Расходы и токены** | `cost_usd`, `executor_cost_usd`, `review_cost_usd`, `opencode_cost_usd`, `executor_tokens`, `review_tokens`, `tokens` | `cost_usd = executor_cost_usd + review_cost_usd` (Claude); токены `input`/`output`/`reasoning`/`cache` раздельно и суммой (с дельтовым учётом многоходовых бесед `agy`, `--continue` и форматного догона `dual`) |
@@ -100,7 +100,7 @@ flowchart LR
 
 ## Проверки до ревью и `reuse_green_checks`
 
-- Конвейер сам запускает `check_cmd` сразу после хода исполнителя: при красных проверках лог возвращается исполнителю в ту же сессию (до `check_fix_turns` ходов, без вызова ревьюера), а ревьюер смотрит уже зелёное дерево. Исполнителю достаточно запускать точечные тесты.
+- Конвейер сам запускает `check_cmd` сразу после хода исполнителя: при красных проверках лог возвращается исполнителю в ту же сессию (до `check_fix_turns` ходов, без вызова ревьюера), а ревьюер смотрит уже зелёное дерево. Исполнителю достаточно запускать точечные тесты. Если в ходе исправления `checks-*-fixK` дерево не изменилось или в ответе есть `нужно решение:`, конвейер немедленно останавливается в `OPEN` (`short_circuit = "flake_check"`) без повторного прогона проверок (чтобы не маскировать флейк).
 - В `--review-only` и `--skip-impl` сессии исполнителя нет, поэтому красные проверки уходят в раунд вместе с ревью (для ответа и последующих исправлений в новой сессии подкладывается `build_handoff_head`).
 - При `reuse_green_checks = true` любой запуск не повторяет `checks-0`, если ровно это дерево уже прошло ту же `check_cmd` в прошлом запуске — результат и лог переиспользуются (`checks_reused_from` в `result.json`).
 

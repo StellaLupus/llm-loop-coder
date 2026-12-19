@@ -16,7 +16,8 @@ description: Отправить одну задачу исполнителю (Op
 
 ## Запуск
 
-1. Сформулируй задачу для исполнителя самодостаточно (он стартует без контекста): что сделать, какие
+1. Сформулируй задачу для исполнителя самодостаточно (он стартует без контекста): что сделать (один пункт
+   или пакет из 2–4 связанных пунктов OpenSpec с выборочными чекбоксами `sourcePath:line`), какие
    файлы и документы читать, критерии готовности, чего не делать. Запиши в файл в scratchpad
    (образец — `docs/task-template.md` в репозитории llm-loop-coder).
 2. Дерево должно быть чистым (иначе код 3). Запусти в фоне (цикл идёт десятки минут):
@@ -107,6 +108,9 @@ description: Отправить одну задачу исполнителю (Op
   «подтверждено двумя»; валидация PASS = оба PASS. Отказ стороны — INFRA с именем стороны, без тихой
   деградации до одного ревьюера. Исполнитель получает merged-ревью (`review-1.md`); стороны — `review-1-a/b.md`,
   `review_sides` в result.json.
+  Для эскалации гейтов без смены конфига используется `gate_review_models` (1 спецификация или пара различных
+  для `dual`): применяется на всех `--review-only` запусках (включая цепочки `--after`), не влияя на обычные
+  задачи. Разово отключить эскалацию гейта можно через `LLM_LOOP_GATE_REVIEW_MODELS=""`.
 - **Песочница `agy`.** В сессии Antigravity терминальная песочница монтирует домашние каталоги read-only
   (`EROFS`) и режет сеть. Запускай `llm-loop`, `git commit/push` и `gh pr` вне песочницы (`BypassSandbox: true`
   или правила `command(llm-loop)`, `command(git commit)`, `command(git push)`, `command(gh pr)`); чтение `git status/diff/log` можно оставить в песочнице.
@@ -120,6 +124,6 @@ description: Отправить одну задачу исполнителю (Op
   не ставь таймеры и не создавай worktree (`ScheduleWakeup`, cron, `EnterWorktree` пишут в защищённые `.claude`
   и `.git/info`).
 - Настройки: `.llm-loop.toml` и переменные `LLM_LOOP_<КЛЮЧ>` (`CHECK_CMD`, `IMPL_MODEL`, `ESCALATE_MODEL`,
-  `IMPL_BUDGET_USD`, `AGY_SANDBOX`, `CLAUDE_SANDBOX`, `REVIEW_MODEL`, `REVIEW_TRANSPORT`,
+  `IMPL_BUDGET_USD`, `AGY_SANDBOX`, `CLAUDE_SANDBOX`, `REVIEW_MODEL`, `REVIEW_TRANSPORT`, `GATE_REVIEW_MODELS`,
   `REVIEW_TIMEOUT`/`CLAUDE_TIMEOUT`, `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …).
   Полный список — в `llm-loop --help` и README.

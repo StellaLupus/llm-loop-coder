@@ -72,6 +72,8 @@ forbidden_extra = ["openspec/specs/*"]
 | `gate_review_models` | `[]` | Эскалация ревьюера для финального гейта ветки (`--review-only`): 1 спецификация (одиночный ревьюер) или 2 различные спецификации (автоматический `dual`); перекрывается `LLM_LOOP_GATE_REVIEW_MODELS`. Пусто — используется обычный ревьюер |
 | `review_budget_usd` | `3.0` | Потолок на один вызов `claude -p` (только для `claude`; у `opencode` и `agy` действует `review_timeout`) |
 | `review_skill` | `code-review-and-quality` | Имя skill для ревью |
+| `diff_collapse`, `diff_collapse_extra` | lock-файлы (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`, `uv.lock`, `go.sum`) | Шаблоны путей/имён файлов, чьи крупные diff сворачиваются в заголовок со статистикой (`--numstat --no-renames -z`) |
+| `diff_collapse_min_bytes` | `8192` | Порог размера diff файла (в байтах, целое `>= 0`), начиная с которого срабатывает `diff_collapse`; мелкие правки остаются инлайн |
 
 ### Оркестратор (`llm-loop epic`)
 

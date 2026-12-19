@@ -90,7 +90,7 @@ def commit_a(repo):
 
 
 def edit_a(repo, text="b\n"):
-    return lambda tag: (repo / "a.txt").write_text(text)
+    return lambda tag: (repo / "a.txt").write_text(text if tag == "impl" else f"{text}{tag}\n")
 
 
 APPROVE = "ок\nCOVERAGE: full\nNONBLOCKING: F3\nVERDICT: APPROVE"
@@ -734,7 +734,7 @@ def test_rules_and_skills_reach_prompts(dl, repo, monkeypatch):
 
     def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
         seen[tag] = prompt
-        (repo / "a.txt").write_text("b\n")
+        (repo / "a.txt").write_text(f"{tag}\n")
         return "ses", "отчёт"
 
     def fake_claude(prompt, out_dir, tag):
@@ -923,7 +923,7 @@ def test_child_processes_get_pwd_of_the_repo_not_of_the_caller(dl, repo, monkeyp
 
 def test_leftover_excludes_findings_fixed_in_round(dl, repo, monkeypatch):
     def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
-        (repo / "a.txt").write_text("b\n")
+        (repo / "a.txt").write_text(f"{tag}\n")
         return "ses", ("FINDING F1: FIXED — a.txt\nFINDING F2: FIXED — a.txt\n"
                        "FINDING F3: REJECTED — не согласен")
 
@@ -1270,7 +1270,7 @@ def test_respond_without_findings_list_gets_format_followup(dl, repo, monkeypatc
 
     def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
         tags.append(tag)
-        (repo / "a.txt").write_text("b\n")
+        (repo / "a.txt").write_text(f"{tag}\n")
         return "ses", "FINDING F1: FIXED — a.txt" if tag.endswith("-fmt") else "Дождусь make load, потом раздел 18"
 
     monkeypatch.setattr(dl, "opencode", fake_opencode)
@@ -1689,7 +1689,7 @@ def test_leftovers_prints_text_and_executor_answer(dl, repo, monkeypatch, capsys
              "NONBLOCKING: F2\nVERDICT: CHANGES_REQUESTED"
 
     def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
-        (repo / "a.txt").write_text("b\n")
+        (repo / "a.txt").write_text(f"{tag}\n")
         return "s", "FINDING F1: FIXED — a.txt\nFINDING F2: REJECTED — имя по соглашению проекта"
 
     monkeypatch.setattr(dl, "opencode", fake_opencode)
@@ -1875,7 +1875,7 @@ def test_gate_takes_log_of_fix_turn_that_made_checks_green(dl, repo, tmp_path, m
     monkeypatch.setattr(dl, "CHECK_CMD", f"test -f {flag}")
 
     def executor(tag):
-        (repo / "a.txt").write_text("b\n")
+        (repo / "a.txt").write_text("b-fixed\n" if "-fix" in tag else "b\n")
         if "-fix" in tag:
             flag.write_text("починено")
 
@@ -2039,13 +2039,14 @@ def test_round_checks_timeout_after_reuse_clears_fields_and_preserves_origin(dl,
         raise dl.CheckTimeout()
 
     monkeypatch.setattr(dl, "checks_once", timeout_on_round_checks)
-    stub(dl, monkeypatch, lambda tag: None, lambda tag: CHANGES)
+    stub(dl, monkeypatch, lambda tag: (repo / "a.txt").write_text(f"{tag}\n"), lambda tag: CHANGES)
     assert dl.run(ns(skip_impl=True, base="HEAD", rounds=1)) == dl.EXIT_INFRA
     run_b = result_of(dl)
     assert run_b["status"] == "INFRA"
     assert (run_b["checks_rc"], run_b["checks_tree"], run_b["checks_log"], run_b["checks_reused_from"]) == (None, None, None, None)
 
     monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("проверки в C не должны запускаться"))
+    (repo / "a.txt").write_text("b\n")  # возвращаем дерево запуска A, чтобы C переиспользовал его проверки
     stub(dl, monkeypatch, None, lambda tag: APPROVE)
     assert dl.run(ns(skip_impl=True, base="HEAD")) == dl.EXIT_PASS
     run_c = result_of(dl)
@@ -4251,7 +4252,7 @@ def test_config_template_examples_valid_in_load_config(dl, repo, monkeypatch):
 
     expected_keys = {
         "impl_model", "escalate_model", "impl_budget_usd", "agy_sandbox", "claude_sandbox",
-        "review_model", "review_transport", "review_models", "review_budget_usd",
+        "review_model", "review_transport", "review_models", "gate_review_models", "review_budget_usd",
         "review_timeout", "claude_timeout", "check_fix_turns", "check_timeout_retries",
         "epic_transport", "epic_compact_window", "epic_model", "epic_endpoint",
         "impl_rules", "forbidden_extra", "protected_extra",
@@ -5099,7 +5100,7 @@ def test_executor_and_review_cost_breakdown_finish_spent_and_stats(dl, repo, tmp
     monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
     args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
     behavior = (
-        "if '--output-format' in sys.argv and sys.argv[sys.argv.index('--output-format') + 1] == 'stream-json':\n"
+        "if '--no-session-persistence' not in sys.argv:\n"
         "    print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-cost'}))\n"
         "    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
         "'session_id': 'cs-cost', 'result': 'сделано', 'total_cost_usd': 1.25, "
@@ -5240,7 +5241,7 @@ def test_same_transport_model_escalation_keeps_session_without_handoff(dl, repo,
     args_file, stdin_file = fb / "args.txt", fb / "stdin.txt"
     behavior = (
         "import pathlib\n"
-        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('edited\\n')\n"
+        f"with open({str(repo / 'a.txt')!r}, 'a') as f: f.write('edited\\n')\n"
         "print(json.dumps({'event': 'init', 'conversation_id': 'conv-same-1'}))\n"
         "print(json.dumps({'event': 'result', 'result': {"
         "'status': 'SUCCESS', 'conversation_id': 'conv-same-1', "
@@ -5313,7 +5314,7 @@ def test_cross_transport_escalation_handoff_clips_reports_and_keeps_rejected(dl,
     args_file, stdin_file = fb / "cargs.txt", fb / "cstdin.txt"
     behavior = (
         "import pathlib\n"
-        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('ok\\n')\n"
+        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('ok2\\n')\n"
         "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cses-esc-2'}))\n"
         "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
         "'session_id': 'cses-esc-2', 'result': 'FINDING F1: FIXED — a.txt', 'total_cost_usd': 0.8, "
@@ -5469,11 +5470,13 @@ def test_fast_continue_transport_switch_on_red_checks_0(dl, repo, tmp_path, monk
     args_file, stdin_file = fb / "args.txt", fb / "stdin.txt"
     behavior = (
         "import pathlib\n"
-        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('ok\\n')\n"
+        "msg_text = json.loads(stdin_data)['message']['content']\n"
         "print(json.dumps({'event': 'init', 'conversation_id': 'conv-fast-agy'}))\n"
-        "if 'Проверки проекта' in stdin_data:\n"
+        "if 'Проверки проекта' in msg_text:\n"
+        f"    pathlib.Path({str(repo / 'a.txt')!r}).write_text('ok\\n')\n"
         "    resp = 'починил checks-0 в agy'\n"
         "else:\n"
+        f"    pathlib.Path({str(repo / 'a.txt')!r}).write_text('ok2\\n')\n"
         "    resp = 'ответил в той же беседе\\nFINDING F1: FIXED — a.txt'\n"
         "print(json.dumps({'event': 'result', 'result': {"
         "'status': 'SUCCESS', 'conversation_id': 'conv-fast-agy', 'response': resp}}))\n"
@@ -5516,7 +5519,7 @@ def test_agy_continue_restores_impl_agy_usage_delta_fast_and_ordinary(dl, repo, 
     args_file, stdin_file = fb / "args.txt", fb / "stdin.txt"
     behavior = (
         "import pathlib\n"
-        f"pathlib.Path({str(repo / 'a.txt')!r}).write_text('v1\\n')\n"
+        f"with open({str(repo / 'a.txt')!r}, 'a') as f: f.write('v1\\n')\n"
         "has_conv = '--conversation' in sys.argv\n"
         "usage = {'input_tokens': 2500, 'output_tokens': 500} if has_conv else {'input_tokens': 1000, 'output_tokens': 200}\n"
         "print(json.dumps({'event': 'init', 'conversation_id': 'conv-delta-1'}))\n"
@@ -5612,7 +5615,9 @@ def test_green_checks_lazy_handoff_skips_when_green_or_active_session(dl, repo, 
 
     def fake_oc_direct(prompt, out_dir, tag, model, session=None, title=None):
         prompts.append((tag, session, prompt))
-        if tag == "checks-0-fix2":
+        if tag == "checks-0-fix1":
+            (repo / "a.txt").write_text("bad2\n")
+        elif tag == "checks-0-fix2":
             (repo / "a.txt").write_text("ok\n")
         return "ses_new_fix", "исправил"
 
@@ -5725,6 +5730,59 @@ def test_gate_review_models_real_dual_dispatch(dl, repo, monkeypatch):
     assert dl.reviewer_label() == "claude:claude-opus-5-5-high"
     dl.claude("prompt", run_dir, "review-3")
     assert seen == [("claude", "claude-opus-5-5-high", "review-3", True)]
+
+
+def test_gate_review_models_pipeline_after_and_env_reset(dl, repo, monkeypatch):
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\n'
+        'review_transport = "agy"\n'
+        'review_model = "gemini-helium-xhigh"\n'
+        'gate_review_models = ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]\n'
+    )
+    sh(repo, "git", "add", ".llm-loop.toml")
+    sh(repo, "git", "commit", "-qm", "config")
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    base = commit_a(repo)
+
+    seen = []
+    verdict = ["F1 major: замечание\n" + CHANGES]
+    def fake_side(transport, model, prompt, out_dir, tag, guards=True, sink=None):
+        seen.append((transport, model, tag))
+        return verdict[0]
+
+    monkeypatch.setattr(dl, "run_reviewer_side", fake_side)
+    code1 = dl.run(ns(review_only=True, base=base))
+    assert code1 == dl.EXIT_OPEN
+    first_res = result_of(dl)
+    assert {(tr, m) for tr, m, _ in seen} == {
+        ("agy", "gemini-helium-xhigh"),
+        ("agy", "gemini-4-neon-high"),
+    }
+
+    # Повторный гейт --review-only --after тоже использует gate_review_models (dual)
+    (repo / "fix.txt").write_text("исправление\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "fix")
+    seen.clear()
+    verdict[0] = APPROVE
+    code2 = dl.run(ns(review_only=True, base=base, after=first_res["run_dir"]))
+    assert code2 == dl.EXIT_PASS
+    assert {(tr, m) for tr, m, _ in seen} == {
+        ("agy", "gemini-helium-xhigh"),
+        ("agy", "gemini-4-neon-high"),
+    }
+
+    # Разовый сброс через LLM_LOOP_GATE_REVIEW_MODELS="" возвращает одиночного ревьюера
+    (repo / "fix2.txt").write_text("ещё правка\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "fix2")
+    second_res = result_of(dl)
+    seen.clear()
+    monkeypatch.setenv("LLM_LOOP_GATE_REVIEW_MODELS", "")
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    code3 = dl.run(ns(review_only=True, base=base, after=second_res["run_dir"]))
+    assert code3 == dl.EXIT_PASS
+    assert seen == [("agy", "gemini-helium-xhigh", "review-1")]
 
 
 def test_review_md_injected_from_base_tree_only(dl, repo, monkeypatch):
@@ -6488,3 +6546,700 @@ def test_pipeline_fast_resume_after_review_1_safety(dl, repo, monkeypatch):
     assert "r2:review-1" in review_calls
     res2 = result_of(dl)
     assert res2["checks_reused_from"] == prev_dir.name
+
+
+def test_review_prompt_and_task_scope_cohesion_and_placeholders(dl):
+    import string
+    # Проверяем, что не добавлено новых {placeholder} (совместимость с tools/review_ab.py и tools/ab_matrix.py)
+    fields = {fname for _, fname, _, _ in string.Formatter().parse(dl.REVIEW_PROMPT) if fname is not None}
+    assert fields == {"review_skill", "task", "report", "diff", "scope", "stat", "review_rules"}
+    assert "Сводка изменений (git diff --stat):" in dl.REVIEW_PROMPT
+
+    # Чеклист связности (5 пунктов) и предохранитель против раздувания техдолгом
+    for needle in ("Callers", "Контракты", "бэкенды", "CI", "Дублирование", "давний техдолг"):
+        assert needle in dl.REVIEW_PROMPT
+
+    # TASK_SCOPE поощряет чтение окружающего кода и игнорирует только посторонние незакоммиченные правки
+    assert "окружающего" in dl.TASK_SCOPE
+    assert "незакоммиченные" in dl.TASK_SCOPE
+    assert "остальные правки в рабочем дереве к ней не относятся" not in dl.TASK_SCOPE
+
+
+def test_validate_receives_round_delta_and_updates_prev_tree(dl, repo, monkeypatch):
+    prompts = {}
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        if tag == "impl":
+            (repo / "a.txt").write_text("from impl\n")
+            return "s1", "done"
+        if tag == "respond-1":
+            (repo / "b.txt").write_text("from round 1\n")
+            return "s1", "FINDING F1: FIXED — b.txt\n"
+        if tag == "respond-2":
+            (repo / "c.txt").write_text("from round 2\n")
+            return "s1", "FINDING F2: FIXED — c.txt\n"
+        return "s1", "ok"
+
+    def fake_review(prompt, od, tag):
+        prompts[tag] = prompt
+        if tag == "review-1":
+            return "F1 major: проблема\n" + CHANGES
+        if tag == "validate-1":
+            return "F2 major: ещё проблема\nOPEN_FINDINGS: F2\nVERDICT: FAIL\n"
+        return "OPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", fake_review)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_PASS
+    res = result_of(dl)
+    rd = Path(res["run_dir"])
+
+    d1 = (rd / "delta-1.patch").read_text()
+    d2 = (rd / "delta-2.patch").read_text()
+    assert "b.txt" in d1 and "a.txt" not in d1
+    assert "c.txt" in d2 and "b.txt" not in d2 and "a.txt" not in d2
+    assert "a.txt" in (rd / "diff-1.patch").read_text() and "b.txt" in (rd / "diff-1.patch").read_text()
+    assert str(rd / "delta-1.patch") in prompts["validate-1"]
+    assert str(rd / "diff-1.patch") in prompts["validate-1"]
+    assert "b.txt" in prompts["validate-1"]
+    assert prompts["validate-1"].index("delta-1.patch") < prompts["validate-1"].index("diff-1.patch")
+    assert res["verdicts"][1]["delta_bytes"] == len(d1.encode())
+    assert res["verdicts"][2]["delta_bytes"] == len(d2.encode())
+
+
+def test_validate_rejected_empty_delta(dl, repo, monkeypatch):
+    prompts = {}
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        if tag == "impl":
+            (repo / "a.txt").write_text("from impl\n")
+            return "s1", "done"
+        return "s1", "FINDING F1: REJECTED — ложное срабатывание\n"
+
+    def fake_review(prompt, od, tag):
+        prompts[tag] = prompt
+        return ("F1 major: проблема\n" + CHANGES) if tag == "review-1" else "OPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", fake_review)
+    assert dl.run(ns(rounds=1)) == dl.EXIT_PASS
+    res = result_of(dl)
+    rd = Path(res["run_dir"])
+    assert (rd / "delta-1.patch").read_text() == ""
+    assert res["verdicts"][1]["delta_bytes"] == 0
+    assert "(правок в этом раунде не было)" in prompts["validate-1"]
+    assert str(rd / "diff-1.patch") in prompts["validate-1"]
+
+
+def test_short_circuit_clarify_blocking_and_nonblocking(dl, repo, monkeypatch):
+    # 1. Блокирующий CLARIFY с частичной правкой -> OPEN(short_circuit="clarify"), сброс всех 4 полей checks_*
+    called = []
+
+    def fake_turn_block(prompt, od, tag, model, session=None, title=None, unlock=None):
+        called.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        (repo / "a.txt").write_text("v1-partial\n")
+        return "s1", "FINDING F1: CLARIFY — уточните формат ответа\n"
+
+    def fake_rev_block(prompt, od, tag):
+        called.append(tag)
+        if tag == "review-1":
+            return "F1 major: проблема\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        pytest.fail(f"валидатор {tag} не должен вызываться при блокирующем CLARIFY")
+
+    orig_checks = dl.checks_once
+    monkeypatch.setattr(dl, "checks_once", lambda od, tag: (called.append(tag), orig_checks(od, tag))[1])
+    monkeypatch.setattr(dl, "turn", fake_turn_block)
+    monkeypatch.setattr(dl, "claude", fake_rev_block)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_OPEN
+    res = result_of(dl)
+    assert res["status"] == "OPEN"
+    assert res["short_circuit"] == "clarify"
+    assert res["open_findings"] == ["F1"]
+    assert (res["checks_rc"], res["checks_tree"], res["checks_log"], res["checks_reused_from"]) == (None, None, None, None)
+    assert "checks-1" not in called and "validate-1" not in called and "respond-2" not in called
+
+    # 2. CLARIFY только на NONBLOCKING раунда 1 (блокирующий F1: FIXED с правкой) -> штатно доходит до validate-1
+    (repo / "a.txt").write_text("a\n")
+    called.clear()
+
+    def fake_turn_nb(prompt, od, tag, model, session=None, title=None, unlock=None):
+        called.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        (repo / "a.txt").write_text("v2\n")
+        return "s1", "FINDING F1: FIXED — a.txt\nFINDING F2: CLARIFY — мелкий вопрос\n"
+
+    def fake_rev_nb(prompt, od, tag):
+        called.append(tag)
+        if tag == "review-1":
+            return "F1 major\nF2 nit\nCOVERAGE: full\nNONBLOCKING: F2\nVERDICT: CHANGES_REQUESTED\n"
+        return VAL_PASS
+
+    monkeypatch.setattr(dl, "turn", fake_turn_nb)
+    monkeypatch.setattr(dl, "claude", fake_rev_nb)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_PASS
+    res2 = result_of(dl)
+    assert res2["short_circuit"] is None
+    assert "checks-1" in called and "validate-1" in called
+
+
+@pytest.mark.parametrize("reply", [
+    "просто текст без правок",
+    "FINDING F1: FIXED — a.txt\nFINDING F2: REJECTED — неверно",
+    "FINDING F2: REJECTED — мелочь",
+])
+def test_short_circuit_noop_and_phantom_fixed_and_nonblocking_rejected(dl, repo, monkeypatch, reply):
+    called = []
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        called.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        return "s1", reply
+
+    def fake_rev(prompt, od, tag):
+        called.append(tag)
+        if tag == "review-1":
+            return "F1 major\nF2 nit\nCOVERAGE: full\nNONBLOCKING: F2\nVERDICT: CHANGES_REQUESTED\n"
+        pytest.fail(f"валидатор {tag} не должен вызываться при noop")
+
+    orig_checks = dl.checks_once
+    monkeypatch.setattr(dl, "checks_once", lambda od, tag: (called.append(tag), orig_checks(od, tag))[1])
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", fake_rev)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_OPEN
+    res = result_of(dl)
+    assert res["status"] == "OPEN"
+    assert res["short_circuit"] == "noop"
+    assert res["open_findings"]
+    assert "checks-1" not in called and "validate-1" not in called and "respond-2" not in called
+
+
+def test_short_circuit_all_blocking_rejected_reuses_green_checks(dl, repo, monkeypatch):
+    called = []
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        called.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        return "s1", "FINDING F1: REJECTED — в коде уже учтено\n"
+
+    def fake_rev(prompt, od, tag):
+        called.append(tag)
+        return ("F1 major\n" + CHANGES) if tag == "review-1" else VAL_PASS
+
+    orig_checks = dl.checks_once
+    monkeypatch.setattr(dl, "checks_once", lambda od, tag: (called.append(tag), orig_checks(od, tag))[1])
+    monkeypatch.setattr(dl, "REUSE_GREEN_CHECKS", True)
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", fake_rev)
+    assert dl.run(ns(rounds=1)) == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["short_circuit"] is None
+    assert "checks-0" in called
+    assert "checks-1" not in called
+    assert "validate-1" in called
+    assert (Path(res["run_dir"]) / "delta-1.patch").read_text() == ""
+
+    # При REUSE_GREEN_CHECKS = False checks-1 обязан запуститься даже если все блокирующие REJECTED
+    (repo / "a.txt").write_text("a\n")
+    called.clear()
+    monkeypatch.setattr(dl, "REUSE_GREEN_CHECKS", False)
+    assert dl.run(ns(rounds=1)) == dl.EXIT_PASS
+    assert "checks-0" in called and "checks-1" in called and "validate-1" in called
+
+
+def test_short_circuit_empty_diff_after_respond_opens(dl, repo, monkeypatch):
+    orig = (repo / "a.txt").read_text()
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        (repo / "a.txt").write_text(orig)  # откатил все правки
+        return "s1", "FINDING F1: FIXED — a.txt\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: CHANGES if tag == "review-1" else pytest.fail("no validate"))
+    assert dl.run(ns(rounds=1)) == dl.EXIT_OPEN
+    res = result_of(dl)
+    assert "diff пуст" in res["reason"]
+    assert (res["checks_rc"], res["checks_tree"], res["checks_log"], res["checks_reused_from"]) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("edit_on_fix,reply", [
+    (False, "похоже на флейк, ничего не правил"),
+    (True, "нужно решение: нестабильный wall-clock тест не связан с задачей"),
+])
+def test_flake_in_checks_0_short_circuits_without_rerun(dl, repo, monkeypatch, edit_on_fix, reply):
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    check_calls, turn_calls = [], []
+
+    def fake_checks(out_dir, tag):
+        check_calls.append(tag)
+        (out_dir / f"{tag}.log").write_text("flaky fail\n")
+        dl.RUN["checks_rc"] = 1
+        return 1, "flaky fail"
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        if edit_on_fix:
+            (repo / "a.txt").write_text("v1-touch\n")
+        return "s1", reply
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks)
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", lambda *a, **kw: pytest.fail("ревью не должно запускаться при флейке"))
+    assert dl.run(ns(rounds=1)) == dl.EXIT_OPEN
+    res = result_of(dl)
+    assert res["status"] == "OPEN"
+    assert res["short_circuit"] == "flake_check"
+    assert "проверки красные" in res["reason"]
+    assert res["checks_rc"] == 1 and res["checks_tree"] is None
+    assert check_calls == ["checks-0"]  # повторный прогон check_cmd не запускался
+    assert turn_calls == ["impl", "checks-0-fix1"]  # fix2 не запускался
+
+
+def test_flake_in_checks_1_short_circuits_without_rerun(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    check_calls, turn_calls = [], []
+
+    def fake_checks(out_dir, tag):
+        check_calls.append(tag)
+        if tag == "checks-0":
+            (out_dir / f"{tag}.log").write_text("ok\n")
+            dl.RUN["checks_rc"] = 0
+            return 0, "ok"
+        (out_dir / f"{tag}.log").write_text("flaky fail in round 1\n")
+        dl.RUN["checks_rc"] = 1
+        return 1, "flaky fail in round 1"
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("v2\n")
+            return "s1", "FINDING F1: FIXED — a.txt"
+        return "s1", "нужно решение: тест падает из-за окружения"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks)
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: CHANGES if tag == "review-1" else pytest.fail("no validate"))
+    assert dl.run(ns(rounds=2)) == dl.EXIT_OPEN
+    res = result_of(dl)
+    assert res["status"] == "OPEN"
+    assert res["short_circuit"] == "flake_check"
+    assert "проверки красные" in res["reason"]
+    assert res["checks_rc"] == 1 and res["checks_tree"] is None
+    assert check_calls == ["checks-0", "checks-1"]
+    assert turn_calls == ["impl", "respond-1", "checks-1-fix1"]
+
+
+def test_diff_collapse_config_validation(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+    (repo / ".llm-loop.toml").write_text('check_cmd = "true"\ndiff_collapse_extra = ["*.snap"]\n')
+    cfg = dl.load_config()
+    assert "Cargo.lock" in cfg["diff_collapse"]
+    assert cfg["diff_collapse_extra"] == ["*.snap"]
+    assert cfg["diff_collapse_min_bytes"] == 8192
+    dl.apply_config(cfg, discover_mcp=False)
+    assert "*.snap" in dl.DIFF_COLLAPSE and "Cargo.lock" in dl.DIFF_COLLAPSE
+
+    for bad in ("diff_collapse_min_bytes = -1", "diff_collapse_min_bytes = 1.5",
+                "diff_collapse_min_bytes = true", 'diff_collapse_min_bytes = "8192"'):
+        (repo / ".llm-loop.toml").write_text(f'check_cmd = "true"\n{bad}\n')
+        with pytest.raises(SystemExit) as e:
+            dl.load_config()
+        assert e.value.code == dl.EXIT_USAGE
+
+
+def test_make_diff_collapses_large_lock_binary_and_spaces_keeps_small_inline(dl, repo, monkeypatch):
+    base = dl.snapshot_tree()
+
+    # 1. Мелкий Cargo.lock остаётся инлайн
+    (repo / "Cargo.lock").write_text("small = 1\n")
+    (repo / "code.py").write_text("print(1)\n")
+    cur_small = dl.snapshot_tree()
+    patch_small, raw_small, col_small = dl.make_diff(base, cur_small)
+    assert col_small == []
+    assert raw_small == len(patch_small.encode())
+    assert "small = 1" in patch_small
+
+    # 2. Крупный Cargo.lock (> 8192 Б) сворачивается, code.py остаётся инлайн; RUN не мутируется
+    (repo / "Cargo.lock").write_text("entry = 'x'\n" * 1000)
+    cur_big = dl.snapshot_tree()
+    dl.RUN["raw_diff_bytes"] = 123
+    dl.RUN["collapsed_files"] = ["sentinel"]
+    patch_big, raw_big, col_big = dl.make_diff(base, cur_big)
+    assert col_big == ["Cargo.lock"]
+    assert raw_big > len(patch_big.encode())
+    assert "entry = 'x'" not in patch_big
+    assert "+1000/-0 строк" in patch_big
+    assert "git diff" in patch_big and "Cargo.lock" in patch_big
+    assert "print(1)" in patch_big
+    assert dl.RUN["raw_diff_bytes"] == 123 and dl.RUN["collapsed_files"] == ["sentinel"]
+
+    # 3. Бинарный файл с пробелом в имени
+    monkeypatch.setattr(dl, "DIFF_COLLAPSE", ["*.bin"])
+    monkeypatch.setattr(dl, "DIFF_COLLAPSE_MIN_BYTES", 0)
+    (repo / "my data.bin").write_bytes(b"\x00\x01\x02\xff" * 100)
+    cur_bin = dl.snapshot_tree()
+    patch_bin, _, col_bin = dl.make_diff(base, cur_bin)
+    assert col_bin == ["my data.bin"]
+    assert "бинарный файл" in patch_bin
+    assert "':(literal)my data.bin'" in patch_bin
+
+    # 4. Pathspec magic :(exclude)code.py не скрывает code.py; удалённый файл сохраняет -D index; \n санитизируется
+    monkeypatch.setattr(dl, "DIFF_COLLAPSE", ["Cargo.lock", "*.lock"])
+    monkeypatch.setattr(dl, "DIFF_COLLAPSE_MIN_BYTES", 0)
+    (repo / ":(exclude)code.py").write_text("decoy\n")
+    (repo / "bad\nname.lock").write_text("x\n" * 50)
+    cur_sec = dl.snapshot_tree()
+    patch_sec, _, col_sec = dl.make_diff(base, cur_sec)
+    assert "code.py" in patch_sec and "print(1)" in patch_sec
+    assert "diff --git a/bad?name.lock b/bad?name.lock" in patch_sec
+    assert "bad\nname.lock" not in patch_sec
+    assert "bad\nname.lock" in col_sec
+
+    # Удалённый файл под DIFF_COLLAPSE при min_bytes=0 остаётся -D заголовком (не затирается stub'ом)
+    (repo / "del.lock").write_text("to delete\n")
+    base_del = dl.snapshot_tree()
+    (repo / "del.lock").unlink()
+    cur_del = dl.snapshot_tree()
+    patch_del, _, col_del = dl.make_diff(base_del, cur_del)
+    assert col_del == []
+    assert "deleted file mode" in patch_del and "index " in patch_del
+
+
+def test_pipeline_diff_collapse_result_and_validation_does_not_overwrite(dl, repo, monkeypatch):
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None):
+        if tag == "impl":
+            (repo / "Cargo.lock").write_text("pkg = 'v1'\n" * 1000)
+            (repo / "code.py").write_text("x = 1\n")
+            return "s1", "done"
+        (repo / "code.py").write_text("x = 2\n")
+        return "s1", "FINDING F1: FIXED — code.py\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: CHANGES if tag == "review-1" else VAL_PASS)
+    assert dl.run(ns(rounds=1, unlock=["Cargo.lock"])) == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["collapsed_files"] == ["Cargo.lock"]
+    assert res["raw_diff_bytes"] > res["diff_bytes"] > 0
+    assert "pkg = 'v1'" not in (Path(res["run_dir"]) / "diff-1.patch").read_text()
+    assert "x = 2" in (Path(res["run_dir"]) / "delta-1.patch").read_text()
+
+
+def test_review_claude_stream_json_and_single_json_fallback(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'rev-s1'}))\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': ["
+        "{'type': 'tool_use', 'id': 't1', 'name': 'Read', 'input': {'file_path': 'diff-0.patch', 'offset': 1, 'limit': 50}}"
+        "]}}))\n"
+        f"print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, "
+        f"'result': {APPROVE!r}, 'total_cost_usd': 0.42, "
+        "'usage': {'input_tokens': 120, 'output_tokens': 30}}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "rev-claude-stream"
+    run_dir.mkdir(parents=True)
+
+    out = dl.review_claude("prompt", run_dir, "review-1")
+    assert "VERDICT: APPROVE" in out
+    argv = args_file.read_text().splitlines()
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in argv
+    assert dl.RUN["review_cost_usd"] == pytest.approx(0.42)
+    assert dl.RUN["review_tokens"]["input"] == 120
+
+    # Fallback на legacy одиночный JSON без tool-событий
+    behavior_legacy = (
+        f"print(json.dumps({{'result': {APPROVE!r}, 'total_cost_usd': 0.15, "
+        "'usage': {'input_tokens': 40, 'output_tokens': 10}}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, behavior_legacy))
+    out2 = dl.review_claude("prompt", run_dir, "review-legacy")
+    assert "VERDICT: APPROVE" in out2
+    patch_p = run_dir / "diff-0.patch"
+    patch_p.write_text("line\n" * 10)
+    assert dl.compute_read_coverage(run_dir / "review-legacy.raw.json", patch_p, "claude") is None
+
+
+def test_compute_read_coverage_all_three_transports_and_context_filter(dl, repo, tmp_path):
+    run_dir = dl.RUNS / "cov-unit"
+    run_dir.mkdir(parents=True)
+    patch_p = run_dir / "diff-0.patch"
+    patch_p.write_text("x\n" * 1000)
+    (run_dir / "impl.md").write_text("report\n")
+    ext_dir = tmp_path.parent / f"{tmp_path.name}-ext"
+    ext_dir.mkdir(exist_ok=True)
+    ext_skill = ext_dir / "SKILL.md"
+    ext_skill.write_text("skill\n")
+    ctx_files = []
+    for i in range(4):
+        f = repo / f"ctx_{i}.py"
+        f.write_text("pass\n")
+        ctx_files.append(f)
+
+    # 1. claude: Read 900/1000 + 4 файла в ROOT + внешний SKILL.md + impl.md в out_dir
+    claude_raw = run_dir / "c.raw.json"
+    claude_events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": str(patch_p), "offset": 1, "limit": 900}},
+            {"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": str(ext_skill)}},
+            {"type": "tool_use", "id": "r3", "name": "Read", "input": {"file_path": str(run_dir / "impl.md")}},
+            *[{"type": "tool_use", "id": f"c{i}", "name": "Read", "input": {"file_path": str(f)}} for i, f in enumerate(ctx_files)],
+        ]}},
+    ]
+    claude_raw.write_text("\n".join(json.dumps(e) for e in claude_events) + "\n")
+    assert dl.compute_read_coverage(claude_raw, patch_p, "claude") == {
+        "patch_lines": 1000, "read_lines": 900, "ratio": 0.9, "git_diff_calls": 0, "context_reads": 4,
+    }
+
+    # 2. opencode: read 1..500 + 400..1000 (перекрытие) + bash git diff
+    oc_raw = run_dir / "o.jsonl"
+    oc_events = [
+        {"part": {"id": "p1", "type": "tool", "tool": "read", "state": {"input": {"filePath": str(patch_p), "offset": 1, "limit": 500}}}},
+        {"part": {"id": "p2", "type": "tool", "tool": "read", "state": {"input": {"filePath": str(patch_p), "offset": 400, "limit": 700}}}},
+        {"part": {"id": "p3", "type": "tool", "tool": "bash", "state": {"input": {"command": "git diff HEAD"}}}},
+        {"part": {"id": "p4", "type": "tool", "tool": "read", "state": {"input": {"filePath": "ctx_0.py"}}}},
+    ]
+    oc_raw.write_text("\n".join(json.dumps(e) for e in oc_events) + "\n")
+    assert dl.compute_read_coverage(oc_raw, patch_p, "opencode") == {
+        "patch_lines": 1000, "read_lines": 1000, "ratio": 1.0, "git_diff_calls": 1, "context_reads": 1,
+    }
+
+    # 3. agy: read_file без EndLine (дефолтное окно 800 строк) + дубликат step_index + реальный git diff
+    agy_raw = run_dir / "a.raw.json"
+    agy_events = [
+        {"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "tool_name": "read_file",
+                                                 "tool_info": {"parameters": {"Path": str(patch_p)}}}},
+        {"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "tool_name": "read_file",
+                                                 "tool_info": {"parameters": {"Path": str(patch_p)}}}},
+        {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "tool_name": "run_command",
+                                                 "tool_info": {"parameters": {"CommandLine": "git diff HEAD"}}}},
+        {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "tool_name": "run_command",
+                                                 "tool_info": {"parameters": {"CommandLine": "git diff HEAD"}}}},
+    ]
+    agy_raw.write_text("\n".join(json.dumps(e) for e in agy_events) + "\n")
+    assert dl.compute_read_coverage(agy_raw, patch_p, "agy") == {
+        "patch_lines": 1000, "read_lines": 800, "ratio": 0.8, "git_diff_calls": 1, "context_reads": 0,
+    }
+
+    # 4. Отсутствующий лог или пустой патч -> None
+    assert dl.compute_read_coverage(run_dir / "missing.raw.json", patch_p, "agy") is None
+    empty_patch = run_dir / "empty.patch"
+    empty_patch.write_text("")
+    assert dl.compute_read_coverage(agy_raw, empty_patch, "agy") is None
+
+
+def test_pipeline_read_coverage_dual_retry_and_after(dl, repo, monkeypatch, capsys):
+    # 1. Одиночный ревьюер с review-1-retry.raw.json (приоритет над review-1.raw.json), warning в stderr без OPEN
+    def fake_turn_single(prompt, od, tag, model, session=None, title=None, unlock=None):
+        (repo / "big.txt").write_text("\n".join(f"line {i}" for i in range(100)) + "\n")
+        return "s1", "done"
+
+    def fake_rev_retry(prompt, od, tag):
+        patch_p = od / "diff-0.patch"
+        # Основной лог: 100% прочитано; retry-лог: только 50 строк -> берётся retry!
+        (od / f"{tag}.raw.json").write_text(json.dumps(
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": str(patch_p), "offset": 1, "limit": 200}},
+            ]}}
+        ) + "\n")
+        (od / f"{tag}-retry.raw.json").write_text(json.dumps(
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "2", "name": "Read", "input": {"file_path": str(patch_p), "offset": 1, "limit": 50}},
+            ]}}
+        ) + "\n")
+        return APPROVE
+
+    orig_claude = dl.claude
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "claude")
+    monkeypatch.setattr(dl, "turn", fake_turn_single)
+    monkeypatch.setattr(dl, "claude", fake_rev_retry)
+    capsys.readouterr()
+    assert dl.run(ns(rounds=0)) == dl.EXIT_PASS
+    err1 = capsys.readouterr().err
+    res1 = result_of(dl)
+    assert res1["verdicts"][0]["read_coverage"]["read_lines"] == 50
+    assert res1["verdicts"][0]["read_coverage"]["ratio"] < 0.95
+    assert "предупреждение" in err1 and "diff-0.patch" in err1
+
+    # 2. Dual: сторона A 50% (git_diff=0, 1 ctx), сторона B 0% (git_diff=2, 3 ctx) -> warning для A, агрегация A + max(ctx)=3
+    for i in range(3):
+        (repo / f"c{i}.txt").write_text("c\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "commit big")
+    base = sh(repo, "git", "rev-parse", "HEAD~1").strip()
+
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
+    monkeypatch.setattr(dl, "REVIEW_MODELS", ["claude:m1", "agy:m2"])
+
+    def fake_dual_side(transport, model, prompt, od, tag, guards=True, sink=None):
+        patch_p = od / ("delta-0.patch" if (od / "delta-0.patch").is_file() else "diff-0.patch")
+        total = len(patch_p.read_text().splitlines())
+        if tag.endswith("-a"):
+            (od / f"{tag}.raw.json").write_text(json.dumps(
+                {"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "a1", "name": "Read", "input": {"file_path": str(patch_p), "offset": 1, "limit": total // 2}},
+                    {"type": "tool_use", "id": "a2", "name": "Read", "input": {"file_path": str(repo / "c0.txt")}},
+                ]}}
+            ) + "\n")
+        else:
+            (od / f"{tag}.raw.json").write_text("\n".join(json.dumps(e) for e in [
+                {"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "tool_name": "run_command",
+                                                         "tool_info": {"parameters": {"CommandLine": "git diff"}}}},
+                {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "tool_name": "run_command",
+                                                         "tool_info": {"parameters": {"CommandLine": "git diff HEAD~1"}}}},
+                *[{"event": "step_update", "step_update": {"step_index": 10 + i, "step_type": "tool", "tool_name": "read_file",
+                                                          "tool_info": {"parameters": {"Path": str(repo / f"c{i}.txt")}}}}
+                  for i in range(3)],
+            ]) + "\n")
+        return APPROVE
+
+    monkeypatch.setattr(dl, "claude", orig_claude)  # реальный claude -> review_dual
+    monkeypatch.setattr(dl, "run_reviewer_side", fake_dual_side)
+    capsys.readouterr()
+    assert dl.run(ns(review_only=True, base=base)) == dl.EXIT_PASS
+    err2 = capsys.readouterr().err
+    res2 = result_of(dl)
+    assert "сторона A" in err2 and "сторона B" not in err2
+    assert res2["review_sides"][0]["read_coverage"]["git_diff_calls"] == 0
+    assert res2["review_sides"][1]["read_coverage"]["git_diff_calls"] == 2
+    agg = res2["verdicts"][0]["read_coverage"]
+    assert agg["git_diff_calls"] == 0 and agg["ratio"] == res2["review_sides"][0]["read_coverage"]["ratio"]
+    assert agg["context_reads"] == 3
+
+    # 3. --review-only --after считает read_coverage по delta-0.patch (не по diff-0.patch)
+    (repo / "after_fix.txt").write_text("\n".join(f"fix {i}" for i in range(20)) + "\n")
+    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "commit", "-qm", "after fix")
+    capsys.readouterr()
+    assert dl.run(ns(review_only=True, base=base, after=res2["run_dir"])) == dl.EXIT_PASS
+    err3 = capsys.readouterr().err
+    res3 = result_of(dl)
+    delta_lines = len((Path(res3["run_dir"]) / "delta-0.patch").read_text().splitlines())
+    assert res3["verdicts"][0]["read_coverage"]["patch_lines"] == delta_lines
+    assert "delta-0.patch" in err3
+
+
+def test_read_coverage_excludes_errors_caps_agy_endline_and_legacy_type_result(dl, repo):
+    run_dir = dl.RUNS / "cov-errors"
+    run_dir.mkdir(parents=True)
+    patch_p = run_dir / "diff-0.patch"
+    patch_p.write_text("x\n" * 1000)
+
+    # 1. Real legacy claude --output-format json has "type": "result" -> returns None
+    legacy_raw = run_dir / "legacy.raw.json"
+    legacy_raw.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": APPROVE}) + "\n")
+    assert dl.compute_read_coverage(legacy_raw, patch_p, "claude") is None
+
+    # 2. claude: failed tool_result (is_error=True), NUL byte path, unhashable id, git diff --stat / echo "git diff"
+    c_raw = run_dir / "c_err.raw.json"
+    c_events = [
+        {"type": "system", "subtype": "init"},
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "bad1", "name": "Read", "input": {"file_path": str(patch_p), "offset": 1, "limit": 1000}},
+            {"type": "tool_use", "id": {"unhashable": 1}, "name": "Read", "input": {"file_path": "bad\x00path"}},
+            {"type": "tool_use", "id": "cmd1", "name": "Bash", "input": {"command": "git diff --stat"}},
+            {"type": "tool_use", "id": "cmd2", "name": "Bash", "input": {"command": 'echo "git diff"'}},
+        ]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "bad1", "is_error": True, "content": "too large"},
+        ]}},
+    ]
+    c_raw.write_text("\n".join(json.dumps(e) for e in c_events) + "\n")
+    assert dl.compute_read_coverage(c_raw, patch_p, "claude") == {
+        "patch_lines": 1000, "read_lines": 0, "ratio": 0.0, "git_diff_calls": 0, "context_reads": 0,
+    }
+
+    # 3. opencode: pending -> error update on same part.id must exclude the read
+    o_raw = run_dir / "o_err.jsonl"
+    o_events = [
+        {"part": {"id": "p1", "type": "tool", "tool": "read", "state": {"status": "pending", "input": {"filePath": str(patch_p)}}}},
+        {"part": {"id": "p1", "type": "tool", "tool": "read", "state": {"status": "error", "input": {"filePath": str(patch_p)}}}},
+    ]
+    o_raw.write_text("\n".join(json.dumps(e) for e in o_events) + "\n")
+    assert dl.compute_read_coverage(o_raw, patch_p, "opencode") == {
+        "patch_lines": 1000, "read_lines": 0, "ratio": 0.0, "git_diff_calls": 0, "context_reads": 0,
+    }
+
+    # 4. agy: running -> error / denied_actions excluded; EndLine capped at start + 799
+    a_raw = run_dir / "a_err.raw.json"
+    a_events = [
+        {"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "running",
+                                                 "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 1, "EndLine": 500}}}},
+        {"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "error",
+                                                 "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 1, "EndLine": 500}}}},
+        {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "state": "completed",
+                                                 "denied_actions": ["read_file"],
+                                                 "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 501, "EndLine": 1000}}}},
+        {"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool", "state": "completed",
+                                                 "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 1, "EndLine": 10000}}}},
+    ]
+    a_raw.write_text("\n".join(json.dumps(e) for e in a_events) + "\n")
+    assert dl.compute_read_coverage(a_raw, patch_p, "agy") == {
+        "patch_lines": 1000, "read_lines": 800, "ratio": 0.8, "git_diff_calls": 0, "context_reads": 0,
+    }
+
+
+def test_review_claude_rejects_non_result_single_json_and_nonzero_rc(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    run_dir = dl.RUNS / "rev-claude-edge"
+    run_dir.mkdir(parents=True)
+
+    # 1. Одиночный JSON с type != result -> INFRA ("нет события result")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    beh_non_res = "print(json.dumps({'type': 'assistant', 'message': {'content': []}}))\n"
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, beh_non_res))
+    with pytest.raises(dl.Stop) as e1:
+        dl.review_claude("prompt", run_dir, "review-non-res")
+    assert e1.value.code == dl.EXIT_INFRA and "нет события result" in e1.value.reason
+
+    # 2. Ненулевой rc при формально не-ошибочном result -> INFRA
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    beh_rc = (
+        f"print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'result': {APPROVE!r}}}))\n"
+        "sys.exit(1)\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, beh_rc))
+    with pytest.raises(dl.Stop) as e2:
+        dl.review_claude("prompt", run_dir, "review-rc1")
+    assert e2.value.code == dl.EXIT_INFRA and "кодом 1" in e2.value.reason
+
+    # 3. Посторонний dict {} без "type" после настоящего result не перезаписывает result
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    beh_stray = (
+        "print(json.dumps({'type': 'system', 'subtype': 'init'}))\n"
+        f"print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'result': {APPROVE!r}}}))\n"
+        "print(json.dumps({'extra': 'no-type'}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, beh_stray))
+    assert "VERDICT: APPROVE" in dl.review_claude("prompt", run_dir, "review-stray")
+
+    # 4. Битая не-JSON строка в потоке -> fail-closed EXIT_INFRA
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    beh_bad = (
+        "print(json.dumps({'type': 'system', 'subtype': 'init'}))\n"
+        "print('not-json-garbage')\n"
+        f"print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'result': {APPROVE!r}}}))\n"
+    )
+    fake_claude_bin(tmp_path, monkeypatch, claude_stream_script(args_file, stdin_file, beh_bad))
+    with pytest.raises(dl.Stop) as e3:
+        dl.review_claude("prompt", run_dir, "review-bad-line")
+    assert e3.value.code == dl.EXIT_INFRA and "not-json-garbage" in e3.value.reason
