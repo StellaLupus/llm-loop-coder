@@ -89,6 +89,7 @@ forbidden_extra = ["openspec/specs/*"]
 | Ключ | По умолчанию | Описание |
 |---|---|---|
 | `forbidden`, `forbidden_extra` | манифесты, lock-файлы, Makefile, Dockerfile, CI, `migrations/*` | Пути, которые нельзя менять без `--unlock` |
+| `forbidden_ignore` | `["**/vendor/**", "**/third_party/**"]` | Исключения из `anywhere`-матчинга `forbidden` (шаблоны без `/` вроде `Dockerfile`/`Makefile`) на всех трёх транспортах и в `check_scope()`; путевые правила (`/` в шаблоне) и `protected` сохраняются |
 | `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml` | Пути под контролем SHA-256 до/после хода; отслеживаемые шаблоны (`.env.example`, `*.sample` и др.) не защищаются |
 | `executor_deny` | `execute`, `opencode_worktree_*`, `opencode_session_*` | Инструменты `opencode`, запрещённые исполнителю |
 | `executor_mcp_allow` | `[]` | Строгий белый список MCP-серверов исполнителя для всех трёх клиентов (по умолчанию запрещены все) |
