@@ -812,10 +812,13 @@ def executor_agy_settings(out_dir, unlock=()):
       БЕЗ `command(*)` в `allow` (иначе в agy 1.6.1 `command(*)` обходит `--sandbox`);
     - при `AGY_SANDBOX=False`: `agentMode: ""`, `enableTerminalSandbox: False`, `toolPermission: "request-review"`,
       с `command(*)` в `allow` (явно перекрывает глобальный `enableTerminalSandbox: true`);
-    плюс чтение out_dir и глобальных skills, точечные запреты git commit/push/tag/config/-c/--config-env и gh,
-    сеть, строгий MCP-deny и запрет записи в locked_write_paths."""
+    плюс запись в `ROOT` (`write_file(ROOT)` — иначе в headless-режиме при `agentMode: ""` agy отклоняет
+    `edit_file`/`write_file` как требующие подтверждения; запреты `locked_write_paths` в `deny` имеют приоритет
+    по `Deny > Ask > Allow`), чтение out_dir и глобальных skills, точечные запреты
+    git commit/push/tag/config/-c/--config-env и gh, сеть, строгий MCP-deny и запрет записи в locked_write_paths."""
     allow = [
         *([] if AGY_SANDBOX else ["command(*)"]),
+        f"write_file({ROOT})",
         f"read_file({out_dir})",
         *(f"read_file({d})" for d in global_skill_dirs()),
         *(f"mcp({s}/*)" for s in sorted(EXECUTOR_MCP_ALLOW)),

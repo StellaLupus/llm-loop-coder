@@ -79,7 +79,7 @@ description: Отправить одну задачу исполнителю (Op
   блокируются `git -c` и `git --config-env`:
   - `opencode`: `opencode run --standalone` с запретом `execute` (Code Mode); `shared_service = true`
     возвращает общий сервис opencode без запретов.
-  - `agy`: запускается без `--dangerously-skip-permissions` (`permissions.deny` + чтение `out_dir` и
+  - `agy`: запускается без `--dangerously-skip-permissions` (`permissions.deny`, `write_file(<ROOT>)` и чтение `out_dir` и
     глобальных skills); при `agy_sandbox = true` задаются `--sandbox`, `"agentMode": ""`, `"enableTerminalSandbox": true`,
     `"toolPermission": "proceed-in-sandbox"` без `"command(*)"` (в `agy 1.5.5+/1.6+` на хостах без Linux namespaces
     `proceed-in-sandbox` откатывается на `request-review` — тогда разово `LLM_LOOP_AGY_SANDBOX=0`); при
