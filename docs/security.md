@@ -94,14 +94,15 @@ flowchart LR
 |---|---|
 | **`claude`** | `--setting-sources user --strict-mcp-config`, только `Read/Grep/Glob/Skill` и `git diff/log/show/status` |
 | **`opencode`** | `--standalone` с deny-конфигом: правки, MCP, `execute`, `question`, `subagent` и сеть закрыты; shell — только `git diff/log/show/status` |
-| **`agy`** | `--input-format stream-json --sandbox` с read-only `--settings` (`Deny > Ask > Allow`) и `allowNonWorkspaceAccess` для diff из журнала |
+| **`agy`** | `--input-format stream-json --sandbox` с read-only `--settings` (`Deny > Ask > Allow`), `read_file(*)`, `git diff/log/show/status/grep`, `rg`, `grep`, `ls` (у `agy` нет встроенного Grep/Glob) и `allowNonWorkspaceAccess` для diff из журнала |
 
 Вокруг **всех** транспортов (включая `claude -p` и `dual`) дополнительно сверяются `HEAD` и хеши защищённых путей (`check_guards`).
 
-**Read-only обёртка `git` в окружении ревьюера:**
-- Модель ограничена `diff/log/show/status`; служебные read-only вызовы клиентов (`rev-parse`, `rev-list`, `remote get-url`, `worktree list`, `branch --show-current`, `ls-files`, `cat-file`, `for-each-ref`, `show-ref`) пропускаются для распознавания git-проекта.
-- Запрещены `--output`, `--ext-diff`, `--textconv`, `--no-index`, `--config`, `--exec-path`, `--git-dir=`, `--show-signature`; для `diff/log/show` принудительно добавляются `--no-ext-diff --no-textconv --no-pager`, отключаются `core.fsmonitor`, `log.showSignature` и `gpg.*.program`.
-- На границе разрешений клиента запрещены редиректы, пайпы, списки команд, подстановки и переводы строк (`>`, `<`, `|`, `;`, `&`, `` ` ``, `$`, `\n`, `\r`), а из окружения вычищаются `GIT_CONFIG_*` и `GIT_EXTERNAL_DIFF` — защита от prompt-injected записи файлов, запуска внешних хелперов и чтения вне репозитория.
+**Read-only обёртки `git` и `rg` в окружении ревьюера:**
+- Модель ограничена `git diff/log/show/status/grep` (плюс `rg`/`grep`/`ls` у `agy`); служебные read-only вызовы клиентов (`rev-parse`, `rev-list`, `remote get-url`, `worktree list`, `branch --show-current`, `ls-files`, `cat-file`, `for-each-ref`, `show-ref`) пропускаются для распознавания git-проекта.
+- В `git` запрещены `--output`, `--ext-diff`, `--textconv`, `--no-index`, `--config`, `--exec-path`, `--git-dir=`, `--show-signature` и `-O`/`--open-files-in-pager`; для `diff/log/show` принудительно добавляются `--no-ext-diff --no-textconv --no-pager` (для `grep` — `--no-textconv`), отключаются `core.fsmonitor`, `log.showSignature` и `gpg.*.program`.
+- В `rg` запрещены `--pre`, `--pre-glob`, `--hostname-bin` и `-z`/`--search-zip` (на уровне обёртки и `permissions.deny` у `agy`), снимается `RIPGREP_CONFIG_PATH` и принудительно передаются `--no-config --no-pre --no-search-zip`.
+- На границе разрешений клиента запрещены редиректы, пайпы, списки команд, подстановки и переводы строк (`>`, `<`, `|`, `;`, `&`, `` ` ``, `$`, `\n`, `\r`; у `agy` символ `|` разрешён только внутри сбалансированных кавычек ради альтернации в `rg`/`grep`, а любые незакавыченные `|`, побеги из кавычек и остальные метасимволы по-прежнему заблокированы), а из окружения вычищаются `GIT_CONFIG_*` и `GIT_EXTERNAL_DIFF` — защита от prompt-injected записи файлов, запуска внешних хелперов и чтения вне репозитория.
 
 ---
 

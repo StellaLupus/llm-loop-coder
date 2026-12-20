@@ -3412,6 +3412,11 @@ def test_reviewer_git_guard_rejects_write_and_external_diff(dl, tmp_path):
         ["worktree", "add", str(tmp_path / "wt")],
         ["branch", "new-branch"],
         ["commit", "-m", "x"],
+        ["grep", "-O", "sh", "a"],
+        ["grep", "-nOsh", "a"],
+        ["grep", "--open-files-in-pager=sh", "a"],
+        ["grep", "--no-index", "a", "/etc/passwd"],
+        ["grep", "--textconv", "a"],
     ]
     for args in bad:
         p = subprocess.run([str(git), *args], cwd=dl.ROOT, capture_output=True, text=True)
@@ -3426,6 +3431,7 @@ def test_reviewer_git_guard_rejects_write_and_external_diff(dl, tmp_path):
         ["worktree", "list", "--porcelain"],
         ["branch", "--show-current"],
         ["diff", "HEAD"],
+        ["grep", "-n", "."],
         ["--no-optional-locks", "status", "--short"],
     ]
     for args in allowed:
@@ -3471,6 +3477,43 @@ def test_reviewer_env_puts_git_guard_first(dl):
     assert dl.child_env()["PATH"] == os.environ["PATH"]  # исполнитель не получает обёртку
 
 
+def test_reviewer_rg_guard_rejects_exec_flags_and_config(dl, repo, tmp_path):
+    guard = dl.git_guard_dir()
+    rg = guard / "rg"
+    if not rg.exists():
+        pytest.skip("rg не установлен в окружении")
+    marker = tmp_path / "rg-pwned"
+    helper = tmp_path / "pre.sh"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\ncat \"$1\"\n")
+    helper.chmod(0o755)
+    (repo / "sample.txt").write_text("HaBridgeInbound\nTtsDspConfig\n")
+    bad = [
+        ["--pre", str(helper), "HaBridgeInbound", str(repo)],
+        [f"--pre={helper}", "HaBridgeInbound", str(repo)],
+        ["--pre-glob=*.txt", "HaBridgeInbound", str(repo)],
+        [f"--hostname-bin={helper}", "--hyperlink-format=default", "HaBridgeInbound", str(repo)],
+        ["--search-zip", "HaBridgeInbound", str(repo)],
+        ["-z", "HaBridgeInbound", str(repo)],
+        ["-nz", "HaBridgeInbound", str(repo)],
+    ]
+    for args in bad:
+        p = subprocess.run([str(rg), *args], cwd=repo, capture_output=True, text=True)
+        assert p.returncode != 0, args
+        assert not marker.exists(), args
+    rc_file = tmp_path / "evil.rc"
+    rc_file.write_text(f"--pre={helper}\n")
+    env = {**os.environ, "RIPGREP_CONFIG_PATH": str(rc_file)}
+    p = subprocess.run([str(rg), "-n", "HaBridgeInbound|TtsDspConfig", "sample.txt"],
+                       cwd=repo, capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stderr
+    assert "HaBridgeInbound" in p.stdout and "TtsDspConfig" in p.stdout
+    assert not marker.exists()  # RIPGREP_CONFIG_PATH снят и передан --no-config
+    # Значение после -e не путается с флагом -z
+    (repo / "dash.txt").write_text("-z\n")
+    p2 = subprocess.run([str(rg), "-n", "-e", "-z", "dash.txt"], cwd=repo, capture_output=True, text=True)
+    assert p2.returncode == 0 and "-z" in p2.stdout
+
+
 def test_reviewer_permissions_deny_shell_composition(dl):
     bash = dl.reviewer_config()["permission"]["bash"]
     for pattern in dl.SHELL_METACHAR_PATTERNS:
@@ -3488,11 +3531,42 @@ def test_reviewer_permissions_deny_shell_composition(dl):
     # agy по умолчанию не regex: шаблон должен быть объявлен через `regex:` и проверяться как RE2.
     rule = next(r for r in agy_deny if r.startswith("command(regex:"))
     pattern = rule[len("command(regex:"):-1]
-    for command in (redirect, "git show HEAD:payload\nrm -rf /", "git show x; git show y > z",
-                    "git show HEAD:payload\r\ngit status"):
+    assert "(?!" not in pattern and "(?=" not in pattern and "(?<" not in pattern
+    for command in (
+        redirect,
+        "git show HEAD:payload\nrm -rf /",
+        "git show x; git show y > z",
+        "git show HEAD:payload\r\ngit status",
+        'rg -n "foo|bar" | cat',
+        'rg -n "foo|bar" || id',
+        'rg -n "foo\\\\"|id',
+        "rg -n 'foo\\'|id",
+        'rg -n \\"foo|id',
+        "rg -n \\'foo|id",
+        'rg -n "unclosed|bar',
+        "rg -n 'unclosed|bar",
+        'rg -n "foo$(id)|bar"',
+        'rg -n "foo`id`|bar"',
+    ):
         assert re.search(pattern, command), command
-    for allowed in ("git show HEAD:file", "git log --oneline -1", "git diff --stat"):
+        assert re.fullmatch(pattern, command), command
+    for allowed in (
+        "git show HEAD:file",
+        "git log --oneline -1",
+        "git diff --stat",
+        'rg -n "HaBridgeInbound|TtsDspConfig|Config \\{|invalid_request|announce_done" services/voice/voice-core',
+        "rg -n 'foo|bar' src/",
+        'git grep -n -E "foo|bar" -- src/',
+        "ls -la services/voice",
+    ):
         assert not re.search(pattern, allowed), allowed
+        assert not re.fullmatch(pattern, allowed), allowed
+    rg_rule = f"command(regex:{dl.AGY_RG_DENY_RE})"
+    assert rg_rule in agy_deny
+    assert "(?!" not in dl.AGY_RG_DENY_RE and "(?=" not in dl.AGY_RG_DENY_RE and "(?<" not in dl.AGY_RG_DENY_RE
+    for bad_rg in ("rg --pre sh foo", "rg -n --pre=sh foo", "rg --hostname-bin=sh foo", "rg --search-zip foo"):
+        assert re.fullmatch(dl.AGY_RG_DENY_RE, bad_rg), bad_rg
+    assert not re.fullmatch(dl.AGY_RG_DENY_RE, 'rg -n "HaBridgeInbound|TtsDspConfig" src/')
 
 
 def test_review_agy_success_settings_stdin_and_usage(dl, repo, tmp_path, monkeypatch):
@@ -3519,8 +3593,12 @@ def test_review_agy_success_settings_stdin_and_usage(dl, repo, tmp_path, monkeyp
     assert "write_file(*)" in settings["permissions"]["deny"]
     assert "unsandboxed(*)" not in settings["permissions"]["deny"]
     assert "read_file(*)" in settings["permissions"]["allow"]
-    assert "command(git diff)" in settings["permissions"]["allow"]
+    for cmd_rule in ("command(git diff)", "command(git log)", "command(git show)",
+                     "command(git status)", "command(git grep)", "command(rg)",
+                     "command(grep)", "command(ls)"):
+        assert cmd_rule in settings["permissions"]["allow"], cmd_rule
     assert any(r.startswith("command(regex:") for r in settings["permissions"]["deny"])
+    assert f"command(regex:{dl.AGY_RG_DENY_RE})" in settings["permissions"]["deny"]
     message = json.loads(prompt_file.read_text().split("\n---\n")[0])
     assert message["event"] == "user" and message["message"]["content"].startswith("промпт")
     assert (run_dir / "review-1.raw.json").exists()
