@@ -5554,11 +5554,13 @@ def test_agy_continue_restores_impl_agy_usage_delta_fast_and_ordinary(dl, repo, 
 
 
 def test_summary_md_formats_session_by_impl_transport(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "gemini-helium-xhigh")
     cases = [
         ("opencode", "ses_oc_9", "opencode сессия: ses_oc_9 (открыть: opencode -s ses_oc_9)"),
         ("agy", "conv_agy_9", "agy сессия: conv_agy_9 (открыть: agy --conversation conv_agy_9)"),
         ("claude", "cses_cl_9", "claude сессия: cses_cl_9 (открыть: claude --resume cses_cl_9)"),
-        (None, None, "opencode сессия: -"),
+        (None, None, "ревьюер: agy:gemini-helium-xhigh"),
     ]
     for idx, (transport, sid, expected_line) in enumerate(cases):
         dl.RUN.clear()
@@ -5567,6 +5569,8 @@ def test_summary_md_formats_session_by_impl_transport(dl, repo, monkeypatch):
         dl.RUN["session"] = sid
         if transport is None:
             dl.RUN["review_only"] = True
+        dl.RUN["reviewer"] = "agy:gemini-helium-xhigh"
+        dl.RUN["review_transport"] = "agy"
         run_dir = dl.RUNS / f"sum-{idx}"
         run_dir.mkdir(parents=True)
         dl.finish(run_dir, "t", dl.EXIT_PASS, "ok")
@@ -5574,8 +5578,22 @@ def test_summary_md_formats_session_by_impl_transport(dl, repo, monkeypatch):
         res = json.loads((run_dir / "result.json").read_text())
         assert res["impl_transport"] == transport
         assert expected_line in summary
+        assert "ревьюер: agy:gemini-helium-xhigh" in summary
+        if transport is None:
+            assert "opencode сессия: -" not in summary
         if sid is None:
             assert "(открыть:" not in summary
+
+    # Доревьюшный останов --review-only (impl_transport=None, reviewer=None): без opencode сессия и без ревьюер:
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    dl.RUN["review_only"] = True
+    pre_dir = dl.RUNS / "sum-pre-review-only"
+    pre_dir.mkdir(parents=True)
+    dl.finish(pre_dir, "t", dl.EXIT_OPEN, "пустой diff")
+    pre_summary = (pre_dir / "summary.md").read_text()
+    assert "opencode сессия: -" not in pre_summary
+    assert "ревьюер:" not in pre_summary
 
 
 def test_green_checks_lazy_handoff_skips_when_green_or_active_session(dl, repo, monkeypatch):
@@ -7245,3 +7263,465 @@ def test_review_claude_rejects_non_result_single_json_and_nonzero_rc(dl, repo, t
     with pytest.raises(dl.Stop) as e3:
         dl.review_claude("prompt", run_dir, "review-bad-line")
     assert e3.value.code == dl.EXIT_INFRA and "not-json-garbage" in e3.value.reason
+
+
+def test_review_transport_gate_single_model_over_dual_and_ledger_fields(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
+    monkeypatch.setattr(dl, "REVIEW_MODELS", ["claude:claude-opus-5-5-high", "agy:gemini-helium-xhigh"])
+    monkeypatch.setattr(dl, "GATE_REVIEW_MODELS", ["claude:claude-opus-5-5-high"])
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    monkeypatch.setattr(dl, "run_reviewer_side", lambda transport, model, prompt, out_dir, tag: APPROVE)
+    monkeypatch.setattr(
+        dl, "compute_read_coverage",
+        lambda *a, **kw: {"ratio": 0.75, "context_reads": 4, "git_diff_calls": 1, "changed_read": 3, "changed_total": 4},
+    )
+    (repo / "a.txt").write_text("changed\n")
+    dl.git("add", "a.txt")
+    dl.git("commit", "-m", "feat")
+    base = dl.git("rev-parse", "HEAD~1").strip()
+
+    assert dl.run(ns(task="gate single over dual", review_only=True, base=base)) == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["reviewer"] == "claude:claude-opus-5-5-high"
+    assert res["review_transport"] == "claude"
+    assert res["read_coverage"] == {"ratio": 0.75, "context_reads": 4, "git_diff_calls": 1}
+
+    ledger_rows = [json.loads(line) for line in (dl.RUNS / "ledger.jsonl").read_text().splitlines() if line.strip()]
+    row = ledger_rows[-1]
+    assert row["reviewer"] == "claude:claude-opus-5-5-high"
+    assert row["review_transport"] == "claude"
+    assert row["read_coverage"] == {"ratio": 0.75, "context_reads": 4, "git_diff_calls": 1}
+    assert row["short_circuit"] is None
+    assert "raw_diff_bytes" in row and "collapsed_files" in row
+
+    summary = (Path(res["run_dir"]) / "summary.md").read_text()
+    assert "ревьюер: claude:claude-opus-5-5-high" in summary
+    assert "opencode сессия: -" not in summary
+
+
+def test_review_transport_pre_review_stop_keeps_null_in_result_and_ledger(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "REVIEW_MODEL", "gemini-helium-xhigh")
+    monkeypatch.setattr(dl, "CHECK_CMD", "false")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 0)
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        (repo / "a.txt").write_text("changed\n")
+        return "ses_pre", "сделал правки"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+
+    assert dl.run(ns(task="pre-review stop", rounds=1)) == dl.EXIT_OPEN
+    res = result_of(dl)
+    assert res["reviewer"] is None
+    assert res["review_transport"] is None
+    assert res["read_coverage"] is None
+
+    ledger_rows = [json.loads(line) for line in (dl.RUNS / "ledger.jsonl").read_text().splitlines() if line.strip()]
+    row = ledger_rows[-1]
+    assert row["reviewer"] is None
+    assert row["review_transport"] is None
+    assert row["read_coverage"] is None
+
+    summary = (Path(res["run_dir"]) / "summary.md").read_text()
+    assert "opencode сессия: ses_pre" in summary
+    assert "ревьюер:" not in summary
+
+
+def test_stats_mixed_ledger_reviewers_short_circuit_and_read_coverage(dl, repo, capsys):
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    rows = [
+        # Старая строка без новых полей
+        {"ts": "2026-11-01T10:00:00", "status": "PASS", "reason": "ok", "cost_usd": 0.1},
+        # Доревьюшный останов с reviewer=None и short_circuit="clarify"
+        {"ts": "2026-12-01T10:00:00", "status": "OPEN", "reason": "нужно решение", "cost_usd": 0.0,
+         "reviewer": None, "review_transport": None, "short_circuit": "clarify", "read_coverage": None},
+        # Доревьюшный останов flake_check
+        {"ts": "2026-12-01T11:00:00", "status": "OPEN", "reason": "флейк", "cost_usd": 0.0,
+         "reviewer": None, "review_transport": None, "short_circuit": "flake_check", "read_coverage": None},
+        # Запуски с ревью и read_coverage
+        {"ts": "2026-12-02T10:00:00", "status": "PASS", "reason": "ok", "cost_usd": 0.2,
+         "reviewer": "agy:gemini-helium-xhigh", "review_transport": "agy", "short_circuit": None,
+         "timings": {"total": 120.0, "review": 60.0},
+         "read_coverage": {"ratio": 0.5, "context_reads": 2, "git_diff_calls": 1}},
+        {"ts": "2026-12-02T11:00:00", "status": "OPEN", "reason": "findings", "cost_usd": 0.3,
+         "reviewer": "agy:gemini-helium-xhigh", "review_transport": "agy", "short_circuit": "noop",
+         "timings": {"total": 180.0, "review": 120.0},
+         "read_coverage": {"ratio": 1.0, "context_reads": 6, "git_diff_calls": 0}},
+        {"ts": "2026-12-02T12:00:00", "status": "PASS", "reason": "ok", "cost_usd": 0.4,
+         "reviewer": "claude:claude-opus-5-5-high", "review_transport": "claude",
+         "timings": {"total": 90.0, "review": 30.0},
+         "read_coverage": {"ratio": 0.75, "context_reads": 4, "git_diff_calls": 1}},
+        # timings=None и bool/None в read_coverage не ломают stats и не завышают счётчик covs
+        {"ts": "2026-12-02T13:00:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "reviewer": "agy:gemini-helium-xhigh", "review_transport": "agy",
+         "timings": None, "read_coverage": {"ratio": True, "context_reads": None}},
+    ]
+    (dl.RUNS / "ledger.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    assert dl.stats(ns(since=None)) == 0
+    out = capsys.readouterr().out
+    assert "ревью по моделям" in out
+    assert "agy:gemini-helium-xhigh: запусков 3" in out
+    assert "claude:claude-opus-5-5-high: запусков 1" in out
+    assert "None:" not in out and "null:" not in out
+    assert "short_circuit" in out
+    assert "clarify 1" in out and "flake_check 1" in out and "noop 1" in out
+    assert "покрытие чтения ревьюера (запусков 3):" in out
+    assert "медиана ratio 0.75" in out
+    assert "медиана context_reads 4.0" in out
+
+
+def test_review_prompt_and_validate_prompt_warn_disabled_mcp(dl):
+    for prompt in (dl.REVIEW_PROMPT, dl.VALIDATE_PROMPT):
+        assert "MCP-инструменты и сеть" in prompt
+        assert "context7" in prompt and "deepwiki" in prompt
+
+
+def test_exec_agy_empty_response_reports_denied_write_file_and_tool_error(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "AGY_SANDBOX", False)
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        'print(json.dumps({"event": "init", "conversation_id": "conv_deny_1"}))\n'
+        'print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "step_index": 1, '
+        '"tool_name": "write_file", "state": "ERROR", '
+        '"tool_info": {"error": {"type": "TOOL_ERROR", "message": "denied by policy: write_file"}}}}))\n'
+        'sys.stderr.write("warning: noisy\\n  - detail\\nFix: ignore\\nreal stderr line\\n")\n'
+        'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "", '
+        '"denied_actions": [{"action": "write_file", "display_name": "Edit"}]}}))\n'
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-deny-wf"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc:
+        dl.exec_agy("edit", run_dir, "impl")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert "denied_actions=write_file" in exc.value.reason
+    assert "denied by policy: write_file" in exc.value.reason
+    assert "real stderr line" in exc.value.reason
+    assert "warning:" not in exc.value.reason
+    assert "LLM_LOOP_AGY_SANDBOX=0" not in exc.value.reason
+
+
+def test_exec_agy_empty_response_command_denied_with_sandbox_adds_hint(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "AGY_SANDBOX", True)
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    behavior = (
+        'print(json.dumps({"event": "init", "conversation_id": "conv_deny_2"}))\n'
+        'print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "step_index": 1, '
+        '"tool_name": "run_command", "state": "ERROR", '
+        '"tool_info": {"error": {"type": "TOOL_ERROR", "message": "bwrap failed: no userns"}}}}))\n'
+        'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "", '
+        '"denied_actions": [{"action": "command", "display_name": "Bash"}]}}))\n'
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-deny-cmd"
+    run_dir.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc:
+        dl.exec_agy("run", run_dir, "impl")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert "denied_actions=command" in exc.value.reason
+    assert "bwrap failed: no userns" in exc.value.reason
+    assert "LLM_LOOP_AGY_SANDBOX=0" in exc.value.reason
+
+
+def test_is_full_check_compound_shell_short_commands_and_pytest_selectors(dl, monkeypatch):
+    # Короткие check_cmd не отсекаются по длине
+    for short_cmd in ("pytest", "go test", "make ci"):
+        monkeypatch.setattr(dl, "CHECK_CMD", short_cmd)
+        assert dl.is_full_check(short_cmd)
+
+    # Отрицательные кейсы для pytest с селекторами и путём
+    monkeypatch.setattr(dl, "CHECK_CMD", "pytest")
+    assert not dl.is_full_check("pytest -k test_foo")
+    assert not dl.is_full_check("pytest -m slow")
+    assert not dl.is_full_check("pytest --lf")
+    assert not dl.is_full_check("pytest --ff")
+    assert not dl.is_full_check("pytest tests/test_one.py")
+
+    # Составной shell с set -e / if / then / fi
+    monkeypatch.setattr(
+        dl, "CHECK_CMD",
+        "set -e; if [ -f Cargo.toml ]; then cargo deny check && cargo nextest run --workspace; fi",
+    )
+    assert not dl.is_full_check("set -e")
+    assert not dl.is_full_check("cargo test -p ads-flow")
+    assert dl.is_full_check("cargo deny check")
+    assert dl.is_full_check("cargo nextest run --workspace")
+    assert dl.is_full_check("cargo test --workspace")
+
+    # bash -c с условными ||
+    monkeypatch.setattr(
+        dl, "CHECK_CMD",
+        "bash -c 'set -e; [ ! -f Cargo.toml ] || cargo test; [ ! -d tests ] || pytest tests'",
+    )
+    assert not dl.is_full_check("set -e")
+    assert not dl.is_full_check("cargo test -p ads-flow")
+    assert not dl.is_full_check("pytest tests/test_one.py")
+    assert not dl.is_full_check("pytest -k test_foo")
+    assert dl.is_full_check("cargo test")
+    assert dl.is_full_check("pytest tests")
+    assert dl.is_full_check(".venv/bin/pytest -q -n 8")
+
+    # .venv/bin/pytest -q -n 8 как check_cmd и как команда исполнителя
+    monkeypatch.setattr(dl, "CHECK_CMD", ".venv/bin/pytest -q -n 8")
+    assert dl.is_full_check(".venv/bin/pytest -q -n 8")
+    assert dl.is_full_check("pytest -q -n 8")
+    assert dl.is_full_check("pytest -q > /tmp/out.log")
+    assert dl.is_full_check("python -m pytest -q")
+    assert dl.is_full_check("uv run pytest -q")
+    assert dl.is_full_check("poetry run pytest -q")
+    assert dl.is_full_check("pytest --")
+    assert not dl.is_full_check("pytest -- tests/a.py")
+    assert not dl.is_full_check("pytest -- -foo.py")
+    assert not dl.is_full_check("pytest -k test_foo")
+    assert not dl.is_full_check("pytest -m slow")
+    assert not dl.is_full_check("pytest tests/test_one.py")
+    assert not dl.is_full_check("pytest --version")
+    assert not dl.is_full_check("pytest --collect-only")
+    assert not dl.is_full_check("pytest --co")
+    assert not dl.is_full_check("pytest --help")
+    assert not dl.is_full_check("pytest --ignore tests")
+    assert not dl.is_full_check("pytest --deselect tests/a.py")
+    assert not dl.is_full_check("pytest -q --markers")
+    assert not dl.is_full_check("pytest -q --fixtures")
+
+    # Точечные cargo --workspace отсекаются, а общие флаги и -- --test-threads 4 — нет
+    monkeypatch.setattr(dl, "CHECK_CMD", "cargo test --workspace")
+    assert dl.is_full_check("cargo test --workspace -- --nocapture")
+    assert dl.is_full_check("cargo test --workspace --features foo -j 4 --profile ci")
+    assert dl.is_full_check("cargo test --workspace -- --test-threads 4 --color always")
+    assert not dl.is_full_check("cargo test --workspace my_single_test")
+    assert not dl.is_full_check("cargo nextest run --workspace my_single_test")
+    assert not dl.is_full_check("cargo test --workspace -- my_single_test")
+    assert not dl.is_full_check("cargo test --workspace --no-run")
+    assert not dl.is_full_check("cargo test --workspace --lib")
+    assert not dl.is_full_check("cargo test --workspace -- --ignored")
+    assert not dl.is_full_check("cargo test --workspace -- --list")
+    assert not dl.is_full_check("cargo test --workspace --help")
+    assert not dl.is_full_check("cargo nextest run --workspace -E 'test(foo)'")
+
+    # _unwrap_shell_c и фигурные скобки / exit
+    assert dl._unwrap_shell_c("bash -c 'a' && sh -c 'b'") == "bash -c 'a' && sh -c 'b'"
+    monkeypatch.setattr(dl, "CHECK_CMD", "set -e; cargo test && { ruff check .; pytest; }")
+    assert not dl.is_full_check("foo; }")
+    assert dl.is_full_check("ruff check .")
+    monkeypatch.setattr(dl, "CHECK_CMD", "pytest || exit 1")
+    assert not dl.is_full_check("exit 1")
+    monkeypatch.setattr(dl, "CHECK_CMD", "make ci")
+    assert dl.is_full_check("bash -c 'make ci'")
+
+
+def test_forbidden_ignore_all_three_transports_and_check_scope(dl, repo, monkeypatch):
+    nested_vendor_df = repo / "plugins" / "extractors" / "libarchive" / "vendor" / "libarchive" / "build" / "release" / "Dockerfile"
+    root_vendor_df = repo / "vendor" / "lib" / "Dockerfile"
+    root_df = repo / "Dockerfile"
+    svc_df = repo / "services" / "api" / "Dockerfile"
+    for p in (nested_vendor_df, root_vendor_df, root_df, svc_df):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("FROM scratch\n")
+    dl.git("add", ".")
+    dl.git("commit", "-m", "dockerfiles")
+
+    # 1. matches_ignore: корневой и вложенный vendor/third_party, без ложных совпадений
+    assert dl.matches_ignore("vendor/lib/Dockerfile", dl.FORBIDDEN_IGNORE)
+    assert dl.matches_ignore("plugins/extractors/libarchive/vendor/libarchive/build/release/Dockerfile", dl.FORBIDDEN_IGNORE)
+    assert dl.matches_ignore("third_party/foo/Makefile", dl.FORBIDDEN_IGNORE)
+    assert not dl.matches_ignore("Dockerfile", dl.FORBIDDEN_IGNORE)
+    assert not dl.matches_ignore("services/api/Dockerfile", dl.FORBIDDEN_IGNORE)
+    assert not dl.matches_ignore("myvendor/Dockerfile", dl.FORBIDDEN_IGNORE)
+    # Точечные каталоги (.vendor, ..vendor, .third_party) НЕ должны обходить forbidden
+    assert not dl.matches_ignore(".vendor/Dockerfile", dl.FORBIDDEN_IGNORE)
+    assert not dl.matches_ignore("..vendor/Dockerfile", dl.FORBIDDEN_IGNORE)
+    assert not dl.matches_ignore(".third_party/Makefile", dl.FORBIDDEN_IGNORE)
+    assert dl.is_forbidden_path(".vendor/Dockerfile")
+    assert dl.is_forbidden_path("..vendor/Dockerfile")
+    assert dl.is_forbidden_path(".third_party/Makefile")
+    # Паритет вложенных /**/ между matches_ignore и executor_config
+    assert dl.matches_ignore("a/b/Dockerfile", ["**/a/**/b/**"])
+    nested_edit = dl.executor_config(dl.PROTECTED, forbidden=dl.FORBIDDEN, forbidden_ignore=["**/a/**/b/**"])["permission"]["edit"]
+    assert nested_edit["a/b/**"] == "allow"
+
+    # 2. agy и claude (через locked_write_paths, executor_agy_settings, executor_claude_settings)
+    locked = {p for p, _ in dl.locked_write_paths()}
+    assert nested_vendor_df not in locked
+    assert root_vendor_df not in locked
+    assert root_df in locked
+    assert svc_df in locked
+
+    agy_deny = dl.executor_agy_settings(dl.RUNS / "r1")["permissions"]["deny"]
+    assert f"write_file({nested_vendor_df})" not in agy_deny
+    assert f"write_file({root_vendor_df})" not in agy_deny
+    assert f"write_file({root_df})" in agy_deny
+    assert f"write_file({svc_df})" in agy_deny
+
+    _, claude_deny = dl.executor_claude_tools(dl.RUNS / "r1")
+    assert "Edit(vendor/lib/Dockerfile)" not in claude_deny
+    assert "Edit(plugins/extractors/libarchive/vendor/libarchive/build/release/Dockerfile)" not in claude_deny
+    assert "Edit(Dockerfile)" in claude_deny
+    assert "Edit(services/api/Dockerfile)" in claude_deny
+
+    # 3. opencode (executor_config и итоговый EXECUTOR_CONFIG из pipeline()/run())
+    edit_rules = dl.executor_config(
+        dl.PROTECTED, forbidden=dl.FORBIDDEN, forbidden_ignore=dl.FORBIDDEN_IGNORE,
+    )["permission"]["edit"]
+    keys = list(edit_rules.keys())
+    assert edit_rules["Dockerfile"] == "deny" and edit_rules["*/Dockerfile"] == "deny"
+    assert edit_rules["**/vendor/**"] == "allow" and edit_rules["vendor/**"] == "allow"
+    assert keys.index("*/Dockerfile") < keys.index("**/vendor/**") < keys.index(".github/*") < keys.index(".git/**")
+
+    # Проверяем итоговый EXECUTOR_CONFIG, собранный внутри pipeline()/run()
+    seen_cfg = {}
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        seen_cfg["edit"] = dict(dl.EXECUTOR_CONFIG["permission"]["edit"])
+        nested_vendor_df.write_text("FROM alpine\n")
+        root_vendor_df.write_text("FROM alpine\n")
+        return "ses_fi", "обновил вендорные Dockerfile"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+    assert dl.run(ns(task="vendor dockerfile", rounds=1)) == dl.EXIT_PASS
+    assert seen_cfg["edit"]["**/vendor/**"] == "allow"
+    assert seen_cfg["edit"]["vendor/**"] == "allow"
+
+    # 4. check_scope: корневой и services/api/Dockerfile по-прежнему дают SAFETY без --unlock
+    base = dl.snapshot_tree()
+    root_df.write_text("FROM busybox\n")
+    with pytest.raises(dl.Stop) as exc:
+        dl.check_scope(base, ns())
+    assert exc.value.code == dl.EXIT_SAFETY and "Dockerfile" in exc.value.reason
+    root_df.write_text("FROM scratch\n")
+
+    # Путевое правило (с `/`) продолжает срабатывать даже внутри vendor/
+    monkeypatch.setattr(dl, "FORBIDDEN", [*dl.FORBIDDEN, "vendor/lib/Dockerfile"])
+    root_vendor_df.write_text("FROM ubuntu\n")
+    with pytest.raises(dl.Stop) as exc2:
+        dl.check_scope(base, ns())
+    assert exc2.value.code == dl.EXIT_SAFETY and "vendor/lib/Dockerfile" in exc2.value.reason
+
+
+def test_run_lock_blocks_same_worktree_without_breaking_active_guards_and_releases(dl, repo, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    second_rc = {}
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        before_dirs = {p.name for p in dl.RUNS.iterdir() if p.is_dir()}
+        ledger_existed = (dl.RUNS / "ledger.jsonl").exists()
+        # Второй запуск в том же worktree должен немедленно получить EXIT_SAFETY без создания out_dir/ledger
+        second_rc["rc"] = dl.run(ns(task="concurrent same worktree", rounds=1))
+        second_rc["stderr"] = capsys.readouterr().err
+        after_dirs = {p.name for p in dl.RUNS.iterdir() if p.is_dir()}
+        second_rc["same_dirs"] = (before_dirs == after_dirs)
+        second_rc["ledger_untouched"] = ((dl.RUNS / "ledger.jsonl").exists() == ledger_existed)
+        (repo / "a.txt").write_text("from run 1\n")
+        return "ses_lock_1", "готово"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+
+    # Запуск #1 проходит PASS — check_guards() не сработал из-за отклонённого запуска #2
+    assert dl.run(ns(task="run 1", rounds=1)) == dl.EXIT_PASS
+    assert second_rc["rc"] == dl.EXIT_SAFETY
+    assert f"PID {os.getpid()}" in second_rc["stderr"]
+    assert "run_dir=" in second_rc["stderr"]
+    assert "LLM_LOOP_HOME" in second_rc["stderr"]
+    assert second_rc["same_dirs"] is True
+    assert second_rc["ledger_untouched"] is True
+
+    # После завершения запуска #1 замок свободен — следующий запуск проходит штатно
+    monkeypatch.setattr(dl, "opencode", lambda prompt, out_dir, tag, model, session=None, title=None: (
+        (repo / "a.txt").write_text("from run 2\n"), ("ses_lock_2", "готово 2")
+    )[1])
+    assert dl.run(ns(task="run 2", rounds=1, allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+
+
+def test_run_lock_blocks_second_worktree_with_shared_runs_and_allows_separate_home(dl, repo, tmp_path, monkeypatch, capsys):
+    wt2 = tmp_path / "wt2"
+    dl.git("worktree", "add", "-b", "wt-lock-branch", str(wt2))
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+
+    # Имитируем активный запуск #1 в основном repo (удерживаем оба замка)
+    locks, err = dl._acquire_run_locks()
+    assert err is None and len(locks) == 2
+    assert json.loads(dl._worktree_lock_path().read_text())["pid"] == os.getpid()
+    fake_run_dir = dl.RUNS / "active-run-1"
+    dl._write_run_locks(locks, fake_run_dir)
+    try:
+        # Переключаем ROOT на wt2, но RUNS остаётся общим — замок на RUNS/llm-loop.lock блокирует
+        monkeypatch.setattr(dl, "ROOT", wt2)
+        rc = dl.run(ns(task="second wt shared runs", rounds=1))
+        err_out = capsys.readouterr().err
+        assert rc == dl.EXIT_SAFETY
+        assert f"PID {os.getpid()}" in err_out
+        assert str(fake_run_dir) in err_out
+        assert "LLM_LOOP_HOME" in err_out
+        assert not (dl.RUNS / "ledger.jsonl").exists()
+        assert not any(p.is_dir() for p in dl.RUNS.iterdir())
+
+        # Раздельный LLM_LOOP_HOME (отдельный RUNS) для wt2 проходит штатно параллельно с repo!
+        separate_runs = tmp_path / "separate-home" / "runs"
+        monkeypatch.setattr(dl, "RUNS", separate_runs)
+        monkeypatch.setattr(dl, "opencode", lambda prompt, out_dir, tag, model, session=None, title=None: (
+            (wt2 / "a.txt").write_text("wt2 parallel\n"), ("ses_wt2", "готово wt2")
+        )[1])
+        assert dl.run(ns(task="second wt separate home", rounds=1)) == dl.EXIT_PASS
+    finally:
+        dl._release_run_locks(locks)
+
+
+def test_run_lock_released_automatically_after_sigkill(dl, repo, monkeypatch):
+    wt_lock = dl._worktree_lock_path()
+    runs_lock = dl.RUNS / "llm-loop.lock"
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    # Дочерний процесс захватывает оба flock и ждёт, пока его убьют SIGKILL
+    holder = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, os, sys, time\n"
+            "fds = []\n"
+            "for p in sys.argv[1:]:\n"
+            "    fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o644)\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "    fds.append(fd)\n"
+            "print('LOCKED', flush=True)\n"
+            "time.sleep(60)\n"
+        ), str(wt_lock), str(runs_lock)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert holder.stdout.readline().strip() == "LOCKED"
+    # Пока дочерний процесс жив — замок занят
+    locks_busy, err_busy = dl._acquire_run_locks()
+    assert locks_busy is None and err_busy is not None
+    # SIGKILL -> ОС освобождает замки немедленно
+    holder.kill()
+    holder.wait(timeout=5)
+    locks_free, err_free = dl._acquire_run_locks()
+    assert err_free is None and locks_free is not None
+    dl._release_run_locks(locks_free)
+
+
+def test_run_lock_rejects_symlink_without_overwriting_target_and_dedups_same_path(dl, repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("do-not-overwrite\n")
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    runs_lock = dl.RUNS / "llm-loop.lock"
+    runs_lock.symlink_to(victim)
+
+    rc = dl.run(ns(task="symlink attack", rounds=1))
+    err_out = capsys.readouterr().err
+    assert rc == dl.EXIT_SAFETY
+    assert "SAFETY:" in err_out
+    assert victim.read_text() == "do-not-overwrite\n"
+
+    # Совпадение runs_lock и wt_lock: _acquire_run_locks не блокирует сам себя
+    runs_lock.unlink()
+    wt_lock = dl._worktree_lock_path()
+    monkeypatch.setattr(dl, "RUNS", wt_lock.parent)
+    locks, err = dl._acquire_run_locks()
+    assert err is None and len(locks) == 1
+    dl._release_run_locks(locks)

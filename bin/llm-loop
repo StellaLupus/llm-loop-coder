@@ -53,6 +53,10 @@ import argparse
 import atexit
 import collections
 import contextlib
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import fnmatch
 import hashlib
 import json
@@ -124,6 +128,9 @@ DEFAULTS = {
                   "requirements*.txt", "go.mod", "go.sum", "Makefile", "Dockerfile", "docker-compose*.yml",
                   ".gitlab-ci.yml", ".github/*", ".forgejo/*", "migrations/*", "REVIEW.md", "scripts/check.sh"],
     "forbidden_extra": [],
+    # Исключения из anywhere-матчинга forbidden (шаблоны без «/» вроде Dockerfile/Makefile):
+    # путевые правила (с «/») и protected продолжают действовать.
+    "forbidden_ignore": ["**/vendor/**", "**/third_party/**"],
     # Защищённые пути обычно в .gitignore, поэтому снимок дерева их не видит: сверяем sha256 до и после
     # хода исполнителя. Пути от корня репозитория (файл, каталог или glob) или абсолютные.
     # Журнал (ledger.jsonl и result.json запусков) лежит вне проекта и хешируется всегда, см. protected_state.
@@ -257,6 +264,7 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 {review_rules}
 Правила:
 - Только чтение. Ничего не правь, сборку и тесты не запускай — их гоняют отдельно.
+- MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты.
 - Если задача ссылается на спеку, сценарии или документацию, сверь поведение с ними.
 - Если diff ослабляет, отключает или удаляет существующие тесты или проверки вместо исправления причины — это blocker/major.
 - Каждая находка: id (F1, F2, ...), severity (blocker|major|minor|nit), file:line, в чём проблема,
@@ -351,7 +359,7 @@ VALIDATE_PROMPT = """Ты независимый валидатор. Загру�
 Результат проверок проекта (`{check_cmd}`), код возврата {check_rc}:
 {check_tail}
 
-{outside}Правила: только чтение; пиши на языке задачи. Незакрытые пункты и новые проблемы — в том же формате
+{outside}Правила: только чтение; пиши на языке задачи. MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты. Незакрытые пункты и новые проблемы — в том же формате
 (id, severity, file:line, суть, доказательство, исправление). Если проверки красные, PASS невозможен.
 Предпоследняя строка строго `OPEN_FINDINGS: F1,F3` (id незакрытых, включая необоснованные отказы)
 или `OPEN_FINDINGS: none`. Последняя строка строго `VERDICT: PASS` или `VERDICT: FAIL`.
@@ -725,12 +733,31 @@ def claude_mcp_config_file(allow=None):
         path.unlink(missing_ok=True)
 
 
-def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=()):
+def _ignore_pattern_variants(pat):
+    """Разворачивает шаблон forbidden_ignore в эквивалентные варианты (ведущее `**/` и вложенные `/**/`)."""
+    p = pat.strip("/")
+    if not p:
+        return []
+    out, queue, seen = [], [p], set()
+    while queue:
+        cur = queue.pop(0)
+        if not cur or cur in seen:
+            continue
+        seen.add(cur)
+        out.append(cur)
+        if cur.startswith("**/") and len(cur) > 3:
+            queue.append(cur[3:])
+        if "/**/" in cur:
+            queue.append(cur.replace("/**/", "/", 1))
+    return out
+
+
+def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidden_ignore=()):
     """Запреты opencode (только в --standalone, где конфиг можно задать с клиента). В opencode побеждает
-    последнее совпавшее правило, а `*` захватывает и `/`: поэтому порядок — запрещённое, снятое --unlock,
-    защищённое по шаблону (.env*), шаблоны-примеры (.env.example), защищённое явно, служебное. Запрет на
-    forbidden — чтобы исполнитель получил отказ сразу, а не SAFETY после хода; окончательная проверка всё
-    равно check_scope и хеши."""
+    последнее совпавшее правило, а `*` захватывает и `/`: поэтому порядок — anywhere-запреты forbidden,
+    исключения forbidden_ignore, путевые запреты forbidden, снятое --unlock, защищённое по шаблону (.env*),
+    шаблоны-примеры (.env.example), защищённое явно, служебное. Запрет на forbidden — чтобы исполнитель
+    получил отказ сразу, а не SAFETY после хода; окончательная проверка всё равно check_scope и хеши."""
     edit = {}
 
     def rule(pattern, action):
@@ -741,8 +768,15 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=()):
         return [p] if "/" in p else [p, f"*/{p}"]
 
     for p in forbidden:
-        for x in anywhere(p):
-            rule(x, "deny")
+        if "/" not in p:
+            for x in anywhere(p):
+                rule(x, "deny")
+    for pat in forbidden_ignore:
+        for v in _ignore_pattern_variants(pat):
+            rule(v, "allow")
+    for p in forbidden:
+        if "/" in p:
+            rule(p, "deny")
     for u in unlock:
         for x in anywhere(u):
             rule(x, "allow")
@@ -906,13 +940,20 @@ def reviewer_label():
     return REVIEW_MODEL or REVIEW_TRANSPORT
 
 
+def resolved_review_transport():
+    """Фактический транспорт ревьюера с учётом gate_review_models на --review-only."""
+    if RUN.get("review_only") and GATE_REVIEW_MODELS:
+        return "dual" if len(GATE_REVIEW_MODELS) == 2 else parse_reviewer_spec(GATE_REVIEW_MODELS[0])[0]
+    return REVIEW_TRANSPORT
+
+
 def apply_config(cfg, discover_mcp=True):
     """Раскладывает настройки по глобальным переменным (их же подменяют тесты). discover_mcp — читать ли
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
-    global FORBIDDEN, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
+    global FORBIDDEN, FORBIDDEN_IGNORE, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
     global REVIEW_MODELS, GATE_REVIEW_MODELS, REVIEW_TIMEOUT, EPIC_TRANSPORT
     global AGY_SANDBOX, CLAUDE_SANDBOX, IMPL_BUDGET_USD, EXECUTOR_MCP_ALLOW
     global DIFF_COLLAPSE, DIFF_COLLAPSE_MIN_BYTES
@@ -930,6 +971,7 @@ def apply_config(cfg, discover_mcp=True):
     EPIC_COMPACT_WINDOW, EPIC_MODEL = cfg["epic_compact_window"], cfg["epic_model"]
     EPIC_ENDPOINT, EPIC_TRANSPORT = cfg["epic_endpoint"], cfg["epic_transport"]
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
+    FORBIDDEN_IGNORE = list(cfg["forbidden_ignore"])
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
     EXECUTOR_MCP_ALLOW = set(cfg["executor_mcp_allow"])
     all_mcp = mcp_server_names() if discover_mcp else set()
@@ -941,7 +983,8 @@ def apply_config(cfg, discover_mcp=True):
         if "claude" in exec_transports:
             claude_mcp_servers(EXECUTOR_MCP_ALLOW)
     EXECUTOR_DENY = list(cfg["executor_deny"])
-    EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN)  # --unlock — в pipeline
+    EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN,
+                                      forbidden_ignore=FORBIDDEN_IGNORE)  # --unlock — в pipeline
     REVIEW_TRANSPORT = cfg["review_transport"]
     REVIEW_MODELS = list(cfg["review_models"])
     GATE_REVIEW_MODELS = list(cfg["gate_review_models"])
@@ -1127,6 +1170,7 @@ def fresh_run():
             "checks_tree": None, "checks_log": None, "checks_reused_from": None, "out_of_scope": [],
             "checks_load": [], "impl_models": [], "impl_tree": None, "check_timeouts": 0,
             "impl_transport": None, "_agy_usage_by_conv": {},
+            "reviewer": None, "review_transport": None,
             "safety_step": None, "safety_role": None, "short_circuit": None}
 
 
@@ -1159,11 +1203,217 @@ def timed(kind, timings=None):
         target[kind] = round(target.get(kind, 0) + time.monotonic() - start, 1)
 
 
+_SHELL_BOILERPLATE = frozenset({
+    "set", "if", "elif", "[", "[[", "test", "fi", "done", "esac", "trap",
+    "cd", "export", "unset", "local", "true", "false", ":", "exit", "return", "{", "}",
+})
+_PYTEST_VALUE_FLAGS = frozenset({
+    "-n", "-p", "-o", "-c", "-W", "--tb", "--maxfail", "--timeout", "--rootdir",
+    "--basetemp", "--junitxml", "--cov", "--cov-report",
+    "--confcutdir", "--log-level", "--log-cli-level", "--durations",
+    "--durations-min", "--reruns", "--reruns-delay", "--dist", "--tx",
+    "--show-capture", "--color", "--capture",
+})
+_PYTEST_REJECT_FLAGS = frozenset({
+    "-k", "-m", "--lf", "--last-failed", "--ff", "--failed-first",
+    "--collect-only", "--co", "--version", "-V", "--help", "-h",
+    "--ignore", "--ignore-glob", "--deselect", "--markers", "--fixtures", "--fixtures-per-test",
+})
+_PYTEST_REJECT_PREFIXES = (
+    "-k", "-m", "--lf=", "--last-failed=", "--ff=", "--failed-first=",
+    "--ignore=", "--ignore-glob=", "--deselect=",
+)
+_CARGO_REJECT_FLAGS = frozenset({
+    "-p", "--package", "--test", "--tests", "--no-run", "--lib", "--bin", "--bins",
+    "--doc", "--example", "--examples", "--bench", "--benches", "-E", "--filter-expr", "--exclude",
+    "--help", "-h", "--version", "-V", "--list",
+})
+_CARGO_REJECT_PREFIXES = (
+    "-p", "-E", "--package=", "--test=", "--bin=", "--example=", "--bench=", "--filter-expr=", "--exclude=",
+)
+_CARGO_VALUE_FLAGS = frozenset({
+    "-F", "--features", "-j", "--jobs", "--profile", "--target", "--target-dir",
+    "--manifest-path", "--color", "--message-format", "--config", "-Z",
+    "--retries", "--status-level", "--final-status-level", "--failure-output", "--success-output",
+})
+_CARGO_AFTER_DD_VALUE_FLAGS = frozenset({"--test-threads", "--color", "--format", "--logfile"})
+_CARGO_AFTER_DD_REJECT_FLAGS = frozenset({"--ignored", "--list", "--exact", "--help", "-h", "--skip"})
+_CARGO_AFTER_DD_REJECT_PREFIXES = ("--skip=",)
+
+
+def _unwrap_shell_c(cmd):
+    """Снимает внешнюю обёртку ровно одного вызова `sh -c '...'` / `bash -c '...'`."""
+    s = (cmd or "").strip()
+    if not s:
+        return ""
+    try:
+        tokens = shlex.split(s)
+    except ValueError:
+        return s
+    idx = 1 if len(tokens) == 4 and os.path.basename(tokens[0]) == "env" else 0
+    if len(tokens) - idx != 3:
+        return s
+    sh_name = os.path.basename(tokens[idx])
+    if sh_name in ("sh", "bash", "dash", "zsh", "ksh") and re.fullmatch(r"-[a-zA-Z]*c", tokens[idx + 1]):
+        return tokens[idx + 2].strip()
+    return s
+
+
+def _check_cmd_parts(check_cmd):
+    """Извлекает значимые подкоманды из check_cmd, отбрасывая shell-обвязку без порога длины."""
+    raw = (check_cmd or "").strip()
+    if not raw:
+        return set()
+    unwrapped = _unwrap_shell_c(raw)
+    parts = {raw}
+    for seg in re.split(r"(?:&&|\|\||[;\n])", unwrapped):
+        s = seg.strip()
+        while True:
+            m = re.match(r"^(?:then|else|do)\b\s*(.*)$", s)
+            if m:
+                s = m.group(1).strip()
+                continue
+            if s.startswith("{") and (len(s) == 1 or s[1].isspace()):
+                s = s[1:].strip()
+                continue
+            break
+        while s.endswith("}") and (len(s) == 1 or s[-2].isspace()):
+            s = s[:-1].strip()
+        if not s:
+            continue
+        if re.fullmatch(r"(?:[A-Za-z_]\w*=\S+\s*)+", s):
+            continue
+        first = s.split(None, 1)[0]
+        if first in _SHELL_BOILERPLATE:
+            continue
+        parts.add(s)
+    return parts
+
+
+def _is_full_pytest_seg(seg):
+    """Истина, если сегмент запускает pytest целиком: без позиционного пути и без селекторов/фильтрующих флагов."""
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        tokens = seg.split()
+    i = 0
+    while i < len(tokens) and re.fullmatch(r"[A-Za-z_]\w*=.*", tokens[i]):
+        i += 1
+    if i >= len(tokens):
+        return False
+    # Определяем позицию pytest: `pytest`, `.venv/bin/pytest`, `python -m pytest`, `uv run pytest`, `poetry run pytest`
+    args = None
+    base = os.path.basename(tokens[i])
+    if base == "pytest":
+        args = tokens[i + 1:]
+    elif base.startswith("python") and i + 2 < len(tokens) and tokens[i + 1] == "-m" and tokens[i + 2] == "pytest":
+        args = tokens[i + 3:]
+    elif base in ("uv", "poetry") and i + 2 < len(tokens) and tokens[i + 1] == "run" and os.path.basename(tokens[i + 2]) == "pytest":
+        args = tokens[i + 3:]
+    if args is None:
+        return False
+    j = 0
+    while j < len(args):
+        tok = args[j]
+        if re.fullmatch(r"(?:\d*>>?|&>>?|<)", tok):
+            j += 2
+            continue
+        if re.match(r"^(?:\d*>>?|\d*<&|\d*>&|&>>?|<)", tok):
+            j += 1
+            continue
+        if tok == "--":
+            return j + 1 >= len(args)
+        if tok in _PYTEST_REJECT_FLAGS or tok.startswith(_PYTEST_REJECT_PREFIXES):
+            return False
+        if tok in _PYTEST_VALUE_FLAGS:
+            j += 2
+            continue
+        if tok.startswith("-"):
+            j += 1
+            continue
+        # Позиционный аргумент (путь / nodeid) — точечный запуск, не полный прогон
+        return False
+    return True
+
+
+def _is_full_cargo_seg(seg):
+    """Истина, если сегмент запускает `cargo test --workspace` или `cargo nextest run --workspace` без сужения."""
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        tokens = seg.split()
+    i = 0
+    while i < len(tokens) and re.fullmatch(r"[A-Za-z_]\w*=.*", tokens[i]):
+        i += 1
+    if i >= len(tokens) or os.path.basename(tokens[i]) != "cargo":
+        return False
+    if i + 1 < len(tokens) and tokens[i + 1] == "test":
+        args = tokens[i + 2:]
+    elif i + 2 < len(tokens) and tokens[i + 1] == "nextest" and tokens[i + 2] == "run":
+        args = tokens[i + 3:]
+    else:
+        return False
+    has_ws = False
+    after_dd = False
+    j = 0
+    while j < len(args):
+        tok = args[j]
+        if re.fullmatch(r"(?:\d*>>?|&>>?|<)", tok):
+            j += 2
+            continue
+        if re.match(r"^(?:\d*>>?|\d*<&|\d*>&|&>>?|<)", tok):
+            j += 1
+            continue
+        if after_dd:
+            if tok in _CARGO_AFTER_DD_REJECT_FLAGS or tok.startswith(_CARGO_AFTER_DD_REJECT_PREFIXES):
+                return False
+            if tok in _CARGO_AFTER_DD_VALUE_FLAGS:
+                j += 2
+                continue
+            if not tok.startswith("-"):
+                return False
+            j += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            j += 1
+            continue
+        if tok == "--workspace":
+            has_ws = True
+            j += 1
+            continue
+        if tok in _CARGO_REJECT_FLAGS or tok.startswith(_CARGO_REJECT_PREFIXES):
+            return False
+        if tok in _CARGO_VALUE_FLAGS:
+            j += 2
+            continue
+        if not tok.startswith("-"):
+            return False
+        j += 1
+    return has_ws
+
+
 def is_full_check(command):
     """Shell-команда исполнителя — полный прогон check_cmd или его части (`make lint` из `make lint && make test`).
     Точечный запуск (`cargo test --test x` при check_cmd `cargo test`) не считается: после части — конец или |;&>."""
-    parts = {CHECK_CMD.strip(), *(p.strip() for p in CHECK_CMD.split("&&"))} - {""}
-    return any(re.search(r"(?:^|[\s;&|(])" + re.escape(p) + r"\s*(?:$|[|;&>)]|2>)", command) for p in parts)
+    parts = _check_cmd_parts(CHECK_CMD)
+    cmd_unwrapped = _unwrap_shell_c(command)
+    cands = (command,) if cmd_unwrapped == command else (command, cmd_unwrapped)
+    if any(re.search(r"(?:^|[\s;&|(])" + re.escape(p) + r"\s*(?:$|[|;&>)]|2>)", c) for p in parts for c in cands):
+        return True
+    has_cargo = bool(re.search(r"\bcargo\s+(?:test|nextest)\b", CHECK_CMD))
+    has_pytest = bool(re.search(r"\bpytest\b", CHECK_CMD))
+    if not (has_cargo or has_pytest):
+        return False
+    for seg in re.split(r"(?:&&|\|\||[;|\n])", cmd_unwrapped):
+        s = seg.strip()
+        if not s:
+            continue
+        if has_cargo and _is_full_cargo_seg(s):
+            return True
+        if has_pytest and _is_full_pytest_seg(s):
+            return True
+    return False
 
 
 def git(*args, env=None):
@@ -1245,6 +1495,39 @@ def matches(path, patterns, anywhere=False):
     name = path.rsplit("/", 1)[-1]
     return any(fnmatch.fnmatchcase(path, p) or (anywhere and "/" not in p and fnmatch.fnmatchcase(name, p))
                for p in patterns)
+
+
+def matches_ignore(rel, patterns):
+    """Сопоставление пути с шаблонами forbidden_ignore без PurePosixPath.match:
+    покрывает как корневой `vendor/...`, так и вложенный `.../vendor/...` для `**/vendor/**`."""
+    norm = rel.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    for pat in patterns:
+        for c in _ignore_pattern_variants(pat):
+            if fnmatch.fnmatchcase(norm, c):
+                return True
+            if c.endswith("/**") and len(c) > 3:
+                pref = c[:-3]
+                if norm == pref or norm.startswith(pref + "/"):
+                    return True
+    return False
+
+
+def is_forbidden_path(rel, forbidden=None, unlock=(), ignore=None):
+    """Истина, если файл под запретом forbidden без --unlock; forbidden_ignore отключает только
+    anywhere-шаблоны (без «/»), сохраняя путевые правила (с «/»)."""
+    forbidden = FORBIDDEN if forbidden is None else forbidden
+    ignore = FORBIDDEN_IGNORE if ignore is None else ignore
+    if matches(rel, unlock, anywhere=True):
+        return False
+    path_rules = [p for p in forbidden if "/" in p]
+    if matches(rel, path_rules, anywhere=False):
+        return True
+    if matches_ignore(rel, ignore):
+        return False
+    anywhere_rules = [p for p in forbidden if "/" not in p]
+    return matches(rel, anywhere_rules, anywhere=True)
 
 
 def last_verdict(text):
@@ -1357,7 +1640,7 @@ def check_scope(base, args):
     стоил ночи ожидания человека). Такие файлы видит ревьюер, а запуск с ними не бывает PASS — только OPEN."""
     bad, outside = [], []
     for f in changed_files(base, snapshot_tree()):
-        if matches(f, FORBIDDEN, anywhere=True) and not matches(f, args.unlock, anywhere=True):
+        if is_forbidden_path(f, FORBIDDEN, args.unlock, FORBIDDEN_IGNORE):
             bad.append(f"{f} (запрещено без --unlock)")
         elif args.scope and not matches(f, args.scope):
             outside.append(f)
@@ -1486,7 +1769,7 @@ def locked_write_paths(unlock=()):
             if rel:
                 existing.append(rel)
     for rel in sorted(set(existing)):
-        if matches(rel, FORBIDDEN, anywhere=True) and not matches(rel, unlock, anywhere=True):
+        if is_forbidden_path(rel, FORBIDDEN, unlock, FORBIDDEN_IGNORE):
             p = ROOT / rel
             add(p, p.is_dir())
 
@@ -1494,7 +1777,7 @@ def locked_write_paths(unlock=()):
         if any(ch in entry for ch in "*?["):
             continue
         rel = entry.rstrip("/")
-        if rel and not matches(rel, unlock, anywhere=True):
+        if rel and is_forbidden_path(rel, [entry], unlock, FORBIDDEN_IGNORE):
             p = ROOT / rel
             add(p, entry.endswith("/") or p.is_dir())
 
@@ -2188,7 +2471,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
     payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
 
     seen, seen_err, shells = set(), set(), {}
-    state = {"sid": session, "got_init": False, "result": None, "tool_seq": 0}
+    state = {"sid": session, "got_init": False, "result": None, "tool_seq": 0, "last_tool_err": None}
     def set_agy_session(cid):
         if _set_executor_session(out_dir, "agy", cid):
             state["sid"] = cid
@@ -2220,6 +2503,12 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
                 tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
                 params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
                 is_err = str(su.get("state") or "").lower() == "error"
+                if is_err:
+                    terr = tinfo.get("error")
+                    if isinstance(terr, dict) and terr.get("type") == "TOOL_ERROR":
+                        tmsg = str(terr.get("message") or "").strip()
+                        if tmsg:
+                            state["last_tool_err"] = tmsg
                 if idx not in seen:
                     seen.add(idx)
                     if is_err:
@@ -2296,6 +2585,24 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
         raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc} (см. {tag}.jsonl)")
     text = result.get("response")
     if not isinstance(text, str) or not text.strip():
+        raw_denied = result.get("denied_actions")
+        denied = raw_denied if isinstance(raw_denied, list) else ([raw_denied] if raw_denied else [])
+        actions = [
+            (a.get("action") or a.get("display_name") or str(a)) if isinstance(a, dict) else str(a)
+            for a in denied
+        ]
+        has_cmd_denied = any(isinstance(a, dict) and a.get("action") == "command" for a in denied)
+        parts = []
+        if actions:
+            parts.append(f"denied_actions={', '.join(actions)}")
+        if state["last_tool_err"]:
+            parts.append(f"TOOL_ERROR: {state['last_tool_err'][:300]}")
+        clean_err = _clean_agy_stderr(stderr_text).strip()
+        if clean_err:
+            parts.append(f"stderr: {clean_err[:300]}")
+        hint = " (на хосте без user namespaces попробуйте LLM_LOOP_AGY_SANDBOX=0)" if AGY_SANDBOX and has_cmd_denied else ""
+        if parts:
+            raise Stop(EXIT_INFRA, f"agy не вернул текст ответа: {'; '.join(parts)}{hint} (см. {tag}.jsonl)")
         raise Stop(EXIT_INFRA, "agy не вернул текст ответа (см. сырой лог)")
     return sid, text
 
@@ -2973,6 +3280,8 @@ def claude(prompt, out_dir, tag):
     """Ревью и валидация: одиночный транспорт из review_transport/review_model (claude, opencode, agy),
     dual (review_models) либо эскалация финального гейта (--review-only) через gate_review_models.
     Сигнатура — входная точка конвейера; тесты подменяют её целиком."""
+    RUN["reviewer"] = reviewer_label()
+    RUN["review_transport"] = resolved_review_transport()
     if RUN.get("review_only") and GATE_REVIEW_MODELS:
         if len(GATE_REVIEW_MODELS) == 2:
             return review_dual(prompt, out_dir, tag, models=GATE_REVIEW_MODELS)
@@ -2982,13 +3291,6 @@ def claude(prompt, out_dir, tag):
         return review_dual(prompt, out_dir, tag)
     transport, model = single_reviewer_spec()
     return run_reviewer_side(transport, model, prompt, out_dir, tag)
-
-
-def _single_review_transport():
-    """Транспорт одиночного ревьюера с учётом gate_review_models на --review-only."""
-    if RUN.get("review_only") and GATE_REVIEW_MODELS and len(GATE_REVIEW_MODELS) == 1:
-        return parse_reviewer_spec(GATE_REVIEW_MODELS[0])[0]
-    return REVIEW_TRANSPORT
 
 
 def _raw_log_for(out_dir, tag, transport):
@@ -3220,7 +3522,7 @@ def _record_read_coverage(out_dir, patch, gap):
         else:
             RUN["verdicts"][0]["read_coverage"] = None
     else:
-        RUN["verdicts"][0]["read_coverage"] = check_side("review-1", _single_review_transport(), not gap, "ревьюер")
+        RUN["verdicts"][0]["read_coverage"] = check_side("review-1", resolved_review_transport(), not gap, "ревьюер")
 
 
 def host_load():
@@ -3580,10 +3882,18 @@ def finish(out_dir, task, code, reason):
         rev_cost = total_cost
     else:
         total_cost = exec_cost + rev_cost
+    rcov = RUN["verdicts"][0].get("read_coverage") if RUN["verdicts"] else None
+    compact_cov = (
+        {"ratio": rcov.get("ratio"), "context_reads": rcov.get("context_reads"),
+         "git_diff_calls": rcov.get("git_diff_calls")}
+        if isinstance(rcov, dict) else None
+    )
     result = {
         "status": status, "exit_code": code, "reason": reason,
         "task": task.strip().splitlines()[0][:120] if task.strip() else "",
         "run_dir": str(out_dir), "session": sess_id, "impl_transport": RUN.get("impl_transport"),
+        "reviewer": RUN.get("reviewer"), "review_transport": RUN.get("review_transport"),
+        "read_coverage": compact_cov,
         "rounds": RUN["rounds"],
         "cost_usd": round(total_cost, 3), "executor_cost_usd": round(exec_cost, 3),
         "review_cost_usd": round(rev_cost, 3), "opencode_cost_usd": round(RUN["opencode_cost_usd"], 3),
@@ -3614,13 +3924,18 @@ def finish(out_dir, task, code, reason):
     (out_dir / "state.json").unlink(missing_ok=True)
     sess = result["session"]
     impl_transport = result.get("impl_transport")
-    if impl_transport == "agy":
-        sess_line = f"agy сессия: {sess or '-'}" + (f" (открыть: agy --conversation {sess})" if sess else "")
-    elif impl_transport == "claude":
-        sess_line = f"claude сессия: {sess or '-'}" + (f" (открыть: claude --resume {sess})" if sess else "")
-    else:
-        sess_line = f"opencode сессия: {sess or '-'}" + (f" (открыть: opencode -s {sess})" if sess else "")
-    summary = f"{status}: {reason}\nartifacts: {out_dir}\nresult: {out_dir}/result.json\n{sess_line}\n"
+    summary_lines = [f"{status}: {reason}", f"artifacts: {out_dir}", f"result: {out_dir}/result.json"]
+    if impl_transport is not None:
+        if impl_transport == "agy":
+            sess_line = f"agy сессия: {sess or '-'}" + (f" (открыть: agy --conversation {sess})" if sess else "")
+        elif impl_transport == "claude":
+            sess_line = f"claude сессия: {sess or '-'}" + (f" (открыть: claude --resume {sess})" if sess else "")
+        else:
+            sess_line = f"opencode сессия: {sess or '-'}" + (f" (открыть: opencode -s {sess})" if sess else "")
+        summary_lines.append(sess_line)
+    if result["reviewer"]:
+        summary_lines.append(f"ревьюер: {result['reviewer']}")
+    summary = "\n".join(summary_lines) + "\n"
     write(out_dir, "summary.md", summary)
     RUNS.mkdir(parents=True, exist_ok=True)
     with open(RUNS / "ledger.jsonl", "a") as f:
@@ -3628,14 +3943,118 @@ def finish(out_dir, task, code, reason):
                                                      "executor_cost_usd", "review_cost_usd",
                                                      "opencode_cost_usd", "tokens", "executor_tokens",
                                                      "review_tokens",
-                                                     "session", "impl_transport", "run_dir", "review_only",
+                                                     "session", "impl_transport", "reviewer", "review_transport",
+                                                     "run_dir", "review_only",
                                                      "timings", "executor",
                                                      "check_fixes", "retries", "diff_bytes",
+                                                     "raw_diff_bytes", "collapsed_files", "short_circuit",
+                                                     "read_coverage",
                                                      "checks_reused_from", "checks_load", "impl_models",
                                                      "check_timeouts", "worktree")},
                            ensure_ascii=False) + "\n")
     print(summary)
     return code
+
+
+def _worktree_lock_path():
+    try:
+        return Path(git("rev-parse", "--path-format=absolute", "--git-path", "llm-loop.lock").strip())
+    except subprocess.CalledProcessError:
+        try:
+            rel = git("rev-parse", "--git-path", "llm-loop.lock").strip()
+            if rel:
+                p = Path(rel)
+                return p if p.is_absolute() else (ROOT / p).resolve()
+        except subprocess.CalledProcessError:
+            pass
+        return ROOT / ".git" / "llm-loop.lock"
+
+
+def _read_lock_meta(path):
+    try:
+        data = json.loads(Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _release_run_locks(acquired):
+    for fd, _ in reversed(acquired):
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _write_lock_fd(fd, payload):
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, payload)
+    except OSError:
+        pass
+
+
+def _acquire_run_locks():
+    """Захватывает неблокирующие fcntl.flock(LOCK_EX | LOCK_NB) на <git-dir>/llm-loop.lock и RUNS/llm-loop.lock.
+    При конфликте или симлинке (O_NOFOLLOW) освобождает уже взятый замок и возвращает (None, сообщение для stderr)."""
+    if fcntl is None:
+        return [], None
+    wt_lock = _worktree_lock_path()
+    runs_lock = RUNS / "llm-loop.lock"
+    targets = [("worktree", wt_lock)]
+    if runs_lock.resolve() != wt_lock.resolve():
+        targets.append(("runs", runs_lock))
+    acquired = []
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    init_payload = (json.dumps({"pid": os.getpid(), "started": time.strftime("%Y-%m-%dT%H:%M:%S")},
+                               ensure_ascii=False) + "\n").encode("utf-8")
+    for kind, path in targets:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(path), open_flags, 0o600)
+        except OSError as e:
+            _release_run_locks(acquired)
+            return None, f"SAFETY: не удалось безопасно открыть файл замка {path} ({e.strerror or e})"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            _release_run_locks(acquired)
+            meta = _read_lock_meta(path)
+            who = []
+            if meta.get("pid"):
+                who.append(f"PID {meta['pid']}")
+            if meta.get("run_dir"):
+                who.append(f"run_dir={meta['run_dir']}")
+            if meta.get("started"):
+                who.append(f"started={meta['started']}")
+            holder = f" ({', '.join(who)})" if who else ""
+            scope_msg = f"общий журнал RUNS ({path})" if kind == "runs" else f"worktree ({path})"
+            hint = (" Для параллельных запусков в разных git worktree задайте отдельный LLM_LOOP_HOME."
+                    if kind == "runs" else
+                    " Для параллельной работы используйте отдельный git worktree и раздельный LLM_LOOP_HOME.")
+            return None, f"SAFETY: активен другой запуск llm-loop — занят {scope_msg}{holder}.{hint}"
+        except Exception:
+            os.close(fd)
+            _release_run_locks(acquired)
+            raise
+        _write_lock_fd(fd, init_payload)
+        acquired.append((fd, path))
+    return acquired, None
+
+
+def _write_run_locks(acquired, out_dir):
+    payload = (json.dumps({"pid": os.getpid(), "run_dir": str(out_dir),
+                           "started": time.strftime("%Y-%m-%dT%H:%M:%S")},
+                          ensure_ascii=False) + "\n").encode("utf-8")
+    for fd, _ in acquired:
+        _write_lock_fd(fd, payload)
 
 
 def run(args):
@@ -3670,34 +4089,43 @@ def run(args):
         task = (f"Финальный гейт: ревью ветки относительно {args.base}" if args.review_only
                 else "(реализация уже сделана, нужно только ревью текущего diff)")
 
-    stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
-    out_dir = RUNS / stamp
-    while True:  # быстрые повторы в одну секунду не должны падать на занятом имени
-        try:
-            out_dir.mkdir(parents=True)
-            break
-        except FileExistsError:
-            n += 1
-            out_dir = RUNS / f"{stamp}-{n}"
-    write(out_dir, "task.md", task)
-    RUN.clear()
-    RUN.update(fresh_run(), review_only=bool(args.review_only),
-               args={"scope": args.scope, "unlock": args.unlock, "base": args.base, "rounds": args.rounds})
-    old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
+    locks, lock_err = _acquire_run_locks()
+    if lock_err is not None:
+        print(lock_err, file=sys.stderr, flush=True)
+        return EXIT_SAFETY
+
+    old = {}
     try:
-        return pipeline(args, task, out_dir, prev_dir, prev)
-    except Stop as e:
-        return finish(out_dir, task, e.code, e.reason)
-    except Interrupted as e:
-        return finish(out_dir, task, EXIT_INFRA, f"прервано сигналом {e}: правки исполнителя, если были, "
-                                                 "остались в дереве")
-    except KeyboardInterrupt:
-        return finish(out_dir, task, EXIT_INFRA, "прервано пользователем")
-    except Exception as e:  # любой неучтённый сбой — INFRA с result.json, а не код 1 (= OPEN) без следов
-        return finish(out_dir, task, EXIT_INFRA, f"{type(e).__name__}: {e}")
+        stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
+        out_dir = RUNS / stamp
+        while True:  # быстрые повторы в одну секунду не должны падать на занятом имени
+            try:
+                out_dir.mkdir(parents=True)
+                break
+            except FileExistsError:
+                n += 1
+                out_dir = RUNS / f"{stamp}-{n}"
+        _write_run_locks(locks, out_dir)
+        write(out_dir, "task.md", task)
+        RUN.clear()
+        RUN.update(fresh_run(), review_only=bool(args.review_only),
+                   args={"scope": args.scope, "unlock": args.unlock, "base": args.base, "rounds": args.rounds})
+        old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            return pipeline(args, task, out_dir, prev_dir, prev)
+        except Stop as e:
+            return finish(out_dir, task, e.code, e.reason)
+        except Interrupted as e:
+            return finish(out_dir, task, EXIT_INFRA, f"прервано сигналом {e}: правки исполнителя, если были, "
+                                                     "остались в дереве")
+        except KeyboardInterrupt:
+            return finish(out_dir, task, EXIT_INFRA, "прервано пользователем")
+        except Exception as e:  # любой неучтённый сбой — INFRA с result.json, а не код 1 (= OPEN) без следов
+            return finish(out_dir, task, EXIT_INFRA, f"{type(e).__name__}: {e}")
     finally:
         for s, handler in old.items():
             signal.signal(s, handler)
+        _release_run_locks(locks)
 
 
 def run_path(run):
@@ -3881,7 +4309,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     skills = dict(review_skill=REVIEW_SKILL, respond_skill=RESPOND_SKILL)
 
     global EXECUTOR_CONFIG
-    EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN, args.unlock)
+    EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN, args.unlock, FORBIDDEN_IGNORE)
 
     def fixed(notes):  # ревьюеру и валидатору — что исполнитель менял уже после своего отчёта
         return "".join(f"\n\nИсправление красных проверок, ход {i}:\n{n}" for i, n in enumerate(notes, 1))
@@ -4344,11 +4772,38 @@ def stats(args):
         print("исполнитель по моделям (запуски, где модель записана):")
         for name, rs in sorted(models.items(), key=lambda kv: -len(kv[1])):
             ok = [r for r in rs if r["status"] == "PASS"]
-            impl = [r["timings"]["impl"] / 60 for r in ok if r.get("timings", {}).get("impl")]
+            impl = [(r.get("timings") or {})["impl"] / 60 for r in ok if (r.get("timings") or {}).get("impl")]
             print(f"  {name}: запусков {len(rs)} ({by_status(rs)}), PASS с раундом ответа на ревью "
                   f"{sum(1 for r in ok if r.get('rounds'))} из {len(ok)}, ход в PASS: медиана "
                   f"{statistics.median(impl) if impl else 0:.1f} мин, ходов исправления проверок "
                   f"{sum(r.get('check_fixes', 0) for r in rs)}")
+    reviewers = collections.defaultdict(list)
+    for r in rows:
+        rev = r.get("reviewer")
+        if rev:
+            reviewers[rev].append(r)
+    if reviewers:
+        print("ревью по моделям (запуски, дошедшие до ревью):")
+        for name, rs in sorted(reviewers.items(), key=lambda kv: -len(kv[1])):
+            rev_t = [(r.get("timings") or {})["review"] / 60 for r in rs if (r.get("timings") or {}).get("review")]
+            med_s = f", ревью: медиана {statistics.median(rev_t):.1f} мин" if rev_t else ""
+            print(f"  {name}: запусков {len(rs)} ({by_status(rs)}){med_s}")
+    sc = collections.Counter(r.get("short_circuit") for r in rows if r.get("short_circuit"))
+    if sc:
+        print("ранние остановки (short_circuit): " + ", ".join(f"{k} {v}" for k, v in sorted(sc.items())))
+    covs = [r["read_coverage"] for r in rows if isinstance(r.get("read_coverage"), dict)]
+    if covs:
+        is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+        valid_covs = [c for c in covs if is_num(c.get("ratio")) or is_num(c.get("context_reads"))]
+        ratios = [c["ratio"] for c in valid_covs if is_num(c.get("ratio"))]
+        ctx_reads = [c["context_reads"] for c in valid_covs if is_num(c.get("context_reads"))]
+        cov_parts = []
+        if ratios:
+            cov_parts.append(f"медиана ratio {statistics.median(ratios):.2f}")
+        if ctx_reads:
+            cov_parts.append(f"медиана context_reads {statistics.median(ctx_reads):.1f}")
+        if cov_parts:
+            print(f"покрытие чтения ревьюера (запусков {len(valid_covs)}): {', '.join(cov_parts)}")
     timeouts = sum(r.get("check_timeouts", 0) for r in rows)
     if timeouts:
         print(f"таймаутов проверок (с автоповтором): {timeouts}; снимки процессов — <запуск>/*.timeout.txt")
@@ -4471,6 +4926,8 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 
 # Не трогать без --unlock (к списку по умолчанию: манифесты зависимостей, CI, Makefile, migrations/*).
 # forbidden_extra = ["openspec/specs/*"]
+# Исключения из anywhere-матчинга forbidden (например, вендорные Dockerfile/Makefile):
+# forbidden_ignore = ["**/vendor/**", "**/third_party/**"]
 
 # Защищённые пути, помимо .env*, .claude, .git/hooks и т.п.: сверка sha256 до и после хода.
 # protected_extra = ["secrets/"]

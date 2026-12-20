@@ -48,7 +48,7 @@
 | `state.json` | Атомарный чекпоинт незавершённого запуска (`SIGKILL`-восстановление для `--continue`; удаляется в `finish()`) |
 | `respond-N.md` / `validate-N.md` | Ответ исполнителя на ревью и валидация раунда |
 | `result.json` | Структурированный итог запуска (статус, находки, файлы, метрики, расходы) |
-| `summary.md` | Краткая сводка и команда открытия сессии (`opencode -s <id>`, `agy --conversation <id>`, `claude --resume <id>`) |
+| `summary.md` | Краткая сводка, команда открытия сессии (`opencode -s <id>`, `agy --conversation <id>`, `claude --resume <id>`) и фактический `ревьюер: <reviewer>` (для гейтов без исполнителя строка сессии не выводится) |
 | `<ход>.session.json` | Экспорт прерванной сессии `opencode` (автоимпорт при `--continue`) |
 
 **Дополнительные автоходы (не больше одного на ход):**
@@ -67,9 +67,9 @@
 
 | Группа | Поля | Описание |
 |---|---|---|
-| **Тайминги и проверки** | `timings`, `executor`, `check_fixes`, `retries`, `check_timeouts`, `diff_bytes`, `raw_diff_bytes`, `collapsed_files`, `checks_reused_from`, `short_circuit` | Секунды по шагам (`impl`, `fix`, `checks`, `review`, `respond`, `validate`, `total`), время shell-команд исполнителя, размер патча до/после `diff_collapse`, список свёрнутых файлов и причина короткого замыкания в `OPEN` (`"clarify"`, `"noop"`, `"flake_check"` или `null`) |
+| **Тайминги и проверки** | `timings`, `executor`, `check_fixes`, `retries`, `check_timeouts`, `diff_bytes`, `raw_diff_bytes`, `collapsed_files`, `checks_reused_from`, `short_circuit`, `read_coverage` | Секунды по шагам (`impl`, `fix`, `checks`, `review`, `respond`, `validate`, `total`), время shell-команд исполнителя, размер патча до/после `diff_collapse`, список свёрнутых файлов, причина короткого замыкания в `OPEN` (`"clarify"`, `"noop"`, `"flake_check"` или `null`) и компактное покрытие чтения первого ревью (`ratio`, `context_reads`, `git_diff_calls` или `null`) |
 | **Нагрузка машины** | `checks_load` | По прогону проверок: длительность, ожидание памяти/диска по PSI, load average и swap до/после — позволяет отличить медленные тесты от перегруженного хоста (сводка в `stats`) |
-| **Модели и продолжение** | `impl_models`, `impl_transport`, `impl_agy_usage`, `impl_tree`, `review_sides`, `safety_step`, `safety_role`, `head`, `args`, `note`, `worktree`, `background_turns` | Реально работавшие модели (`stats` сводит по ним), транспорт (`"opencode"`/`"agy"`/`"claude"`/`null`), кумулятивный `usage` для дельт `agy`, снимок дерева для быстрого `--continue`, разбивка сторон `dual`, атрибуция `SAFETY` (`step`/`role`) |
+| **Модели и продолжение** | `impl_models`, `impl_transport`, `reviewer`, `review_transport`, `impl_agy_usage`, `impl_tree`, `review_sides`, `safety_step`, `safety_role`, `head`, `args`, `note`, `worktree`, `background_turns` | Реально работавшие модели исполнителя и ревьюера (`stats` сводит по ним; `reviewer`/`review_transport` равны `null` при остановке до ревью), транспорт (`"opencode"`/`"agy"`/`"claude"`/`"dual"`/`null`), кумулятивный `usage` для дельт `agy`, снимок дерева для быстрого `--continue`, разбивка сторон `dual`, атрибуция `SAFETY` (`step`/`role`) |
 | **Расходы и токены** | `cost_usd`, `executor_cost_usd`, `review_cost_usd`, `opencode_cost_usd`, `executor_tokens`, `review_tokens`, `tokens` | `cost_usd = executor_cost_usd + review_cost_usd` (Claude); токены `input`/`output`/`reasoning`/`cache` раздельно и суммой (с дельтовым учётом многоходовых бесед `agy`, `--continue` и форматного догона `dual`) |
 
 `llm-loop spent` и `stats` показывают общий итог, разбивку по ролям (при ненулевом `executor_cost_usd` — `(исполнитель $X.XX, ревьюер $Y.YY)`) и неразнесённый остаток старых строк `ledger.jsonl`. У подписочных провайдеров `cost = 0` — реальный расход смотрите в токенах и консоли провайдера.
