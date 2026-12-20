@@ -180,8 +180,16 @@ REVIEWER_DENY = ("Edit,Write,NotebookEdit,"
 # Переводы строк — тоже разделители команд: `git show HEAD:x\nвторая команда` иначе обходил бы deny.
 SHELL_METACHAR_PATTERNS = ("*>*", "*<*", "*|*", "*;*", "*&*", "*`*", "*$*", "*\n*", "*\r*")
 # agy по умолчанию матчит правила строго (не regex), а неразбираемые строки (редиректы, подстановки)
-# сверяет с полной строкой. Один regex-класс закрывает оба случая: метасимвол в любом месте строки.
-AGY_SHELL_DENY_RE = r"(?s).*[><|;&$`\n\r].*"
+# сверяет с полной строкой. Запрещаем [><;&$`\n\r] везде (включая кавычки), а также любой неэкранированный
+# пайп `|` вне сбалансированных `'...'` / `"..."`, `\|` вне кавычек, висящий `\` и незакрытые кавычки;
+# `|` строго внутри кавычек разрешён ради альтернации в regex (`rg -n "foo|bar"`). Совместимо с Go RE2.
+AGY_SHELL_DENY_RE = (
+    r"""(?s)(?:.*[><;&$`\n\r].*|"""
+    r"""^(?:[^|'"\\]|\\[^|]|'[^']*'|"(?:[^"\\]|\\.)*")*"""
+    r"""(?:\\?\||\\$|'[^']*$|"(?:[^"\\]|\\.)*\\?$).*)"""
+)
+# Доп. барьер на уровне разрешений agy против флагов запуска внешних программ у `rg` (плюс обёртка в git_guard_dir).
+AGY_RG_DENY_RE = r"(?s)^rg(?:\s.*)?\s--(?:pre|pre-glob|hostname-bin|search-zip)(?:[=\s]|$).*"
 # Точечный RE2-совместимый запрет команд исполнителя agy (без lookaround): git commit/push/tag/config/-c/--config-env
 # (с любыми глобальными флагами после git) и gh в начале команды или после разделителя оболочки.
 AGY_EXEC_DENY_RE = (
@@ -455,14 +463,14 @@ _GIT_GUARD_DIR = None
 
 
 def git_guard_dir():
-    """Каталог с read-only обёрткой `git` для процессов ревьюера. Git-команды в allow-правилах модели
-    (`git diff/log/show/status`) принимают `--output=<файл>`, `--ext-diff`, `--textconv` и `--no-index`:
+    """Каталог с read-only обёртками `git` и `rg` для процессов ревьюера. Git-команды в allow-правилах модели
+    (`git diff/log/show/status/grep`) принимают `--output=<файл>`, `--ext-diff`, `--textconv`, `--no-index` и
+    `-O`/`--open-files-in-pager`, а `rg` — `--pre`, `--hostname-bin`, `-z`/`--search-zip` и `RIPGREP_CONFIG_PATH`:
     через них prompt-injected ревьюер записал бы файл, выполнил внешнюю программу или прочитал файлы вне
-    репозитория. Обёртка ставится первой в PATH только у ревьюера. Служебные read-only вызовы клиентов
+    репозитория. Обёртки ставятся первыми в PATH только у ревьюера. Служебные read-only вызовы клиентов
     (opencode/claude/agy) — `rev-parse`, `rev-list`, `remote get-url`, `worktree list`, `branch --show-current`
-    и т.п. — пропускаются: иначе клиент не распознаёт git-проект. Модель по-прежнему ограничена allow-правилами
-    `git diff/log/show/status`, а обёртка дополнительно вычищает GIT_CONFIG_* и принудительно включает
-    `--no-ext-diff --no-textconv --no-pager`."""
+    и т.п. — пропускаются: иначе клиент не распознаёт git-проект. Модель по-прежнему ограничена allow-правилами,
+    а обёртки вычищают GIT_CONFIG_*/RIPGREP_CONFIG_PATH и принудительно включают безопасные флаги."""
     global _GIT_GUARD_DIR
     if _GIT_GUARD_DIR is None:
         real = shutil.which("git")
@@ -499,7 +507,7 @@ def git_guard_dir():
             "if i >= len(args):\n"
             "    deny('нужна подкоманда')\n"
             "sub, rest = args[i], args[i + 1:]\n"
-            "ALLOWED = {'diff', 'log', 'show', 'status', 'rev-parse', 'rev-list', 'ls-files', 'cat-file',\n"
+            "ALLOWED = {'diff', 'log', 'show', 'status', 'grep', 'rev-parse', 'rev-list', 'ls-files', 'cat-file',\n"
             "           'for-each-ref', 'show-ref'}\n"
             "if sub not in ALLOWED:\n"
             "    if sub == 'remote':\n"
@@ -526,6 +534,25 @@ def git_guard_dir():
             "        deny(f'опасная опция git: {a}')\n"
             "    if a.startswith('--filters') and sub == 'cat-file':\n"
             "        deny(f'опасная опция git: {a}')\n"
+            "if sub == 'grep':\n"
+            "    skip_next = False\n"
+            "    for a in opts:\n"
+            "        if skip_next:\n"
+            "            skip_next = False\n"
+            "            continue\n"
+            "        if a == '--open-files-in-pager' or a.startswith('--open-files-in-pager='):\n"
+            "            deny(f'опасная опция git grep: {a}')\n"
+            "        if a in ('-e', '-f', '-A', '-B', '-C', '-m', '--max-depth', '--threads', '--parent-basename'):\n"
+            "            skip_next = True\n"
+            "            continue\n"
+            "        if a.startswith('-') and not a.startswith('--') and len(a) > 1:\n"
+            "            for idx, ch in enumerate(a[1:]):\n"
+            "                if ch == 'O':\n"
+            "                    deny(f'опасная опция git grep: {a}')\n"
+            "                if ch in 'efABCm':\n"
+            "                    if idx == len(a) - 2:\n"
+            "                        skip_next = True\n"
+            "                    break\n"
             "for k in [k for k in os.environ if k.startswith('GIT_CONFIG_') or k == 'GIT_EXTERNAL_DIFF']:\n"
             "    os.environ.pop(k, None)\n"
             "os.environ['GIT_PAGER'] = 'cat'\n"
@@ -533,6 +560,8 @@ def git_guard_dir():
             "os.environ['GIT_OPTIONAL_LOCKS'] = '0'\n"
             "if sub in ('diff', 'log', 'show'):\n"
             "    exec_args = [sub, '--no-ext-diff', '--no-textconv', *rest]\n"
+            "elif sub == 'grep':\n"
+            "    exec_args = [sub, '--no-textconv', *rest]\n"
             "else:\n"
             "    exec_args = [sub, *rest]\n"
             "hardening = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', '-c', 'core.pager=cat',\n"
@@ -541,6 +570,51 @@ def git_guard_dir():
             "global_flags = [a for a in args[:i] if a != '--no-pager']\n"
             "os.execv(REAL, [REAL, '--no-pager', *hardening, *global_flags, *exec_args])\n")
         script.chmod(0o755)
+        real_rg = shutil.which("rg")
+        if real_rg:
+            rg_script = guard / "rg"
+            rg_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                f"REAL = {real_rg!r}\n"
+                "args = sys.argv[1:]\n"
+                "def deny(msg):\n"
+                "    print(f'rg-ro: {msg}', file=sys.stderr)\n"
+                "    sys.exit(2)\n"
+                "VALUE_LONG = {\n"
+                "    '--regexp', '--file', '--glob', '--iglob', '--glob-not', '--ignore-file',\n"
+                "    '--type', '--type-not', '--type-add', '--type-clear', '--encoding', '--replace',\n"
+                "    '--max-count', '--max-columns', '--max-depth', '--max-filesize', '--max-bytes',\n"
+                "    '--threads', '--after-context', '--before-context', '--context',\n"
+                "    '--context-separator', '--field-context-separator', '--field-match-separator',\n"
+                "    '--path-separator', '--color', '--colors', '--engine', '--sort', '--sortr',\n"
+                "    '--hyperlink-format', '--dfa-size-limit', '--regex-size-limit', '--generate',\n"
+                "    '--in', '--in0',\n"
+                "}\n"
+                "DANGEROUS = ('--pre', '--pre-glob', '--hostname-bin', '--search-zip')\n"
+                "skip_next = False\n"
+                "for a in args:\n"
+                "    if skip_next:\n"
+                "        skip_next = False\n"
+                "        continue\n"
+                "    if a == '--':\n"
+                "        break\n"
+                "    if a in DANGEROUS or any(a.startswith(d + '=') for d in DANGEROUS):\n"
+                "        deny(f'опасная опция rg: {a}')\n"
+                "    if a in VALUE_LONG:\n"
+                "        skip_next = True\n"
+                "        continue\n"
+                "    if a.startswith('-') and not a.startswith('--') and len(a) > 1:\n"
+                "        for idx, ch in enumerate(a[1:]):\n"
+                "            if ch == 'z':\n"
+                "                deny(f'опасная опция rg: {a}')\n"
+                "            if ch in 'efgGtTEmMdjABCr':\n"
+                "                if idx == len(a) - 2:\n"
+                "                    skip_next = True\n"
+                "                break\n"
+                "os.environ.pop('RIPGREP_CONFIG_PATH', None)\n"
+                "os.execv(REAL, [REAL, '--no-config', '--no-pre', '--no-search-zip', *args])\n")
+            rg_script.chmod(0o755)
         _GIT_GUARD_DIR = guard
         atexit.register(shutil.rmtree, guard, ignore_errors=True)
     return _GIT_GUARD_DIR
@@ -2934,11 +3008,12 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
 def reviewer_agy_settings():
     """Сессионный read-only профиль agy 1.6.1 (`Deny > Ask > Allow`, без устаревшего `unsandboxed(*)`):
     запрет записи/MCP/сети, `agentMode: ""`, `enableTerminalSandbox: True`, `toolPermission: "request-review"`,
-    разрешение только чтения файлов и git diff/log/show/status. Остальные shell-команды попадают в ask и в
-    неинтерактивном режиме отклоняются самим agy, а --sandbox изолирует разрешённые git-вызовы. agy по умолчанию
-    сравнивает правила строго, поэтому regex-класс метасимволов задан явно (`regex:`) и покрывает полную
-    строку с редиректами/подстановками/переводами строк. allowNonWorkspaceAccess нужен, чтобы прочитать
-    diff-N.patch из каталога журнала вне репозитория, не сдвигая workspace через --add-dir."""
+    разрешение чтения файлов, git diff/log/show/status/grep и read-only поиска (`rg`, `grep`, `ls`: у agy нет
+    встроенного Grep/Glob). Остальные shell-команды попадают в ask и в неинтерактивном режиме отклоняются самим
+    agy, --sandbox изолирует вызовы, а read-only обёртки `git` и `rg` в git_guard_dir() плюс regex-запреты
+    блокируют редиректы, незакавыченные пайпы, подстановки, переводы строк и флаги запуска внешних программ.
+    allowNonWorkspaceAccess нужен, чтобы прочитать diff-N.patch из каталога журнала вне репозитория,
+    не сдвигая workspace через --add-dir."""
     return {
         "allowNonWorkspaceAccess": True,
         "agentMode": "",
@@ -2946,9 +3021,11 @@ def reviewer_agy_settings():
         "toolPermission": "request-review",
         "permissions": {
             "deny": ["write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)",
-                     f"command(regex:{AGY_SHELL_DENY_RE})"],
+                     f"command(regex:{AGY_SHELL_DENY_RE})",
+                     f"command(regex:{AGY_RG_DENY_RE})"],
             "allow": ["read_file(*)", "command(git diff)", "command(git log)", "command(git show)",
-                      "command(git status)"],
+                      "command(git status)", "command(git grep)", "command(rg)", "command(grep)",
+                      "command(ls)"],
         },
     }
 

@@ -97,7 +97,8 @@ description: Отправить одну задачу исполнителю (Op
     `--strict-mcp-config`). Битый JSON MCP-конфига или `config.json` завершает запуск с кодом 64 до создания `out_dir`.
   - **Разовое управление песочницей:** `LLM_LOOP_AGY_SANDBOX=0` / `LLM_LOOP_CLAUDE_SANDBOX=0` отключает
     песочницу на один запуск (и `=1` — включает), не меняя `.llm-loop.toml`.
-- Ревьюер видит только чтение и `git diff/log/show/status` и не наследует разрешения проекта.
+- Ревьюер видит только чтение, `git diff/log/show/status` (у `agy` также read-only поиск `git grep`, `rg`, `grep`, `ls`
+  через защитные обёртки, поскольку у `agy` нет встроенного Grep/Glob) и не наследует разрешения проекта.
   Транспорт — `claude -p` (`review_transport = "claude"`), opencode с read-only конфигом
   (`review_transport = "opencode"`, `review_model = провайдер/модель`, например `alibaba-token-plan/glm-5.3` —
   другое семейство, чем исполнитель), Antigravity CLI в песочнице (`review_transport = "agy"`,
