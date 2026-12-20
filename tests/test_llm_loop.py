@@ -4018,6 +4018,8 @@ def test_executor_agy_settings_sandbox_skills_and_strict_mcp(dl, repo, tmp_path,
     assert s_no_sb["enableTerminalSandbox"] is False
     assert s_no_sb["toolPermission"] == "request-review"
     assert "command(*)" in s_no_sb["permissions"]["allow"]
+    assert f"write_file({repo})" in s_no_sb["permissions"]["allow"]
+    assert "write_file(*)" not in s_no_sb["permissions"]["allow"]
     assert "unsandboxed(*)" not in s_no_sb["permissions"]["deny"]
     assert "mcp(*)" in s_no_sb["permissions"]["deny"]
     assert f"read_file({out_dir})" in s_no_sb["permissions"]["allow"]
@@ -4054,6 +4056,8 @@ def test_executor_agy_settings_sandbox_skills_and_strict_mcp(dl, repo, tmp_path,
     allow = s_sb["permissions"]["allow"]
     deny = s_sb["permissions"]["deny"]
     assert "command(*)" not in allow
+    assert f"write_file({repo})" in allow
+    assert "write_file(*)" not in allow
     assert "mcp(token-savior/*)" in allow
     assert "unsandboxed(*)" not in deny
     assert "mcp(*)" not in deny
@@ -4383,6 +4387,7 @@ def test_exec_agy_normal_turn_metrics_tools_and_finish(dl, repo, tmp_path, monke
     assert settings["enableTerminalSandbox"] is False
     assert settings["toolPermission"] == "request-review"
     assert "command(*)" in settings["permissions"]["allow"]
+    assert f"write_file({repo})" in settings["permissions"]["allow"]
     assert "unsandboxed(*)" not in settings["permissions"]["deny"]
     assert f"write_file({repo / 'Makefile'})" not in settings["permissions"]["deny"]
     msg1 = json.loads(stdin_file.read_text().split("\n---\n")[0])
@@ -4433,6 +4438,7 @@ def test_exec_agy_sandbox_flag_and_settings(dl, repo, tmp_path, monkeypatch):
     assert settings["enableTerminalSandbox"] is True
     assert settings["toolPermission"] == "proceed-in-sandbox"
     assert "command(*)" not in settings["permissions"]["allow"]
+    assert f"write_file({repo})" in settings["permissions"]["allow"]
     assert "unsandboxed(*)" not in settings["permissions"]["deny"]
 
 
