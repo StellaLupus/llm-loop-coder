@@ -273,6 +273,7 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 Правила:
 - Только чтение. Ничего не правь, сборку и тесты не запускай — их гоняют отдельно.
 - MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты.
+- Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк — он сам показывает размер и число строк); не используй в shell `wc`, `cat`, `head`, `tail`, `nl`, `sed`, `awk`, `find`, `bash -c` и запуск сборки/тестов (включая мутационные прогоны из skill). В shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep`, `rg`, `grep`, `ls`) без пайпов и редиректов: любая команда вне списка может немедленно прервать сессию.
 - Если задача ссылается на спеку, сценарии или документацию, сверь поведение с ними.
 - Если diff ослабляет, отключает или удаляет существующие тесты или проверки вместо исправления причины — это blocker/major.
 - Каждая находка: id (F1, F2, ...), severity (blocker|major|minor|nit), file:line, в чём проблема,
@@ -367,7 +368,7 @@ VALIDATE_PROMPT = """Ты независимый валидатор. Загру�
 Результат проверок проекта (`{check_cmd}`), код возврата {check_rc}:
 {check_tail}
 
-{outside}Правила: только чтение; пиши на языке задачи. MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты. Незакрытые пункты и новые проблемы — в том же формате
+{outside}Правила: только чтение; пиши на языке задачи. MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты. Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк — он сам показывает число строк); не запускай сборку/тесты (`cargo`, `pytest` и т.п.), `bash -c`, `wc`, `nl`, `sed`, `awk`, `cat`, `head`/`tail`, `find` — в shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep`, `rg`, `grep`, `ls`) без пайпов и редиректов, иначе сессия может немедленно прерваться. Незакрытые пункты и новые проблемы — в том же формате
 (id, severity, file:line, суть, доказательство, исправление). Если проверки красные, PASS невозможен.
 Предпоследняя строка строго `OPEN_FINDINGS: F1,F3` (id незакрытых, включая необоснованные отказы)
 или `OPEN_FINDINGS: none`. Последняя строка строго `VERDICT: PASS` или `VERDICT: FAIL`.
@@ -2868,6 +2869,13 @@ REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых стр�
 для валидации — предпоследняя `OPEN_FINDINGS: F1,F2` или `OPEN_FINDINGS: none`, последняя `VERDICT: PASS` или `VERDICT: FAIL`.
 """
 
+AGY_DENIED_CMD_RECOVERIES = 2  # макс. догонов в той же беседе agy после denied_actions по command
+AGY_CMD_DENIED_NUDGE = """Предыдущий вызов Bash{cmd_part} отклонён read-only профилем (в этом режиме отклонённая команда прерывает ход).
+Не повторяй эту команду и не запускай сборку/тесты, `bash -c`, `wc`, `nl`, `sed`, `awk`, `cat`, `head`, `tail`, `find`.
+Читай файлы и `*.patch` только через `read_file` (с `StartLine`/`EndLine` — он сам возвращает число строк), а в shell вызывай напрямую только одиночные `git diff/log/show/status/grep`, `rg`, `grep`, `ls` без пайпов и редиректов.
+Продолжи с того места, где остановился, и заверши итоговый ответ строго в требуемом формате.
+"""
+
 
 def _clean_agy_stderr(err):
     """Удаляет префиксные блоки `warning:` (вместе со списками и `Fix:`) из stderr agy; fallback — исходный текст."""
@@ -3057,13 +3065,33 @@ def needs_format_nudge(text, tag):
             or (tag.startswith("review") and not re.search(r"^[\W_]*COVERAGE[\s*`_]*:", text, re.M | re.I)))
 
 
-def _agy_raw(prompt, out_dir, tag, model, extra, sink):
+def _is_command_only_denied(data):
+    """True, если agy завершился со status='SUCCESS', пустым response, без error и с denied_actions только на command."""
+    if not isinstance(data, dict):
+        return False
+    if data.get("status") != "SUCCESS" or data.get("error"):
+        return False
+    text = data.get("response")
+    if isinstance(text, str) and text.strip():
+        return False
+    raw = data.get("denied_actions")
+    denied = raw if isinstance(raw, list) else ([raw] if raw else [])
+    if not denied:
+        return False
+    return all(
+        (isinstance(a, dict) and a.get("action") == "command") or a == "command"
+        for a in denied
+    )
+
+
+def _agy_raw(prompt, out_dir, tag, model, extra, sink, diag=None):
     """Один потоковый неинтерактивный вызов agy в песочнице с read-only --settings. Промпт уходит в stdin
     user-событием stream-json: review-prompt содержит полный diff (сотни КБ), а один argv-аргумент
     Linux ограничен ~128 КБ, поэтому `-p <prompt>` не подходит. `--add-dir` не используется: agy берёт
     общий предок cwd и добавленных каталогов за корень workspace, и каталог журнала вне репозитория
     увёл бы git из проекта; diff читается через allowNonWorkspaceAccess. Поток построчно сбрасывается
-    в `<tag>.raw.json` с heartbeat (`SILENCE_LOG`) и зачисткой потомков. Из потока берём последний result."""
+    в `<tag>.raw.json` с heartbeat (`SILENCE_LOG`) и зачисткой потомков. Из потока берём последний result;
+    если передан словарь `diag`, заполняем `denied_cmd` и `tool_err` из `step_update`."""
     if sink is not None and sink.get("cancelled"):
         raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
     cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -3076,7 +3104,10 @@ def _agy_raw(prompt, out_dir, tag, model, extra, sink):
     if sink is not None:
         sink["mark"] = mark
     env = reviewer_child_env(**{TURN_MARK: mark})
-    state = {"result": None, "bad_line": None, "out_tail": ""}
+    state = {
+        "result": None, "bad_line": None, "out_tail": "",
+        "last_tool_err": None, "turn_denied_cmd": None, "turn_no_output_cmd": None,
+    }
 
     def on_line(line, timed_out):
         line_s = line.strip()
@@ -3090,8 +3121,35 @@ def _agy_raw(prompt, out_dir, tag, model, extra, sink):
         except ValueError:
             state["bad_line"] = line_s
             return True
-        if isinstance(event, dict) and event.get("event") == "result":
-            state["result"] = event.get("result")
+        if isinstance(event, dict):
+            ev_type = event.get("event")
+            if ev_type == "result":
+                state["result"] = event.get("result")
+            elif ev_type == "step_update":
+                su = event.get("step_update")
+                if isinstance(su, dict):
+                    stype = su.get("step_type")
+                    if stype == "agent_response":
+                        state["turn_denied_cmd"] = None
+                        state["turn_no_output_cmd"] = None
+                    elif stype == "tool":
+                        tname = str(su.get("tool_name") or "")
+                        tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                        params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
+                        st_low = str(su.get("state") or "").lower()
+                        is_cmd = tname in ("run_command", "shell", "bash")
+                        cmd_s = str(params.get("CommandLine") or params.get("command") or "").strip() if is_cmd else ""
+                        if st_low == "error":
+                            err_obj = tinfo.get("error") if isinstance(tinfo.get("error"), dict) else {}
+                            msg = str(err_obj.get("message") or "").strip()
+                            if msg:
+                                state["last_tool_err"] = msg
+                            if cmd_s:
+                                state["turn_denied_cmd"] = cmd_s
+                        elif st_low == "done" and is_cmd and cmd_s and "output" not in tinfo:
+                            # В headless agy отклонённый run_command иногда закрывается со state=DONE без output.
+                            if state["turn_no_output_cmd"] is None:
+                                state["turn_no_output_cmd"] = cmd_s
         return True
 
     rc, err, is_timed_out = _run_ndjson_stream(
@@ -3099,6 +3157,9 @@ def _agy_raw(prompt, out_dir, tag, model, extra, sink):
         (RUN if sink is None else sink)["timings"], on_line,
         heartbeat_msg=lambda quiet: f"  agy: {tag} нет событий {quiet:.0f} с (модель думает)",
     )
+    if isinstance(diag, dict):
+        diag["denied_cmd"] = state["turn_denied_cmd"] or state["turn_no_output_cmd"]
+        diag["tool_err"] = state["last_tool_err"]
     if is_timed_out:
         raise Stop(EXIT_INFRA, f"agy: {tag} не уложился в {REVIEW_TIMEOUT} с (review_timeout)")
     if rc != 0:
@@ -3113,8 +3174,10 @@ def _agy_raw(prompt, out_dir, tag, model, extra, sink):
 def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
     """Ревью/валидация через неинтерактивный agy в песочнице с сессионным read-only профилем.
     Охрана check_guards вокруг вызова (общая для всех транспортов), сырой поток в <tag>.raw.json, usage в токены
-    роли. Первичный вызов повторяется 1 раз при транзиентном сбое (`<tag>-retry.raw.json`). Пропущенные
-    итоговые строки — один догон --conversation <conversation_id>; без conversation_id — INFRA."""
+    роли. Первичный вызов повторяется 1 раз при транзиентном сбое (`<tag>-retry.raw.json`). При `denied_actions`
+    строго по `command` с известным `conversation_id` делается до AGY_DENIED_CMD_RECOVERIES догонов в той же
+    беседе (`<tag>-recover-N.raw.json`) с фидбеком об отклонённой команде. Пропущенные итоговые строки — один
+    догон --conversation <conversation_id>; без conversation_id — INFRA."""
     model = REVIEW_MODEL if model is None else model
     head, before = (git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)) if guards else (None, None)
     json_before = protected_json_snapshot(before) if guards else None
@@ -3126,7 +3189,7 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
             add_tokens(RUN["tokens"], tok)
             add_tokens(RUN["review_tokens"], tok)
 
-    def response_of(data, cur_tag):
+    def response_of(data, cur_tag, diag=None):
         status, text = data.get("status"), data.get("response")
         if status != "SUCCESS" or not isinstance(text, str) or not text.strip():
             parts = [f"status={status!r}"]
@@ -3140,27 +3203,56 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
             denied = data.get("denied_actions")
             if denied:
                 parts.append(f"denied_actions={json.dumps(denied, ensure_ascii=False)}")
+            if isinstance(diag, dict):
+                if diag.get("denied_cmd"):
+                    parts.append(f"command={diag['denied_cmd'][:200]!r}")
+                if diag.get("tool_err"):
+                    parts.append(f"TOOL_ERROR={diag['tool_err'][:300]!r}")
             raise Stop(EXIT_INFRA, f"agy: {cur_tag}: " + ", ".join(parts))
         return text
 
     def primary(cur_tag):
-        d = _agy_raw(prompt, out_dir, cur_tag, model, [], sink)
-        tok = agy_tokens(d.get("usage"))
-        add_tok(tok)
-        return d, tok, response_of(d, cur_tag)
+        diag = {}
+        d = _agy_raw(prompt, out_dir, cur_tag, model, [], sink, diag=diag)
+        prev_tok = agy_tokens(d.get("usage"))
+        add_tok(prev_tok)
+        rec_idx = 0
+        while _is_command_only_denied(d) and rec_idx < AGY_DENIED_CMD_RECOVERIES:
+            conv = d.get("conversation_id")
+            if not isinstance(conv, str) or not conv.strip():
+                break
+            rec_idx += 1
+            cmd_s = diag.get("denied_cmd") or ""
+            cmd_part = f" (`{cmd_s[:200]}`)" if cmd_s else ""
+            cmd_log = f": {cmd_s[:120]}" if cmd_s else ""
+            log(f"  agy: {cur_tag} прерван по denied_actions (command{cmd_log}), "
+                f"продолжаю беседу {conv} (попытка {rec_idx}/{AGY_DENIED_CMD_RECOVERIES})")
+            diag = {}
+            d = _agy_raw(
+                AGY_CMD_DENIED_NUDGE.format(cmd_part=cmd_part),
+                out_dir, f"{cur_tag}-recover-{rec_idx}", model, ["--conversation", conv], sink, diag=diag,
+            )
+            cur_tok = agy_tokens(d.get("usage"))
+            delta = {k: max(cur_tok[k] - prev_tok[k], 0) for k in prev_tok}
+            prev_tok = {k: max(cur_tok[k], prev_tok[k]) for k in prev_tok}
+            add_tok(delta)
+        final_tag = f"{cur_tag}-recover-{rec_idx}" if rec_idx else cur_tag
+        return d, prev_tok, response_of(d, final_tag, diag=diag)
 
     try:
-        data, first_tok, text = _with_review_retry("agy", tag, sink, primary)
+        data, last_tok, text = _with_review_retry("agy", tag, sink, primary)
         if needs_format_nudge(text, tag):
             conversation = data.get("conversation_id")
             if not conversation:
                 raise Stop(EXIT_INFRA, "agy: нет conversation_id для догона формата")
             log(f"  agy: в ответе {tag} нет итоговых строк, прошу формат в беседе {conversation}")
-            fmt = _agy_raw(REVIEW_FMT_NUDGE, out_dir, f"{tag}-fmt", model, ["--conversation", conversation], sink)
+            fmt_diag = {}
+            fmt = _agy_raw(REVIEW_FMT_NUDGE, out_dir, f"{tag}-fmt", model,
+                           ["--conversation", conversation], sink, diag=fmt_diag)
             fmt_tok = agy_tokens(fmt.get("usage"))
-            delta = {k: max(fmt_tok[k] - first_tok[k], 0) for k in first_tok}
+            delta = {k: max(fmt_tok[k] - last_tok[k], 0) for k in last_tok}
             add_tok(delta)
-            text = f"{text}\n\n{response_of(fmt, f'{tag}-fmt')}"
+            text = f"{text}\n\n{response_of(fmt, f'{tag}-fmt', diag=fmt_diag)}"
         return text
     finally:
         if guards:
@@ -3382,6 +3474,24 @@ def _raw_log_for(out_dir, tag, transport):
     return None
 
 
+def _raw_logs_for(out_dir, tag, transport):
+    """Все сырые логи активной попытки ревьюера (для agy включает догоны `<base>-recover-N.raw.json`)."""
+    primary = _raw_log_for(out_dir, tag, transport)
+    if primary is None:
+        return []
+    logs = [primary]
+    if transport == "agy" and primary.name.endswith(".raw.json"):
+        stem = primary.name[:-len(".raw.json")]
+        i = 1
+        while True:
+            cand = out_dir / f"{stem}-recover-{i}.raw.json"
+            if not cand.is_file():
+                break
+            logs.append(cand)
+            i += 1
+    return logs
+
+
 def _as_pos_int(val, default):
     if isinstance(val, int) and not isinstance(val, bool) and val > 0:
         return val
@@ -3521,12 +3631,15 @@ def _extract_tool_actions(raw_p, transport):
 
 
 def compute_read_coverage(raw_path, patch_path, transport):
-    """Фактическое покрытие чтения patch_path и число контекстных файлов внутри ROOT по сырому логу ревьюера.
+    """Фактическое покрытие чтения patch_path и число контекстных файлов внутри ROOT по сырому логу ревьюера
+    (принимает один путь либо список путей, например с догонами `<tag>-recover-N.raw.json` у agy).
     Возвращает None, если сырой лог отсутствует, это legacy single-JSON без tool-событий, либо patch_lines == 0."""
     if not raw_path or not patch_path:
         return None
-    raw_p, patch_p = Path(raw_path), Path(patch_path)
-    if not raw_p.is_file() or not patch_p.is_file():
+    raw_items = list(raw_path) if isinstance(raw_path, (list, tuple)) else [raw_path]
+    raw_paths = [Path(p) for p in raw_items if p and Path(p).is_file()]
+    patch_p = Path(patch_path)
+    if not raw_paths or not patch_p.is_file():
         return None
     try:
         patch_lines = len(patch_p.read_text(errors="replace").splitlines())
@@ -3534,10 +3647,16 @@ def compute_read_coverage(raw_path, patch_path, transport):
         return None
     if patch_lines == 0:
         return None
-    extracted = _extract_tool_actions(raw_p, transport)
-    if extracted is None:
+    read_calls, git_diff_calls, has_any = [], 0, False
+    for raw_p in raw_paths:
+        extracted = _extract_tool_actions(raw_p, transport)
+        if extracted is not None:
+            has_any = True
+            rc_part, gd_part = extracted
+            read_calls.extend(rc_part)
+            git_diff_calls += gd_part
+    if not has_any:
         return None
-    read_calls, git_diff_calls = extracted
 
     patch_resolved = patch_p.resolve()
     out_dir_resolved = patch_resolved.parent
@@ -3580,7 +3699,9 @@ def compute_read_coverage(raw_path, patch_path, transport):
 def _record_read_coverage(out_dir, patch, gap):
     """Записывает read_coverage в verdicts[0] (и review_sides в dual) и печатает warning при недочтении."""
     def check_side(tag, transport, is_full, label):
-        cov = compute_read_coverage(_raw_log_for(out_dir, tag, transport), patch, transport)
+        logs = _raw_logs_for(out_dir, tag, transport)
+        raw_arg = logs[0] if len(logs) == 1 else (logs or None)
+        cov = compute_read_coverage(raw_arg, patch, transport)
         if cov is not None and is_full and cov["ratio"] < 0.95 and cov["git_diff_calls"] == 0:
             log(f"  предупреждение: {label} прочитал {cov['read_lines']}/{cov['patch_lines']} строк "
                 f"{patch.name} ({cov['ratio']:.0%}) при COVERAGE: full")

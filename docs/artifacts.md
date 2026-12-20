@@ -44,7 +44,7 @@
 | `diff-N.patch` | Diff задачи (`git diff -D`: удалённые файлы одним заголовком; крупные файлы из `diff_collapse` свёрнуты со статистикой) |
 | `delta-0.patch` / `delta-N.patch` | Повторный гейт (`--after`): изменения после прошлого гейта (`delta-0.patch`); в раундах ответа: дельта правок раунда для валидации (`delta-N.patch`) |
 | `review-1.md` | Текст ревью (при `dual`: `review-1-a.md`, `review-1-b.md` + объединённый `review-1.md`) |
-| `review-1.raw.json` / `review-1.jsonl` | Сырой ответ ревьюера (`raw.json` пишется потоково с `flush` для `claude` и `agy`, `jsonl` для `opencode`; при повторе — `<tag>-retry.*`) |
+| `review-1.raw.json` / `review-1.jsonl` | Сырой ответ ревьюера (`raw.json` пишется потоково с `flush` для `claude` и `agy`, `jsonl` для `opencode`; при повторе — `<tag>-retry.*`, при догоне `agy` после `denied_actions` по `command` — `<tag>-recover-N.raw.json`) |
 | `state.json` | Атомарный чекпоинт незавершённого запуска (`SIGKILL`-восстановление для `--continue`; удаляется в `finish()`) |
 | `respond-N.md` / `validate-N.md` | Ответ исполнителя на ревью и валидация раунда |
 | `result.json` | Структурированный итог запуска (статус, находки, файлы, метрики, расходы) |
