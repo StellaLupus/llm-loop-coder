@@ -7809,3 +7809,227 @@ def test_run_lock_rejects_symlink_without_overwriting_target_and_dedups_same_pat
     locks, err = dl._acquire_run_locks()
     assert err is None and len(locks) == 1
     dl._release_run_locks(locks)
+
+
+def test_review_and_validate_prompts_specify_readonly_file_and_shell_contract(dl):
+    for prompt in (dl.REVIEW_PROMPT, dl.VALIDATE_PROMPT):
+        assert "read_file" in prompt
+        assert "wc" in prompt and "bash -c" in prompt and "nl" in prompt and "sed" in prompt
+        assert "git diff/log/show/status/grep" in prompt
+        assert "rg" in prompt
+
+
+def test_review_agy_command_denied_recovers_in_same_conversation_with_delta_tokens_and_fmt(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "count.txt"
+    beh = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    # Первая попытка: как в реальном agy — отклонённый wc -l со state=DONE без output, параллельный git log тоже без output
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 2, "step_type": "agent_response", "state": "DONE"}}}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 5, "step_type": "tool", "state": "DONE",
+        "tool_name": "run_command", "tool_info": {{"name": "run_command", "parameters": {{"CommandLine": "wc -l /tmp/delta-0.patch"}}}}}}}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 6, "step_type": "tool", "state": "DONE",
+        "tool_name": "run_command", "tool_info": {{"name": "run_command", "parameters": {{"CommandLine": "git log -n 5"}}}}}}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-1", "status": "SUCCESS", "response": "",
+        "usage": {{"input_tokens": 100, "output_tokens": 20, "thinking_tokens": 5, "cache_read_tokens": 0}},
+        "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+    }}}}))
+elif c == 2:
+    # Догон recover-1: ответ без итоговых строк -> сработает -fmt с дельтой от recover-1
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-1", "status": "SUCCESS", "response": "Всё проверено по коду, замечаний нет.",
+        "usage": {{"input_tokens": 160, "output_tokens": 50, "thinking_tokens": 15, "cache_read_tokens": 80}},
+    }}}}))
+else:
+    # Догон -fmt: кумулятивный usage в той же беседе
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-1", "status": "SUCCESS",
+        "response": "COVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE",
+        "usage": {{"input_tokens": 190, "output_tokens": 65, "thinking_tokens": 15, "cache_read_tokens": 140}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, beh))
+    run_dir = repo / ".llm-loop" / "r-agy-recover"
+    run_dir.mkdir(parents=True)
+
+    text = dl.review_agy("ревью", run_dir, "review-1")
+    assert "VERDICT: APPROVE" in text
+    assert counter.read_text() == "3"
+    assert dl.RUN["retries"] == 0
+    assert (run_dir / "review-1.raw.json").is_file()
+    assert (run_dir / "review-1-recover-1.raw.json").is_file()
+    assert (run_dir / "review-1-fmt.raw.json").is_file()
+
+    # Кумулятивные токены учтены ровно один раз (без задвоения между turn1, recover-1 и fmt)
+    assert dl.RUN["review_tokens"] == {
+        "input": 190, "output": 65, "reasoning": 15, "cache_read": 140, "cache_write": 0,
+    }
+    assert dl.RUN["tokens"] == dl.RUN["review_tokens"]
+
+    # Проверяем, что recover-1 получил --conversation conv-rec-1 и отклонённую команду wc -l (а не второй git log)
+    args_calls = [blk.strip().splitlines() for blk in args_file.read_text().split("---\n") if blk.strip()]
+    assert "--conversation" not in args_calls[0]
+    assert "--conversation" in args_calls[1] and "conv-rec-1" in args_calls[1]
+    assert "--conversation" in args_calls[2] and "conv-rec-1" in args_calls[2]
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert "wc -l /tmp/delta-0.patch" in stdin_calls[1]
+    assert "read_file" in stdin_calls[1]
+
+
+def test_review_agy_command_denied_recovers_on_second_attempt_and_stops_after_limit(dl, repo, tmp_path, monkeypatch):
+    # 1) Два подряд denied_actions (ERROR) -> успех на 2-м догоне (recover-2)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args2.txt", tmp_path / "stdin2.txt"
+    counter = tmp_path / "count2.txt"
+    beh_ok2 = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 56, "step_type": "tool", "state": "ERROR",
+        "tool_name": "run_command", "tool_info": {{"parameters": {{"CommandLine": "nl -ba foo.rs | sed -n 1,5p"}},
+        "error": {{"type": "TOOL_ERROR", "message": "user denied permission to run command"}}}}}}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-2", "status": "SUCCESS", "response": "",
+        "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+    }}}}))
+elif c == 2:
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 60, "step_type": "tool", "state": "ERROR",
+        "tool_name": "run_command", "tool_info": {{"parameters": {{"CommandLine": "bash -c 'grep foo bar'"}},
+        "error": {{"type": "TOOL_ERROR", "message": "user denied permission to run command"}}}}}}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-2", "status": "SUCCESS", "response": "",
+        "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-2", "status": "SUCCESS",
+        "response": "COVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE",
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, beh_ok2))
+    run_dir = repo / ".llm-loop" / "r-agy-rec2"
+    run_dir.mkdir(parents=True)
+    text = dl.review_agy("ревью", run_dir, "review-1")
+    assert text.endswith("VERDICT: APPROVE")
+    assert counter.read_text() == "3"
+    assert (run_dir / "review-1-recover-2.raw.json").is_file()
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert "nl -ba foo.rs | sed -n 1,5p" in stdin_calls[1]
+    assert "bash -c 'grep foo bar'" in stdin_calls[2]
+
+    # 2) Исчерпан лимит догонов (3 отказа подряд) -> INFRA без транзиентного ретрая, с командой и TOOL_ERROR в причине
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    counter3 = tmp_path / "count3.txt"
+    beh_exhaust = f"""
+c = int(open({str(counter3)!r}).read()) + 1 if os.path.exists({str(counter3)!r}) else 1
+open({str(counter3)!r}, 'w').write(str(c))
+print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 5, "step_type": "tool", "state": "ERROR",
+    "tool_name": "run_command", "tool_info": {{"parameters": {{"CommandLine": f"cargo test --step {{c}}"}},
+    "error": {{"type": "TOOL_ERROR", "message": "permission check failed for command: cargo test"}}}}}}}}))
+print(json.dumps({{"event": "result", "result": {{
+    "conversation_id": "conv-exhaust", "status": "SUCCESS", "response": "",
+    "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "args3.txt", tmp_path / "stdin3.txt", beh_exhaust))
+    run_dir3 = repo / ".llm-loop" / "r-agy-exhaust"
+    run_dir3.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc:
+        dl.review_agy("ревью", run_dir3, "review-1")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert counter3.read_text() == str(1 + dl.AGY_DENIED_CMD_RECOVERIES)
+    assert dl.RUN["retries"] == 0
+    assert "review-1-recover-2" in exc.value.reason
+    assert "denied_actions" in exc.value.reason
+    assert "cargo test --step 3" in exc.value.reason
+    assert "TOOL_ERROR=" in exc.value.reason
+
+
+def test_review_agy_no_recovery_on_non_command_denied_or_missing_conversation(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    for case_name, conv_id, denied in (
+        ("mixed-write", "conv-mix", [{"action": "command", "display_name": "Bash"}, {"action": "write_file", "display_name": "Edit"}]),
+        ("no-conv", "", [{"action": "command", "display_name": "Bash"}]),
+    ):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        counter = tmp_path / f"cnt-{case_name}.txt"
+        beh = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 3, "step_type": "tool", "state": "ERROR",
+    "tool_name": "run_command", "tool_info": {{"parameters": {{"CommandLine": "wc -l a.txt"}},
+    "error": {{"type": "TOOL_ERROR", "message": "denied policy"}}}}}}}}))
+print(json.dumps({{"event": "result", "result": {{
+    "conversation_id": {conv_id!r}, "status": "SUCCESS", "response": "",
+    "denied_actions": {denied!r},
+}}}}))
+"""
+        fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / f"a-{case_name}.txt", tmp_path / f"s-{case_name}.txt", beh))
+        run_dir = repo / ".llm-loop" / f"r-agy-{case_name}"
+        run_dir.mkdir(parents=True)
+        with pytest.raises(dl.Stop) as exc:
+            dl.review_agy("ревью", run_dir, "review-1")
+        assert exc.value.code == dl.EXIT_INFRA
+        assert counter.read_text() == "1"
+        assert dl.RUN["retries"] == 0
+        assert "wc -l a.txt" in exc.value.reason
+        assert "denied policy" in exc.value.reason
+
+
+def test_compute_read_coverage_merges_agy_recovery_logs(dl, repo, tmp_path, monkeypatch):
+    run_dir = tmp_path / "run-cov-rec"
+    run_dir.mkdir()
+    patch_p = run_dir / "diff-0.patch"
+    patch_p.write_text("\n".join(f"line {i}" for i in range(1, 1601)) + "\n")
+    ctx_file = repo / "src_ctx.py"
+    ctx_file.write_text("x = 1\n")
+
+    # review-1-a.raw.json: прочитал 1..800, затем прервался
+    (run_dir / "review-1-a.raw.json").write_text(json.dumps({
+        "event": "step_update",
+        "step_update": {"step_index": 4, "step_type": "tool", "state": "DONE", "tool_name": "read_file",
+                        "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 1, "EndLine": 800}}},
+    }) + "\n")
+    # review-1-a-recover-1.raw.json: дочитал 801..1600 + контекстный файл
+    (run_dir / "review-1-a-recover-1.raw.json").write_text("\n".join([
+        json.dumps({"event": "step_update",
+                    "step_update": {"step_index": 7, "step_type": "tool", "state": "DONE", "tool_name": "read_file",
+                                    "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 801, "EndLine": 1600}}}}),
+        json.dumps({"event": "step_update",
+                    "step_update": {"step_index": 8, "step_type": "tool", "state": "DONE", "tool_name": "read_file",
+                                    "tool_info": {"parameters": {"Path": str(ctx_file), "StartLine": 1, "EndLine": 10}}}}),
+    ]) + "\n")
+
+    logs = dl._raw_logs_for(run_dir, "review-1-a", "agy")
+    assert [p.name for p in logs] == ["review-1-a.raw.json", "review-1-a-recover-1.raw.json"]
+    cov = dl.compute_read_coverage(logs, patch_p, "agy")
+    assert cov == {
+        "patch_lines": 1600, "read_lines": 1600, "ratio": 1.0, "git_diff_calls": 0, "context_reads": 1,
+    }
+
+    # _record_read_coverage подхватывает recovery-логи и не печатает ложного warning о недочтении
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    dl.RUN["verdicts"] = [{"round": 1, "verdict": "APPROVE"}]
+    dl.RUN["review_sides"] = [
+        {"side": "A", "transport": "agy", "model": "gemini-helium-xhigh", "coverage": "full"},
+        {"side": "B", "transport": "agy", "model": "gemini-4-neon-high", "coverage": "full"},
+    ]
+    (run_dir / "review-1-b.raw.json").write_text("\n".join([
+        json.dumps({"event": "step_update",
+                    "step_update": {"step_index": 3, "step_type": "tool", "state": "DONE", "tool_name": "read_file",
+                                    "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 1, "EndLine": 800}}}}),
+        json.dumps({"event": "step_update",
+                    "step_update": {"step_index": 4, "step_type": "tool", "state": "DONE", "tool_name": "read_file",
+                                    "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 801, "EndLine": 1600}}}}),
+    ]) + "\n")
+    logged = []
+    monkeypatch.setattr(dl, "log", logged.append)
+    dl._record_read_coverage(run_dir, patch_p, gap=False)
+    assert dl.RUN["review_sides"][0]["read_coverage"]["ratio"] == 1.0
+    assert dl.RUN["verdicts"][0]["read_coverage"]["ratio"] == 1.0
+    assert not any("предупреждение:" in m for m in logged)
