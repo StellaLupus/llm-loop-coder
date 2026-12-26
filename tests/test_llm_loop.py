@@ -9215,10 +9215,17 @@ def test_protected_state_unreadable_top_level_runs_dir_and_nofollow_journal_read
     (run_dir / "review-1.md").write_text("**F1 (nit)**\nмелочь\n\nCOVERAGE: full\nNONBLOCKING: F1\nVERDICT: APPROVE")
     (dl.RUNS / "ledger.jsonl").write_text(json.dumps({"ts": "2026-03-02T12:00:00", "task": "t", "status": "PASS"}) + "\n")
 
+    called.clear()
     assert dl.latest_run() == run_dir
+    assert "result.json" in called
+
+    called.clear()
     assert len(dl.ledger_rows()) == 1
+    assert "ledger.jsonl" in called
+
+    called.clear()
     dl.leftovers(types.SimpleNamespace(runs=[str(run_dir)], since=None))
-    assert "result.json" in called and "ledger.jsonl" in called and "review-1.md" in called
+    assert "result.json" in called and "review-1.md" in called
 
     # 3. _read_text_nofollow() и _append_ledger() не зависают и отвергают FIFO (F3)
     fifo_read = tmp_path / "read.fifo"
@@ -9791,7 +9798,6 @@ def test_continue_from_main_root_into_worktree_after_main_head_moved_open_infra_
     # 1) Первичный запуск в pkt-2 останавливается в OPEN (rounds=0, CHANGES_REQUESTED)
     def exec_open(tag):
         (dl.ROOT / "a.txt").write_text("draft-from-pkt-2\n")
-        # Добавляем локальный .llm-loop.toml, игнорируемый или неотслеживаемый? Лучше записать после первого запуска.
 
     stub(dl, monkeypatch, exec_open, lambda tag: CHANGES)
     assert dl.run(ns(worktree="pkt-2", task="задача для pkt-2", rounds=0)) == dl.EXIT_OPEN
@@ -9877,8 +9883,14 @@ def test_continue_from_main_root_into_worktree_after_main_head_moved_open_infra_
         stub(dl, monkeypatch,
              lambda tag: (seen_sigkill.append(dl.ROOT.resolve()), (dl.ROOT / "a.txt").write_text("after-sigkill\n")),
              lambda tag: APPROVE)
+        pkt2_before_sigkill = {d.name for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir()}
         assert dl.run(ns(task=None, cont="pkt-2")) == dl.EXIT_PASS
         assert seen_sigkill == [wt2.resolve()]
+        new_sigkill_runs = [d for d in (dl.RUNS / "wt" / "pkt-2").iterdir()
+                            if d.is_dir() and d.name not in pkt2_before_sigkill]
+        assert len(new_sigkill_runs) == 1
+        sigkill_res = json.loads((new_sigkill_runs[0] / "result.json").read_text())
+        assert sigkill_res["continued_from"] == sigkill_dir.name
     finally:
         dl._release_run_locks([(pkt3_ex, None, False), (runs_sh, None, False)])
 
@@ -9892,20 +9904,29 @@ def test_continue_from_other_worktree_into_main_root(dl, repo, tmp_path, monkeyp
     main_run_dir = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1]
     assert json.loads((main_run_dir / "result.json").read_text())["worktree"] is None
 
-    # Вызываем --continue изнутри другого linked worktree -> переключается в MAIN_ROOT
+    # Вызываем --continue изнутри другого linked worktree со своим .llm-loop.toml -> переключается в MAIN_ROOT
+    # без .llm-loop.toml и сбрасывает конфиг к MAIN_ROOT/GLOBAL_CONFIG
     other_wt = tmp_path.parent / f"{tmp_path.name}-other-wt"
     dl.git("worktree", "add", "--detach", str(other_wt), "HEAD")
+    (other_wt / ".llm-loop.toml").write_text('check_cmd = "false"\n')
     seen_roots = []
     stub(dl, monkeypatch,
          lambda tag: (seen_roots.append(dl.ROOT.resolve()), (dl.ROOT / "a.txt").write_text("main-done\n")),
          lambda tag: APPROVE)
+    global_cfg = tmp_path.parent / f"{tmp_path.name}-global-main.toml"
+    global_cfg.write_text('check_cmd = "true"\n')
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", global_cfg)
     with dl.in_worktree(other_wt):
+        assert dl.CHECK_CMD == "false"
         assert dl.run(ns(task=None, cont=main_run_dir.name)) == dl.EXIT_PASS
-    assert seen_roots == [] or seen_roots == [repo.resolve()]
+    assert seen_roots == []
     # Новый запуск создан в RUNS/, а не в RUNS/wt/
     main_runs = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")
     assert len(main_runs) == 2
-    assert json.loads((main_runs[-1] / "result.json").read_text())["worktree"] is None
+    last_main_res = json.loads((main_runs[-1] / "result.json").read_text())
+    assert last_main_res["worktree"] is None
+    assert last_main_res["continued_from"] == main_run_dir.name
+    assert last_main_res["check_cmd"] == "true"
 
 
 def test_continue_worktree_validation_refusals_and_moved_head_hint(dl, repo, tmp_path, monkeypatch, capsys):
@@ -10037,6 +10058,277 @@ def test_config_template_includes_worktree_setup_cmd_and_serialize_checks(dl, re
     cfg = dl.load_config()
     assert cfg["serialize_checks"] is True
     assert cfg["worktree_setup_cmd"] == ""
+
+
+# ---------- 3.1 merge_checkbox_blob, plan_worktree_land и точечные хвосты ----------
+
+def test_merge_checkbox_blob_valid_lf_crlf_nested_and_no_trailing_nl(dl):
+    # Смежные и несмежные переключения с LF, вложенными отступами и без финального \n
+    base = b"# Tasks\n- [ ] 1.1 first\n- [ ] 1.2 second\n  - [ ] 1.2.1 nested\n- [ ] 1.3 last"
+    head = b"# Tasks\n- [x] 1.1 first\n- [ ] 1.2 second\n  - [ ] 1.2.1 nested\n- [ ] 1.3 last"
+    run = b"# Tasks\n- [ ] 1.1 first\n- [x] 1.2 second\n  - [x] 1.2.1 nested\n- [x] 1.3 last"
+    expected = b"# Tasks\n- [x] 1.1 first\n- [x] 1.2 second\n  - [x] 1.2.1 nested\n- [x] 1.3 last"
+    assert dl.merge_checkbox_blob(base, head, run) == expected
+
+    # Сохранение CRLF
+    base_crlf = b"# Tasks\r\n- [ ] 1.1 a\r\n- [ ] 1.2 b\r\n"
+    head_crlf = b"# Tasks\r\n- [x] 1.1 a\r\n- [ ] 1.2 b\r\n"
+    run_crlf = b"# Tasks\r\n- [ ] 1.1 a\r\n- [x] 1.2 b\r\n"
+    expected_crlf = b"# Tasks\r\n- [x] 1.1 a\r\n- [x] 1.2 b\r\n"
+    assert dl.merge_checkbox_blob(base_crlf, head_crlf, run_crlf) == expected_crlf
+
+
+@pytest.mark.parametrize("case,base,head,run", [
+    ("same_line_both_checked", b"- [ ] a\n", b"- [x] a\n", b"- [x] a\n"),
+    ("uncheck_head", b"- [x] a\n- [ ] b\n", b"- [ ] a\n- [ ] b\n", b"- [x] a\n- [x] b\n"),
+    ("uncheck_run", b"- [x] a\n- [ ] b\n", b"- [x] a\n- [x] b\n", b"- [ ] a\n- [ ] b\n"),
+    ("uppercase_X", b"- [ ] a\n", b"- [X] a\n", b"- [ ] a\n"),
+    ("text_change", b"- [ ] a\n", b"- [x] a!\n", b"- [ ] a\n"),
+    ("space_change", b"- [ ] a\n", b"- [x]  a\n", b"- [ ] a\n"),
+    ("crlf_to_lf", b"- [ ] a\r\n- [ ] b\r\n", b"- [x] a\n- [ ] b\r\n", b"- [ ] a\r\n- [x] b\r\n"),
+    ("line_count_added", b"- [ ] a\n", b"- [x] a\n", b"- [ ] a\nextra\n"),
+    ("invalid_utf8", b"\xff\xfe\n", b"\xff\xfe\n", b"\xff\xfe\n"),
+    ("non_checkbox_line_edit", b"hello\n- [ ] a\n", b"world\n- [ ] a\n", b"hello\n- [x] a\n"),
+])
+def test_merge_checkbox_blob_rejects_invalid_changes(dl, case, base, head, run):
+    assert dl.merge_checkbox_blob(base, head, run) is None, case
+
+
+def _make_tree_from_files(dl, repo, base_tree, updates=None, deletions=(), modes=None, symlinks=None):
+    """Создаёт git tree-объект в MAIN_ROOT без модификации рабочего дерева и рабочего .git/index."""
+    with dl.tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "idx")}
+        subprocess.run(["git", "-C", str(repo), "read-tree", base_tree], check=True, env=env)
+        for p in deletions:
+            subprocess.run(["git", "-C", str(repo), "update-index", "--force-remove", "--", p],
+                           check=True, env=env)
+        for p, content in (updates or {}).items():
+            raw = content.encode("utf-8") if isinstance(content, str) else content
+            oid = subprocess.run(
+                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                input=raw, capture_output=True, check=True,
+            ).stdout.decode().strip()
+            mode = (modes or {}).get(p, "100644")
+            subprocess.run(["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"{mode},{oid},{p}"],
+                           check=True, env=env)
+        for p, target in (symlinks or {}).items():
+            oid = subprocess.run(
+                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                input=target.encode("utf-8"), capture_output=True, check=True,
+            ).stdout.decode().strip()
+            subprocess.run(["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"120000,{oid},{p}"],
+                           check=True, env=env)
+        return subprocess.check_output(["git", "-C", str(repo), "write-tree"], text=True, env=env).strip()
+
+
+def test_plan_worktree_land_fast_path_and_disjoint_code(dl, repo):
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    run_tree = _make_tree_from_files(dl, repo, base_tree, {"src/pkt2.py": "x = 2\n"})
+
+    # Быстрый путь: head_tree == base_tree
+    assert dl.plan_worktree_land(base_tree, base_tree, run_tree, ["src/pkt2.py"]) == ("fast", run_tree)
+
+    # Непересекающиеся файлы кода: head_tree изменил src/pkt1.py, run_tree изменил src/pkt2.py
+    head_tree = _make_tree_from_files(dl, repo, base_tree, {"src/pkt1.py": "x = 1\n"})
+    idx_before = (repo / ".git" / "index").read_bytes()
+    status_before = sh(repo, "git", "status", "--porcelain")
+
+    mode, target_tree = dl.plan_worktree_land(base_tree, head_tree, run_tree, ["src/pkt2.py"])
+    assert mode == "merged"
+    assert dl.changed_files(head_tree, target_tree) == ["src/pkt2.py"]
+    assert sh(repo, "git", "cat-file", "blob", f"{target_tree}:src/pkt1.py") == "x = 1\n"
+    assert sh(repo, "git", "cat-file", "blob", f"{target_tree}:src/pkt2.py") == "x = 2\n"
+    # Рабочее дерево и рабочий .git/index MAIN_ROOT не тронуты
+    assert (repo / ".git" / "index").read_bytes() == idx_before
+    assert sh(repo, "git", "status", "--porcelain") == status_before
+
+
+def test_plan_worktree_land_adjacent_and_nonadjacent_md_checkboxes_lf_and_crlf(dl, repo):
+    base_tasks_lf = "# Tasks\n- [ ] 1.1 a\n- [ ] 1.2 b\n  - [ ] 1.2.1 sub\n\n- [ ] 2.1 far\n"
+    base_tasks_crlf = "# CRLF\r\n- [ ] 3.1 c\r\n- [ ] 3.2 d\r\n"
+    (repo / "tasks.md").write_bytes(base_tasks_lf.encode("utf-8"))
+    (repo / "tasks_crlf.md").write_bytes(base_tasks_crlf.encode("utf-8"))
+    sh(repo, "git", "add", "tasks.md", "tasks_crlf.md")
+    sh(repo, "git", "commit", "-qm", "add tasks")
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+
+    # pkt-1 отметил соседнюю строку 1.1 и строку 3.1 (CRLF) + код pkt1.py
+    head_tree = _make_tree_from_files(dl, repo, base_tree, {
+        "tasks.md": base_tasks_lf.replace("- [ ] 1.1 a", "- [x] 1.1 a"),
+        "tasks_crlf.md": base_tasks_crlf.replace("- [ ] 3.1 c", "- [x] 3.1 c"),
+        "src/pkt1.py": "one = 1\n",
+    })
+    # pkt-2 отметил соседнюю строку 1.2, вложенную 1.2.1, далёкую 2.1 и 3.2 (CRLF) + код pkt2.py
+    run_tree = _make_tree_from_files(dl, repo, base_tree, {
+        "tasks.md": (base_tasks_lf
+                     .replace("- [ ] 1.2 b", "- [x] 1.2 b")
+                     .replace("  - [ ] 1.2.1 sub", "  - [x] 1.2.1 sub")
+                     .replace("- [ ] 2.1 far", "- [x] 2.1 far")),
+        "tasks_crlf.md": base_tasks_crlf.replace("- [ ] 3.2 d", "- [x] 3.2 d"),
+        "src/pkt2.py": "two = 2\n",
+    })
+
+    # Проверяем, что обычный git merge-tree на смежных строках действительно возвращает rc == 1
+    mt_probe = subprocess.run(
+        ["git", "-C", str(repo), "merge-tree", "--write-tree", "--name-only", "-z",
+         "--no-messages", f"--merge-base={base_tree}", head_tree, run_tree],
+        capture_output=True, text=True,
+    )
+    assert mt_probe.returncode == 1
+
+    mode, target_tree = dl.plan_worktree_land(
+        base_tree, head_tree, run_tree, ["tasks.md", "tasks_crlf.md", "src/pkt2.py"],
+    )
+    assert mode == "merged"
+    assert set(dl.changed_files(head_tree, target_tree)) == {"tasks.md", "tasks_crlf.md", "src/pkt2.py"}
+
+    merged_lf = subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", f"{target_tree}:tasks.md"])
+    merged_crlf = subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", f"{target_tree}:tasks_crlf.md"])
+    assert b"<<<<<<<" not in merged_lf and b"<<<<<<<" not in merged_crlf
+    assert merged_lf == (
+        b"# Tasks\n- [x] 1.1 a\n- [x] 1.2 b\n  - [x] 1.2.1 sub\n\n- [x] 2.1 far\n"
+    )
+    assert merged_crlf == b"# CRLF\r\n- [x] 3.1 c\r\n- [x] 3.2 d\r\n"
+
+
+def test_plan_worktree_land_open_refusals(dl, repo):
+    (repo / "src").mkdir()
+    (repo / "src" / "lib.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n")
+    (repo / "tasks.md").write_text("- [ ] 1.1 a\n- [ ] 1.2 b\n- [x] 1.3 done\n")
+    sh(repo, "git", "add", "src/lib.py", "tasks.md")
+    sh(repo, "git", "commit", "-qm", "base")
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+
+    # 1) Пересечение не-.md файла (даже если правки далеко друг от друга и git merge-tree вернул бы rc==0)
+    h_py = _make_tree_from_files(dl, repo, base_tree, {"src/lib.py": "a = 10\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n"})
+    r_py = _make_tree_from_files(dl, repo, base_tree, {"src/lib.py": "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 60\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_py, r_py, ["src/lib.py"])
+    assert exc.value.code == dl.EXIT_OPEN
+    assert "src/lib.py" in exc.value.reason
+
+    # 2) Правка одной и той же строки чекбокса обоими пакетами
+    h_same = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [x] 1.1 a\n- [ ] 1.2 b\n- [x] 1.3 done\n"})
+    r_same = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [x] 1.1 a\n- [ ] 1.2 b\n- [x] 1.3 done\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_same, r_same, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+    assert "tasks.md" in exc.value.reason
+
+    # 3) Обратное снятие [x] -> [ ]
+    h_ok = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [x] 1.1 a\n- [ ] 1.2 b\n- [x] 1.3 done\n"})
+    r_uncheck = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [ ] 1.1 a\n- [x] 1.2 b\n- [ ] 1.3 done\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_uncheck, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+    # 4) Добавление строки в *.md
+    r_addline = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [ ] 1.1 a\n- [x] 1.2 b\n- [x] 1.3 done\nnote\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_addline, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+    # 5) Смена режима 100644 -> 100755
+    r_mode = _make_tree_from_files(
+        dl, repo, base_tree,
+        {"tasks.md": "- [ ] 1.1 a\n- [x] 1.2 b\n- [x] 1.3 done\n"},
+        modes={"tasks.md": "100755"},
+    )
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_mode, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+    assert "tasks.md" in exc.value.reason
+
+    # 6) Симлинк 120000 на *.md
+    r_sym = _make_tree_from_files(dl, repo, base_tree, symlinks={"tasks.md": "other.md"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_sym, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+    # 7) Удаление и создание *.md
+    r_del = _make_tree_from_files(dl, repo, base_tree, deletions=("tasks.md",))
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_del, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+    h_new = _make_tree_from_files(dl, repo, base_tree, {"new.md": "- [x] 1\n"})
+    r_new = _make_tree_from_files(dl, repo, base_tree, {"new.md": "- [ ] 1\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_new, r_new, ["new.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+
+def test_plan_worktree_land_infra_on_merge_tree_rc_gt_1(dl, repo, monkeypatch):
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    head_tree = _make_tree_from_files(dl, repo, base_tree, {"h.txt": "h\n"})
+    run_tree = _make_tree_from_files(dl, repo, base_tree, {"r.txt": "r\n"})
+
+    orig_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "merge-tree" in cmd:
+            return subprocess.CompletedProcess(cmd, 129, stdout="", stderr="error: unknown option `merge-base'")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dl.subprocess, "run", fake_run)
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, head_tree, run_tree, ["r.txt"], patch_hint="/tmp/run/diff-0.patch")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert "git >= 2.40" in exc.value.reason
+    assert "/tmp/run/diff-0.patch" in exc.value.reason
+
+
+def test_tails_in_worktree_list_rm_finish_and_executor_config(dl, repo, tmp_path, monkeypatch, capsys):
+    # 1) finish() не дублирует "SAFETY: SAFETY:" при сбое _append_ledger
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_fifo = dl.RUNS / "20260303-130001-safety-prefix"
+    out_fifo.mkdir(parents=True)
+    ledger_fifo = dl.RUNS / "ledger.jsonl"
+    ledger_fifo.unlink(missing_ok=True)
+    os.mkfifo(ledger_fifo)
+    try:
+        assert dl.finish(out_fifo, "fifo", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        summary_text = (out_fifo / "summary.md").read_text()
+        assert summary_text.startswith("SAFETY: ")
+        assert not summary_text.startswith("SAFETY: SAFETY:")
+    finally:
+        ledger_fifo.unlink(missing_ok=True)
+
+    # 2) executor_config не добавляет allow для global_skill_dirs под _external_locked_paths (например, RUNS)
+    skill_inside_runs = dl.RUNS / "skills"
+    skill_inside_runs.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dl, "global_skill_dirs", lambda: [skill_inside_runs])
+    cfg = dl.executor_config(dl.PROTECTED)
+    ext = cfg["permission"]["external_directory"]
+    assert f"{skill_inside_runs}/**" not in ext
+
+    # 3) worktree_list: симлинк на worktrees_root() -> EXIT_SAFETY
+    wt_root = dl.worktrees_root()
+    wt_root.parent.mkdir(parents=True, exist_ok=True)
+    real_dir = tmp_path / "real-wt-root"
+    real_dir.mkdir()
+    wt_root.symlink_to(real_dir)
+    try:
+        capsys.readouterr()
+        assert dl.worktree_list(types.SimpleNamespace()) == dl.EXIT_SAFETY
+        assert "SAFETY" in capsys.readouterr().err
+    finally:
+        wt_root.unlink()
+
+    # 4) worktree_rm: подсказывает diff-<rounds>.patch с откатом на diff-0.patch
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("from-rm-test\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-rm-diff", task="rm diff test")) == dl.EXIT_PASS
+    run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-rm-diff").iterdir() if d.is_dir())[-1]
+    res_p = run_dir / "result.json"
+    res_data = json.loads(res_p.read_text())
+    res_data["rounds"] = 1
+    res_p.write_text(json.dumps(res_data))
+    (run_dir / "diff-1.patch").write_text("diff --git a/a.txt b/a.txt\n")
+    capsys.readouterr()
+    assert dl.worktree_rm(types.SimpleNamespace(target="pkt-rm-diff")) == 0
+    out_rm = capsys.readouterr().out
+    assert str(run_dir / "diff-1.patch") in out_rm
+
 
 
 
