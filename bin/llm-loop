@@ -1282,8 +1282,8 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
     rule(".llm-loop/**", "deny")
 
     ext_dir = {}
-    ext_locked = _external_locked_paths(protected)
-    for p, is_dir_like in ext_locked:
+
+    def _emit_ext_deny(p, is_dir_like):
         if is_dir_like:
             if not p.exists():
                 ext_dir.pop(str(p), None)
@@ -1293,26 +1293,37 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
             pat = str(p)
         ext_dir.pop(pat, None)
         ext_dir[pat] = "deny"
+
+    ext_locked = _external_locked_paths(protected)
+    for p, is_dir_like in ext_locked:
+        _emit_ext_deny(p, is_dir_like)
     if out_dir is not None:
         pat = f"{Path(out_dir)}/**"
         ext_dir.pop(pat, None)
         ext_dir[pat] = "allow"
     blocked_dirs = []
+    blocked_entries = []
     for p, is_dir_like in ext_locked:
+        p_cands = [p]
+        try:
+            p_cands.append(p.resolve())
+        except (OSError, RuntimeError):
+            pass
+        blocked_entries.append((p, is_dir_like, p_cands))
         if is_dir_like:
-            blocked_dirs.append(p)
-            try:
-                blocked_dirs.append(p.resolve())
-            except (OSError, RuntimeError):
-                pass
+            blocked_dirs.extend(p_cands)
     for entry in protected:
         ap = Path(entry).expanduser()
         if ap.is_absolute():
-            blocked_dirs.append(ap)
+            ap_cands = [ap]
             try:
-                blocked_dirs.append(ap.resolve())
+                ap_cands.append(ap.resolve())
             except (OSError, RuntimeError):
                 pass
+            is_dir_like = ap.is_dir() or str(entry).endswith("/") or not ap.exists()
+            blocked_entries.append((ap, is_dir_like, ap_cands))
+            if is_dir_like:
+                blocked_dirs.extend(ap_cands)
     for d in global_skill_dirs():
         cands = [d]
         try:
@@ -1324,6 +1335,9 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
         pat = f"{d}/**"
         ext_dir.pop(pat, None)
         ext_dir[pat] = "allow"
+        for bp_path, bp_is_dir, bp_cands in blocked_entries:
+            if any(bp.is_relative_to(c) for bp in bp_cands for c in cands):
+                _emit_ext_deny(bp_path, bp_is_dir)
 
     perm = {"bash": {"git push*": "deny", "git commit*": "deny", "git tag*": "deny", "git config*": "deny",
                      "git worktree*": "deny", "gh *": "deny"},
@@ -6688,7 +6702,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     return finish(out_dir, task, EXIT_PASS, reason)
 
 
-def latest_run():
+def latest_run(empty_hint=""):
     cur_root = ROOT.resolve()
     slug = worktree_slug()
     is_main = (slug is None)
@@ -6713,7 +6727,7 @@ def latest_run():
             elif own_slot_dir is not None and d.parent.resolve() == own_slot_dir:
                 matched.append(d)
     if not matched:
-        die(EXIT_USAGE, "нет запусков с result.json")
+        die(EXIT_USAGE, f"нет запусков с result.json{empty_hint}")
     return matched[-1]
 
 
@@ -6844,7 +6858,7 @@ def plan_worktree_land(base_tree, head_tree, run_tree, run_files, *, patch_hint=
         raise Stop(EXIT_INFRA, msg)
 
     conflicted = tokens[1:] if mt_res.returncode == 1 else []
-    if mt_res.returncode == 1 and (not md_merges or not set(conflicted) <= set(md_merges)):
+    if mt_res.returncode == 1 and (not conflicted or not md_merges or not set(conflicted) <= set(md_merges)):
         conflict_list = sorted(set(conflicted) | set(common))
         raise Stop(EXIT_OPEN, f"конфликт слияния с текущей веткой: {', '.join(conflict_list)}")
 
@@ -6882,55 +6896,438 @@ def plan_worktree_land(base_tree, head_tree, run_tree, run_files, *, patch_hint=
     return ("merged", target_tree)
 
 
+def _uncommitted_wt_runs_hint():
+    """Собирает короткую подсказку по незакоммиченным запускам в RUNS/wt/*/* для вызова commit без <RUN> в MAIN_ROOT."""
+    wt_root = RUNS / "wt"
+    if not wt_root.is_dir() or wt_root.is_symlink():
+        return ""
+    labels = []
+    seen = set()
+    try:
+        slots = sorted(wt_root.iterdir(), key=lambda x: x.name)
+    except OSError:
+        return ""
+    for slot in slots:
+        if slot.is_symlink() or not slot.is_dir():
+            continue
+        try:
+            run_dirs = sorted(slot.iterdir(), key=lambda x: x.name)
+        except OSError:
+            continue
+        for run_d in run_dirs:
+            if run_d.is_symlink() or not run_d.is_dir():
+                continue
+            res_p = run_d / "result.json"
+            try:
+                res = json.loads(_read_text_nofollow(res_p))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(res, dict) or res.get("run_dir") != str(run_d.resolve()):
+                continue
+            if res.get("commit") or res.get("review_only"):
+                continue
+            status = res.get("status")
+            if not (status == "PASS" or (status == "OPEN" and res.get("checks_rc") == 0)):
+                continue
+            wt_name = res.get("worktree_name")
+            label = wt_name if isinstance(wt_name, str) and wt_name else run_d.name
+            if label not in seen:
+                seen.add(label)
+                labels.append(label)
+    if not labels:
+        return ""
+    if len(labels) == 1:
+        return f'; незакоммиченные запуски в worktree: llm-loop commit {shlex.quote(labels[0])} -m "..."'
+    shown = ", ".join(labels[:5]) + (" ..." if len(labels) > 5 else "")
+    return f'; незакоммиченные запуски в worktree: {shown} (например: llm-loop commit {shlex.quote(labels[0])} -m "...")'
+
+
+def _commit_local(args, out_dir, res_path, result, wt_hint=""):
+    if result.get("review_only"):
+        die(
+            EXIT_USAGE,
+            f"запуск {out_dir.name} — финальный гейт (--review-only), его не коммитят"
+            + ("" if args.run else f'; укажите <RUN|name> (например: llm-loop commit <каталог_или_слот> -m "..."){wt_hint}'),
+        )
+    if args.accept_open:
+        if result.get("status") != "OPEN":
+            die(EXIT_OPEN, f"запуск {out_dir.name}: --accept-open только для OPEN, а не {result.get('status')}")
+        if result.get("checks_rc") != 0:
+            die(EXIT_OPEN, f"запуск {out_dir.name}: проверки не зелёные (rc={result.get('checks_rc')}): принять нельзя")
+    elif result.get("status") != "PASS":
+        die(EXIT_OPEN, f"запуск {out_dir.name}: коммитить нельзя — статус {result.get('status')} (для решения арбитра: --accept-open)")
+    if result.get("commit"):
+        die(EXIT_OPEN, f"запуск {out_dir.name} уже закоммичен: {result['commit']}" + ("" if args.run else wt_hint))
+    if re.search(r"co-authored-by", args.message, re.I):
+        die(EXIT_SAFETY, f"запуск {out_dir.name}: в сообщении коммита не должно быть Co-Authored-By (правило пользователя)")
+    files = result.get("files")
+    if not files:
+        die(EXIT_OPEN, f"запуск {out_dir.name}: в result.json нет файлов")
+    locks, lock_err = _acquire_run_locks()
+    if lock_err is not None:
+        die(EXIT_SAFETY, lock_err)
+    try:
+        # Файлы запуска в индексе допустимы (исполнитель мог сделать git mv): их содержимое сверяет проверка дерева.
+        foreign = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1]) - set(files)
+        if foreign:
+            die(EXIT_SAFETY, f"запуск {out_dir.name}: в индексе изменения не из запуска: {sorted(foreign)}; сначала разберитесь с ними")
+        if not result.get("tree") or snapshot_tree() != result["tree"]:
+            die(EXIT_SAFETY, f"запуск {out_dir.name}: дерево изменилось после ревью: коммит не того, что смотрели. Нужен новый прогон")
+        git("reset", "-q", "--", *files)  # иначе add старого пути после git mv падает: его нет ни в индексе, ни в дереве
+        git("add", "-A", "--", *files)
+        staged = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1])
+        if staged != set(files):
+            git("reset", "-q")
+            die(EXIT_SAFETY, f"запуск {out_dir.name}: индекс не совпал с результатом запуска: {sorted(staged ^ set(files))}")
+        try:
+            git("commit", "-q", "-m", args.message)
+        except subprocess.CalledProcessError:
+            die(EXIT_INFRA, f"запуск {out_dir.name}: git commit упал (хуки?); индекс оставлен как есть")
+        sha = git("rev-parse", "HEAD").strip()
+        result["commit"] = sha
+        if args.accept_open:
+            result["accepted_open"] = {"reason": args.reason, "open_findings": result["open_findings"]}
+        try:
+            atomic_write_json(res_path, result)
+        except Stop as e:
+            die(e.code, e.reason)
+        print(f"commit {sha[:9]} ({len(files)} файлов)")
+        return 0
+    finally:
+        _release_run_locks(locks)
+
+
+def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
+    rnd = result.get("rounds")
+    patch_name = f"diff-{rnd}.patch" if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd > 0 else "diff-0.patch"
+    patch_path = out_dir / patch_name
+    if not patch_path.exists():
+        patch_path = out_dir / "diff-0.patch"
+
+    if result.get("review_only"):
+        die(EXIT_USAGE, f"запуск {out_dir.name} — финальный гейт (--review-only), его не коммитят")
+    if args.accept_open:
+        if result.get("status") != "OPEN":
+            die(EXIT_OPEN, f"запуск {out_dir.name}: --accept-open только для OPEN, а не {result.get('status')}")
+        if result.get("checks_rc") != 0:
+            die(EXIT_OPEN, f"запуск {out_dir.name}: проверки не зелёные (rc={result.get('checks_rc')}): принять нельзя")
+    elif result.get("status") != "PASS":
+        die(EXIT_OPEN, f"запуск {out_dir.name}: коммитить нельзя — статус {result.get('status')} (для решения арбитра: --accept-open)")
+    if result.get("commit"):
+        die(EXIT_OPEN, f"запуск {out_dir.name} уже закоммичен: {result['commit']}")
+    if re.search(r"co-authored-by", args.message, re.I):
+        die(EXIT_SAFETY, f"запуск {out_dir.name}: в сообщении коммита не должно быть Co-Authored-By (правило пользователя)")
+    files = result.get("files")
+    if not files or not isinstance(files, list):
+        die(EXIT_OPEN, f"запуск {out_dir.name}: в result.json нет файлов")
+    base_tree = result.get("base_tree")
+    run_tree = result.get("tree")
+    orig_wt_head = result.get("head")
+    if not all(isinstance(x, str) and x for x in (base_tree, run_tree, orig_wt_head)):
+        die(EXIT_SAFETY, f"SAFETY: в result.json ({out_dir.name}) отсутствуют base_tree/tree/head; патч запуска сохранён: {patch_path}")
+
+    wt_root = worktrees_root()
+    slot_dir = wt_root / wt_name
+    wt = slot_dir / MAIN_ROOT.name
+    slot_ok = bool(WORKTREE_NAME_RE.fullmatch(wt_name))
+    if slot_ok:
+        for path, stop in ((wt_root, state_home()), (slot_dir, wt_root), (wt, slot_dir)):
+            if _check_no_symlink_components(path, stop_at=stop) is not None:
+                slot_ok = False
+                break
+    if slot_ok and ((wt / ".git").is_symlink() or not wt.is_dir()):
+        slot_ok = False
+    if slot_ok:
+        try:
+            slot_ok = (Path(wt_str).resolve() == wt.resolve()) and is_linked_worktree(wt)
+        except (OSError, RuntimeError):
+            slot_ok = False
+    if not slot_ok:
+        die(EXIT_SAFETY, f"SAFETY: управляемый worktree {wt_name!r} ({wt}) отсутствует или повреждён; патч запуска сохранён: {patch_path}")
+
+    dirty_main = git("status", "--porcelain").strip()
+    if dirty_main:
+        die(EXIT_SAFETY, f"SAFETY: основной репозиторий не чист — закоммитьте или уберите локальные правки перед посадкой {out_dir.name}:\n{dirty_main[:600]}")
+
+    locks = []
+    if fcntl is not None:
+        main_lock = git_common_dir(MAIN_ROOT) / "llm-loop.lock"
+        wt_lock = git_common_dir(MAIN_ROOT) / "llm-loop-locks" / f"{wt_name}.lock"
+        meta_payload = (json.dumps({
+            "pid": os.getpid(),
+            "run_dir": str(out_dir),
+            "worktree": str(wt.resolve()),
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }, ensure_ascii=False) + "\n").encode("utf-8")
+        for lp in (main_lock, wt_lock):
+            try:
+                fd = _open_flock(lp, shared=False, blocking=False, create=True)
+            except Stop as e:
+                _release_run_locks(locks)
+                die(EXIT_SAFETY, e.reason)
+            except BlockingIOError:
+                _release_run_locks(locks)
+                holder = _format_lock_holder(_read_lock_meta(lp))
+                holder_s = f" ({holder})" if holder else ""
+                die(EXIT_SAFETY, f"SAFETY: замок {lp} занят другим запуском{holder_s}")
+            if fd is not None:
+                _write_lock_fd(fd, meta_payload)
+                locks.append((fd, lp, True))
+
+    try:
+        h_main = git("rev-parse", "HEAD").strip()
+        head_tree = git("rev-parse", "HEAD^{tree}").strip()
+        if not tree_exists(base_tree) or not tree_exists(run_tree):
+            die(EXIT_SAFETY, f"SAFETY: git-объект дерева запуска {out_dir.name} не найден; патч запуска сохранён: {patch_path}")
+
+        try:
+            mode, target_tree = plan_worktree_land(base_tree, head_tree, run_tree, files, patch_hint=patch_path)
+        except Stop as e:
+            die(e.code, e.reason)
+
+        with in_worktree(wt, discover_mcp=False):
+            wt_head = git("rev-parse", "HEAD").strip()
+            wt_tree = snapshot_tree()
+            wt_check_cmd = CHECK_CMD
+
+        wt_valid = (wt_head == orig_wt_head and wt_tree == run_tree)
+        if not wt_valid:
+            try:
+                wt_head_tree = subprocess.check_output(
+                    ["git", "-C", str(MAIN_ROOT), "rev-parse", f"{wt_head}^{{tree}}"],
+                    text=True, stderr=subprocess.DEVNULL,
+                ).strip()
+                _, expected_wt_tree = plan_worktree_land(
+                    base_tree, wt_head_tree, run_tree, files, patch_hint=patch_path,
+                )
+                wt_valid = (wt_tree == expected_wt_tree)
+            except (subprocess.CalledProcessError, Stop):
+                wt_valid = False
+        if not wt_valid:
+            die(EXIT_SAFETY, f"SAFETY: дерево worktree {wt_name!r} изменилось после ревью ({out_dir.name}); патч запуска: {patch_path}")
+
+        ran_checks_commit = False
+        need_checks = not (
+            target_tree == result.get("checks_tree")
+            and result.get("checks_rc") == 0
+            and result.get("check_cmd") == wt_check_cmd
+        )
+        if need_checks:
+            if not wt_check_cmd:
+                usage("не задана команда проверок: check_cmd в .llm-loop.toml или LLM_LOOP_CHECK_CMD")
+            RUN.clear()
+            RUN.update(fresh_run())
+            old_sigs = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
+            try:
+                wt_c = str(wt)
+                try:
+                    subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", wt_tree], check=True)
+                    subprocess.run(["git", "-C", wt_c, "update-index", "-q", "--refresh"], check=False)
+                    subprocess.run(["git", "-C", wt_c, "read-tree", "-u", "-m", wt_tree, target_tree], check=True)
+                    subprocess.run(["git", "-C", wt_c, "update-ref", "--no-deref", "HEAD", h_main], check=True)
+                    subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", h_main], check=True)
+                except subprocess.CalledProcessError as e:
+                    die(EXIT_INFRA, f"не удалось подготовить worktree {wt_name!r} к checks-commit ({e}); "
+                                    f"основной репозиторий чист на {h_main[:9]}")
+                with in_worktree(wt, discover_mcp=False):
+                    if snapshot_tree() != target_tree:
+                        die(EXIT_SAFETY, f"SAFETY: дерево worktree {wt_name!r} после перехода не совпало с target_tree ({out_dir.name})")
+                    try:
+                        rc, tail = checks(out_dir, "checks-commit")
+                    except Stop as e:
+                        code = EXIT_SAFETY if e.code == EXIT_SAFETY else EXIT_INFRA
+                        die(code, f"{e.reason}; основной репозиторий чист на {h_main[:9]}. "
+                                  f"Повторите: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}")
+                    except (Interrupted, KeyboardInterrupt) as e:
+                        die(EXIT_INFRA, f"прервано во время checks-commit ({e or 'SIGINT'}); основной репозиторий чист на {h_main[:9]}. "
+                                        f"Повторите: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}")
+                    after_checks_tree = snapshot_tree()
+                    if after_checks_tree != target_tree:
+                        stray = changed_files(target_tree, after_checks_tree)
+                        die(EXIT_SAFETY, f"SAFETY: проверки checks-commit изменили дерево в {wt_name!r}: {', '.join(stray[:10])}")
+                if rc != 0:
+                    res_args = result.get("args") if isinstance(result.get("args"), dict) else {}
+                    extra_flags = []
+                    for s in (res_args.get("scope") or ()):
+                        if isinstance(s, str) and s:
+                            extra_flags.append(f"--scope {shlex.quote(s)}")
+                    for u in (res_args.get("unlock") or ()):
+                        if isinstance(u, str) and u:
+                            extra_flags.append(f"--unlock {shlex.quote(u)}")
+                    flags_str = (" " + " ".join(extra_flags)) if extra_flags else ""
+                    fix_cmd = (f"llm-loop run --worktree {shlex.quote(wt_name)} -f <fix.md> "
+                               f"--allow-dirty --base HEAD{flags_str}")
+                    tail_block = f"\n--- хвост checks-commit.log ---\n{tail}\n" if tail else "\n"
+                    die(
+                        EXIT_OPEN,
+                        f"проверки checks-commit для {out_dir.name} упали (rc={rc}); лог: {out_dir / 'checks-commit.log'}.{tail_block}"
+                        f"Основной репозиторий чист на {h_main[:9]}, worktree {wt_name!r} переведён на HEAD={h_main[:9]} с объединёнными правками.\n"
+                        f"Для доделки выполните:\n  {fix_cmd}\n"
+                        f"После PASS закоммитьте новый запуск: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}",
+                    )
+                ran_checks_commit = True
+            finally:
+                for s, h in old_sigs.items():
+                    signal.signal(s, h)
+
+        dirty_now = git("status", "--porcelain").strip()
+        if dirty_now:
+            die(EXIT_SAFETY, f"SAFETY: основной репозиторий изменился во время checks-commit ({out_dir.name}):\n{dirty_now[:600]}")
+        if git("rev-parse", "HEAD").strip() != h_main:
+            die(EXIT_SAFETY, f"SAFETY: HEAD основного репозитория сдвинулся во время checks-commit ({out_dir.name})")
+
+        try:
+            git("read-tree", "-u", "-m", "HEAD", target_tree)
+        except subprocess.CalledProcessError:
+            subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            die(EXIT_INFRA, f"запуск {out_dir.name}: не удалось применить дерево {target_tree[:12]} к основному репозиторию")
+        staged = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1])
+        if staged != set(files):
+            subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            die(EXIT_SAFETY, f"запуск {out_dir.name}: индекс не совпал с результатом запуска: {sorted(staged ^ set(files))}")
+        try:
+            git("commit", "-q", "-m", args.message)
+        except subprocess.CalledProcessError:
+            subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            die(EXIT_INFRA, f"запуск {out_dir.name}: git commit упал (хуки?); основной репозиторий возвращён в чистое состояние")
+        sha = git("rev-parse", "HEAD").strip()
+
+        result["commit"] = sha
+        if args.accept_open:
+            result["accepted_open"] = {"reason": args.reason, "open_findings": result["open_findings"]}
+        if ran_checks_commit:
+            result["checks_rc"] = 0
+            result["check_cmd"] = wt_check_cmd
+            result["checks_tree"] = target_tree
+            result["checks_log"] = "checks-commit.log"
+            result["checks_reused_from"] = None
+            result["checks_load"] = list(result.get("checks_load") or []) + list(RUN.get("checks_load") or [])
+        try:
+            atomic_write_json(res_path, result)
+        except Stop as e:
+            die(e.code, e.reason)
+
+        cache_status = "пропущен (занят RUNS)"
+        if result.get("checks_rc") == 0 and result.get("checks_tree") == target_tree:
+            runs_lock_fd = None
+            try:
+                runs_lock_fd = _open_flock(RUNS / "llm-loop.lock", shared=False, blocking=False, create=True)
+            except (BlockingIOError, Stop, OSError):
+                runs_lock_fd = None
+            else:
+                try:
+                    log_name = result.get("checks_log")
+                    check_cmd_val = result.get("check_cmd")
+                    if _is_safe_simple_name(log_name) and isinstance(check_cmd_val, str) and check_cmd_val:
+                        log_path = out_dir / log_name
+                        if not log_path.is_symlink() and log_path.is_file():
+                            log_text = _read_text_nofollow(log_path)
+                            if not result.get("checks_reused_from"):
+                                log_text = _reuse_checks_log_header(
+                                    target_tree, check_cmd_val, out_dir.name, log_name
+                                ) + log_text
+                            _atomic_write_bytes(RUNS / "committed-check.log", log_text.encode("utf-8"), 0o600)
+                            atomic_write_json(RUNS / "committed-check.json", {
+                                "run_dir": str(RUNS.resolve()),
+                                "source_run": out_dir.name,
+                                "checks_tree": target_tree,
+                                "checks_rc": 0,
+                                "check_cmd": check_cmd_val,
+                                "checks_log": "committed-check.log",
+                                "checks_reused_from": result.get("checks_reused_from") or out_dir.name,
+                            })
+                            cache_status = "обновлён"
+                        else:
+                            cache_status = "пропущен (нет лога проверок)"
+                    else:
+                        cache_status = "пропущен (нет метаданных проверок)"
+                except (Stop, OSError):
+                    cache_status = "пропущен (ошибка записи)"
+                finally:
+                    if runs_lock_fd is not None:
+                        _release_run_locks([(runs_lock_fd, RUNS / "llm-loop.lock", False)])
+
+        wt_removed_msg = f"worktree {wt_name} удалён"
+        try:
+            _remove_managed_worktree(slot_dir, wt, wt_meta_locked=False)
+        except Stop as e:
+            wt_removed_msg = f"worktree {wt_name} не удалён ({e.reason})"
+
+        checks_msg = "checks-commit" if ran_checks_commit else "проверки не повторялись"
+        print(f"commit {sha[:9]} ({len(files)} файлов, {mode}, {checks_msg}, кэш гейта: {cache_status}, {wt_removed_msg})")
+        return 0
+    finally:
+        _release_run_locks(locks)
+
+
 def commit(args):
     _validate_worktree_placement()
     if args.accept_open and not args.reason:
         usage("--accept-open требует --reason (решение арбитра попадёт в result.json)")
-    out_dir = run_path(args.run) if args.run else latest_run()
+    root_r = ROOT.resolve()
+    main_r = MAIN_ROOT.resolve()
+    is_in_main = (root_r == main_r and (ROOT / ".git").is_dir() and not (ROOT / ".git").is_symlink())
+    wt_hint = _uncommitted_wt_runs_hint() if (not args.run and is_in_main) else ""
+
+    out_dir = run_path(args.run) if args.run else latest_run(empty_hint=wt_hint)
     res_path = out_dir / "result.json"
-    result = json.loads(res_path.read_text())
-    if result.get("run_dir") != str(out_dir):
-        die(EXIT_SAFETY, "result.json не принадлежит этому каталогу запуска")
-    if result.get("review_only"):
-        die(EXIT_USAGE, f"запуск {out_dir.name} — финальный гейт (--review-only), его не коммитят"
-                        + ("" if args.run else "; укажите --run <каталог запуска пункта>"))
-    if args.accept_open:
-        if result["status"] != "OPEN":
-            die(EXIT_OPEN, f"--accept-open только для OPEN, а не {result['status']}")
-        if result.get("checks_rc") != 0:
-            die(EXIT_OPEN, f"проверки не зелёные (rc={result.get('checks_rc')}): принять нельзя")
-    elif result["status"] != "PASS":
-        die(EXIT_OPEN, f"коммитить нельзя: статус {result['status']} (для решения арбитра: --accept-open)")
-    if result.get("commit"):
-        die(EXIT_OPEN, f"уже закоммичено: {result['commit']}")
-    if re.search(r"co-authored-by", args.message, re.I):
-        die(EXIT_SAFETY, "в сообщении коммита не должно быть Co-Authored-By (правило пользователя)")
-    files = result["files"]
-    if not files:
-        die(EXIT_OPEN, "в result.json нет файлов")
-    # Файлы запуска в индексе допустимы (исполнитель мог сделать git mv): их содержимое сверяет проверка дерева.
-    foreign = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1]) - set(files)
-    if foreign:
-        die(EXIT_SAFETY, f"в индексе изменения не из запуска: {sorted(foreign)}; сначала разберитесь с ними")
-    if not result.get("tree") or snapshot_tree() != result["tree"]:
-        die(EXIT_SAFETY, "дерево изменилось после ревью: коммит не того, что смотрели. Нужен новый прогон")
-    git("reset", "-q", "--", *files)  # иначе add старого пути после git mv падает: его нет ни в индексе, ни в дереве
-    git("add", "-A", "--", *files)
-    staged = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1])
-    if staged != set(files):
-        git("reset", "-q")
-        die(EXIT_SAFETY, f"индекс не совпал с результатом запуска: {sorted(staged ^ set(files))}")
     try:
-        git("commit", "-q", "-m", args.message)
-    except subprocess.CalledProcessError:
-        die(EXIT_INFRA, "git commit упал (хуки?); индекс оставлен как есть")
-    sha = git("rev-parse", "HEAD").strip()
-    result["commit"] = sha
-    if args.accept_open:
-        result["accepted_open"] = {"reason": args.reason, "open_findings": result["open_findings"]}
-    res_path.write_text(json.dumps(result, ensure_ascii=False, indent=2))
-    print(f"commit {sha[:9]} ({len(files)} файлов)")
-    return 0
+        result = json.loads(_read_text_nofollow(res_path))
+    except (OSError, ValueError):
+        usage(f"{args.run or out_dir}: нет валидного result.json — это не каталог запуска")
+    if not isinstance(result, dict):
+        usage(f"{args.run or out_dir}: нет валидного result.json — это не каталог запуска")
+    if result.get("run_dir") != str(out_dir):
+        die(EXIT_SAFETY, f"result.json ({out_dir.name}) не принадлежит этому каталогу запуска")
+
+    wt_str = result.get("worktree")
+    if wt_str is not None and (not isinstance(wt_str, str) or not wt_str):
+        usage(f"запуск {out_dir.name}: некорректное поле worktree в result.json")
+    has_wt_name = "worktree_name" in result
+    wt_name = result.get("worktree_name")
+    if wt_name is not None and (not isinstance(wt_name, str) or not wt_name):
+        usage(f"запуск {out_dir.name}: некорректное поле worktree_name в result.json")
+    if not has_wt_name and wt_str is not None:
+        wt_name = managed_worktree_name(Path(wt_str))
+    if wt_name is not None and wt_str is None:
+        usage(f"запуск {out_dir.name}: в result.json задан worktree_name без worktree")
+
+    # Взаимно однозначное разделение владения коммитом
+    if wt_name is not None:
+        # Случай А — управляемый слот: коммитится строго из MAIN_ROOT
+        if not is_in_main:
+            usage(
+                f"запуск {out_dir.name} выполнен в управляемом worktree {wt_name!r} (detached HEAD) "
+                f"и коммитится только из основного репозитория: "
+                f"cd {shlex.quote(str(MAIN_ROOT))} && llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}"
+            )
+        return _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str)
+
+    if wt_str is not None:
+        # Случай Б — ручной пользовательский worktree: коммитится строго локально внутри него
+        try:
+            same_wt = (Path(wt_str).resolve() == root_r)
+        except (OSError, RuntimeError):
+            same_wt = False
+        if not same_wt:
+            usage(
+                f"запуск {out_dir.name} выполнен в ручном worktree ({wt_str}) "
+                f"и коммитится локально внутри него: "
+                f"cd {shlex.quote(wt_str)} && llm-loop commit {shlex.quote(out_dir.name)} -m {shlex.quote(args.message)}"
+            )
+        return _commit_local(args, out_dir, res_path, result)
+
+    # Случай В — запуск основного репозитория: коммитится строго локально в MAIN_ROOT
+    if not is_in_main:
+        usage(
+            f"запуск {out_dir.name} выполнен в основном репозитории ({MAIN_ROOT}) "
+            f"и коммитится локально из него: "
+            f"cd {shlex.quote(str(MAIN_ROOT))} && llm-loop commit {shlex.quote(out_dir.name)} -m {shlex.quote(args.message)}"
+        )
+    return _commit_local(args, out_dir, res_path, result, wt_hint=wt_hint)
 
 
 def ledger_rows(since=None):

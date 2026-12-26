@@ -10176,11 +10176,16 @@ def test_plan_worktree_land_adjacent_and_nonadjacent_md_checkboxes_lf_and_crlf(d
     )
     assert mt_probe.returncode == 1
 
+    idx_before = (repo / ".git" / "index").read_bytes()
+    status_before = sh(repo, "git", "status", "--porcelain")
+
     mode, target_tree = dl.plan_worktree_land(
         base_tree, head_tree, run_tree, ["tasks.md", "tasks_crlf.md", "src/pkt2.py"],
     )
     assert mode == "merged"
     assert set(dl.changed_files(head_tree, target_tree)) == {"tasks.md", "tasks_crlf.md", "src/pkt2.py"}
+    assert (repo / ".git" / "index").read_bytes() == idx_before
+    assert sh(repo, "git", "status", "--porcelain") == status_before
 
     merged_lf = subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", f"{target_tree}:tasks.md"])
     merged_crlf = subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", f"{target_tree}:tasks_crlf.md"])
@@ -10330,7 +10335,409 @@ def test_tails_in_worktree_list_rm_finish_and_executor_config(dl, repo, tmp_path
     assert str(run_dir / "diff-1.patch") in out_rm
 
 
+def test_plan_worktree_land_rc1_empty_conflicted_fails_closed(dl, repo, monkeypatch):
+    (repo / "tasks.md").write_text("- [ ] 1.1 a\n- [ ] 1.2 b\n")
+    sh(repo, "git", "add", "tasks.md")
+    sh(repo, "git", "commit", "-qm", "base tasks")
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    head_tree = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [x] 1.1 a\n- [ ] 1.2 b\n"})
+    run_tree = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [ ] 1.1 a\n- [x] 1.2 b\n"})
+
+    orig_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "merge-tree" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout=f"{head_tree}\0", stderr="")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dl.subprocess, "run", fake_run)
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, head_tree, run_tree, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
 
 
+def test_executor_config_reemits_protected_inside_global_skill_dir(dl, repo, tmp_path, monkeypatch):
+    skills_dir = tmp_path / "global-skills"
+    skills_dir.mkdir()
+    secret_file = skills_dir / "secret.json"
+    secret_file.write_text("{}")
+    secret_dir = skills_dir / "private"
+    secret_dir.mkdir()
+    monkeypatch.setattr(dl, "global_skill_dirs", lambda: [skills_dir])
+    cfg = dl.executor_config(list(dl.PROTECTED) + [str(secret_file), str(secret_dir)])
+    ext = cfg["permission"]["external_directory"]
+    keys = list(ext.keys())
+    allow_key = f"{skills_dir}/**"
+    file_key = str(secret_file)
+    dir_key = f"{secret_dir}/**"
+    assert ext[allow_key] == "allow"
+    assert ext[file_key] == "deny"
+    assert ext[dir_key] == "deny"
+    assert keys.index(file_key) > keys.index(allow_key)
+    assert keys.index(dir_key) > keys.index(allow_key)
 
+
+def test_commit_errors_missing_result_gate_no_dash_run_and_wt_hint(dl, repo, monkeypatch, capsys):
+    # 1) Несуществующий/невалидный RUN -> код 64 (usage), а не FileNotFoundError
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="nonexistent-run-id"))
+    assert e.value.code == dl.EXIT_USAGE
+
+    # 2) Незакоммиченный запуск в RUNS/wt/pkt-1/* -> вызов без <RUN> в MAIN_ROOT не трогает слот и подсказывает pkt-1
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("from pkt-1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="t1")) == dl.EXIT_PASS
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args())
+    assert e.value.code == dl.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "llm-loop commit pkt-1" in err
+    assert sh(repo, "git", "status", "--porcelain").strip() == ""
+
+    # 3) Отказ на --review-only гейте не упоминает несуществующий флаг --run и добавляет подсказку pkt-1
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("main change\n"), lambda tag: APPROVE)
+    assert dl.run(ns(task="main")) == dl.EXIT_PASS
+    assert dl.commit(commit_args(message="main commit")) == 0
+    # Повторный commit без <RUN> (последний локальный уже закоммичен) тоже подсказывает pkt-1
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args())
+    assert e.value.code == dl.EXIT_OPEN
+    assert "llm-loop commit pkt-1" in capsys.readouterr().err
+
+    assert dl.run(ns(review_only=True, base="HEAD~1", task=None)) == dl.EXIT_PASS
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args())
+    assert e.value.code == dl.EXIT_USAGE
+    gate_err = capsys.readouterr().err
+    assert "--run" not in gate_err
+    assert "llm-loop commit pkt-1" in gate_err
+
+
+def test_commit_ownership_separation_managed_and_manual_worktree(dl, repo, tmp_path, monkeypatch, capsys):
+    # 1) Управляемый слот pkt-own: изнутри слота и из чужого worktree -> код 64 с командой из MAIN_ROOT
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("managed\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-own", task="managed task")) == dl.EXIT_PASS
+    wt_own = dl.worktrees_root() / "pkt-own" / repo.name
+
+    with dl.in_worktree(wt_own, discover_mcp=False):
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as e:
+            dl.commit(commit_args(run="pkt-own", message="from inside"))
+        assert e.value.code == dl.EXIT_USAGE
+        err = capsys.readouterr().err
+        assert str(repo.resolve()) in err
+        assert "llm-loop commit pkt-own" in err
+
+    # 2) Ручной worktree на своей ветке (снаружи repo, чтобы не пачкать git status)
+    manual_wt = tmp_path.parent / f"{tmp_path.name}-manual-wt"
+    sh(repo, "git", "worktree", "add", "-b", "feat/manual", str(manual_wt), "HEAD")
+    try:
+        # Из ручного worktree коммитить управляемый слот pkt-own тоже нельзя (64)
+        with dl.in_worktree(manual_wt, discover_mcp=False):
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as e:
+                dl.commit(commit_args(run="pkt-own", message="from other wt"))
+            assert e.value.code == dl.EXIT_USAGE
+            assert "llm-loop commit pkt-own" in capsys.readouterr().err
+
+            # Запускаем задачу локально в ручном worktree
+            stub(dl, monkeypatch, lambda tag: (dl.ROOT / "manual.txt").write_text("m\n"), lambda tag: APPROVE)
+            assert dl.run(ns(task="manual task")) == dl.EXIT_PASS
+            manual_run = dl.latest_run()
+            manual_res = json.loads((manual_run / "result.json").read_text())
+            assert manual_res["worktree"] == str(manual_wt.resolve())
+            assert manual_res["worktree_name"] is None
+
+        # Из MAIN_ROOT коммитить ручной worktree нельзя -> код 64 с командой внутри manual_wt
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as e:
+            dl.commit(commit_args(run=manual_run.name, message="from main"))
+        assert e.value.code == dl.EXIT_USAGE
+        err_m = capsys.readouterr().err
+        assert str(manual_wt.resolve()) in err_m
+        assert f"llm-loop commit {manual_run.name}" in err_m
+
+        # Локально в ручном worktree commit берёт _acquire_run_locks()
+        with dl.in_worktree(manual_wt, discover_mcp=False):
+            wt_lock_p = dl._worktree_lock_path()
+            held_fd = dl._open_flock(wt_lock_p, shared=False, blocking=False, create=True)
+            try:
+                with pytest.raises(SystemExit) as e:
+                    dl.commit(commit_args(message="blocked"))
+                assert e.value.code == dl.EXIT_SAFETY
+            finally:
+                dl._release_run_locks([(held_fd, wt_lock_p, True)])
+
+            assert dl.commit(commit_args(message="manual ok")) == 0
+            assert sh(manual_wt, "git", "rev-parse", "--abbrev-ref", "HEAD").strip() == "feat/manual"
+            assert sh(manual_wt, "git", "log", "-1", "--format=%s").strip() == "manual ok"
+            assert json.loads((manual_run / "result.json").read_text())["commit"]
+
+        # Запуск MAIN_ROOT нельзя коммитить изнутри ручного worktree -> 64
+        stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("main-only\n"), lambda tag: APPROVE)
+        assert dl.run(ns(task="main task")) == dl.EXIT_PASS
+        main_run = dl.latest_run()
+        with dl.in_worktree(manual_wt, discover_mcp=False):
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as e:
+                dl.commit(commit_args(run=main_run.name, message="wrong place"))
+            assert e.value.code == dl.EXIT_USAGE
+            assert str(repo.resolve()) in capsys.readouterr().err
+    finally:
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(manual_wt)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def test_cross_worktree_commit_two_slots_parallel_checkboxes_warm_env_and_gate_reuse(dl, repo, monkeypatch, capsys):
+    gi = repo / ".gitignore"
+    gi.write_text((gi.read_text() if gi.exists() else "") + "\n.venv-marker\n")
+    (repo / "tasks.md").write_text("# Tasks\n- [ ] 1.1 first\n- [ ] 1.2 second\n")
+    sh(repo, "git", "add", ".gitignore", "tasks.md")
+    sh(repo, "git", "commit", "-qm", "base with tasks and gitignore")
+    h0 = sh(repo, "git", "rev-parse", "HEAD").strip()
+
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "echo warm > .venv-marker")
+    monkeypatch.setattr(dl, "CHECK_CMD", "test -f .venv-marker")
+
+    # Слот pkt-1 отмечает 1.1 + src1.py
+    def exec_pkt1(tag):
+        t = (dl.ROOT / "tasks.md").read_text()
+        (dl.ROOT / "tasks.md").write_text(t.replace("- [ ] 1.1 first", "- [x] 1.1 first"))
+        (dl.ROOT / "src1.py").write_text("one = 1\n")
+
+    stub(dl, monkeypatch, exec_pkt1, lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="task 1")) == dl.EXIT_PASS
+    wt1 = dl.worktrees_root() / "pkt-1" / repo.name
+    run1 = sorted(d for d in (dl.RUNS / "wt" / "pkt-1").iterdir() if d.is_dir())[-1]
+
+    # Слот pkt-2 отмечает соседний 1.2 + src2.py
+    def exec_pkt2(tag):
+        t = (dl.ROOT / "tasks.md").read_text()
+        (dl.ROOT / "tasks.md").write_text(t.replace("- [ ] 1.2 second", "- [x] 1.2 second"))
+        (dl.ROOT / "src2.py").write_text("two = 2\n")
+
+    stub(dl, monkeypatch, exec_pkt2, lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", task="task 2")) == dl.EXIT_PASS
+    wt2 = dl.worktrees_root() / "pkt-2" / repo.name
+    run2 = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+    assert (wt2 / ".venv-marker").is_file()
+
+    # Имитируем активный pkt-2 (держит pkt-2.lock и LOCK_SH на RUNS/llm-loop.lock)
+    pkt2_lock = dl.git_common_dir(repo) / "llm-loop-locks" / "pkt-2.lock"
+    runs_lock = dl.RUNS / "llm-loop.lock"
+    fd_pkt2 = dl._open_flock(pkt2_lock, shared=False, blocking=False, create=True)
+    fd_runs_sh = dl._open_flock(runs_lock, shared=True, blocking=False, create=True)
+    try:
+        with dl.in_worktree(wt2, discover_mcp=False):
+            guard_before = dl.protected_state(skip=run2)
+
+        # Коммит pkt-1 проходит по быстрому пути БЕЗ ожидания pkt-2 и БЕЗ повтора checks
+        orig_checks = dl.checks
+        monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("fast path не должен запускать checks"))
+        assert dl.commit(commit_args(run="pkt-1", message="Задача 1")) == 0
+        monkeypatch.setattr(dl, "checks", orig_checks)
+
+        assert not wt1.exists()
+        assert not (dl.RUNS / "committed-check.json").exists()
+        assert sh(repo, "git", "log", "-1", "--format=%s").strip() == "Задача 1"
+        assert "- [x] 1.1 first" in (repo / "tasks.md").read_text()
+        assert "- [ ] 1.2 second" in (repo / "tasks.md").read_text()
+        assert json.loads((run1 / "result.json").read_text())["commit"] == sh(repo, "git", "rev-parse", "HEAD").strip()
+
+        # Охрана живого pkt-2 осталась зелёной!
+        with dl.in_worktree(wt2, discover_mcp=False):
+            assert dl.protected_state(skip=run2) == guard_before
+    finally:
+        dl._release_run_locks([(fd_pkt2, pkt2_lock, True), (fd_runs_sh, runs_lock, False)])
+
+    # Теперь pkt-2 завершён, замки свободны -> коммитим pkt-2 поверх H1
+    assert dl.commit(commit_args(run="pkt-2", message="Задача 2")) == 0
+    h2 = sh(repo, "git", "rev-parse", "HEAD").strip()
+    h2_tree = sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    assert not wt2.exists()
+    tasks_final = (repo / "tasks.md").read_text()
+    assert "- [x] 1.1 first" in tasks_final and "- [x] 1.2 second" in tasks_final
+    assert "<<<<<<<" not in tasks_final
+    assert (repo / "src1.py").read_text() == "one = 1\n"
+    assert (repo / "src2.py").read_text() == "two = 2\n"
+
+    r2 = json.loads((run2 / "result.json").read_text())
+    assert r2["commit"] == h2
+    assert r2["checks_rc"] == 0
+    assert r2["checks_tree"] == h2_tree
+    assert r2["checks_log"] == "checks-commit.log"
+    assert r2["checks_reused_from"] is None
+    assert (run2 / "checks-commit.log").is_file()
+
+    # Кэш финального гейта RUNS/committed-check.{json,log} записан корректно
+    cc_json = dl.RUNS / "committed-check.json"
+    cc_log = dl.RUNS / "committed-check.log"
+    assert cc_json.is_file() and cc_log.is_file()
+    cc = json.loads(cc_json.read_text())
+    assert cc["run_dir"] == str(dl.RUNS.resolve())
+    assert cc["source_run"] == run2.name
+    assert cc["checks_tree"] == h2_tree
+    assert cc["checks_rc"] == 0
+    assert cc["checks_reused_from"] == run2.name
+
+    # Финальный гейт в MAIN_ROOT переиспользует committed-check.json без перезапуска check_cmd и без дубля шапки
+    monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("гейт не должен перезапускать checks"))
+    code, gate_res, _ = gate(dl, repo, monkeypatch, h0, APPROVE)
+    assert code == dl.EXIT_PASS
+    assert gate_res["checks_reused_from"] == run2.name
+    gate_log = (Path(gate_res["run_dir"]) / "checks-0.log").read_text()
+    assert gate_log.count("# llm-loop: проверки не запускались") == 1
+
+
+def test_cross_worktree_commit_accept_open(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("open-wt\n"),
+         lambda tag: CHANGES if tag == "review-1" else VAL_FAIL)
+    assert dl.run(ns(worktree="pkt-open", task="open task")) == dl.EXIT_OPEN
+    wt = dl.worktrees_root() / "pkt-open" / repo.name
+    run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-open").iterdir() if d.is_dir())[-1]
+
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-open", message="no accept"))
+    assert e.value.code == dl.EXIT_OPEN
+
+    assert dl.commit(commit_args(run="pkt-open", message="accepted",
+                                 accept_open=True, reason="арбитр: допустимо")) == 0
+    r = json.loads((run_dir / "result.json").read_text())
+    assert r["commit"] == sh(repo, "git", "rev-parse", "HEAD").strip()
+    assert r["accepted_open"]["reason"] == "арбитр: допустимо"
+    assert r["accepted_open"]["open_findings"] == ["F1"]
+    assert not wt.exists()
+
+
+def test_cross_worktree_commit_red_checks_commit_and_fix_flow(dl, repo, monkeypatch, capsys):
+    # Проверка падает только когда api.py (VAL=1) и use.py (ожидает VAL==2) встречаются вместе
+    check_py = (
+        "python3 -c \"import pathlib; "
+        "p1=pathlib.Path('api.py'); p2=pathlib.Path('use.py'); "
+        "assert not (p1.exists() and p2.exists()) or ('VAL = 1' in p1.read_text() and 'EXPECT = 1' in p2.read_text()), "
+        "'MISMATCH_JUNCTION'\""
+    )
+    monkeypatch.setattr(dl, "CHECK_CMD", check_py)
+
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "api.py").write_text("VAL = 1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="api")) == dl.EXIT_PASS
+
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "use.py").write_text("EXPECT = 2\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", task="use",
+                     scope=["use.py", "src/**"], unlock=["Makefile"])) == dl.EXIT_PASS
+    wt2 = dl.worktrees_root() / "pkt-2" / repo.name
+    run2 = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+
+    assert dl.commit(commit_args(run="pkt-1", message="add api")) == 0
+    h1 = sh(repo, "git", "rev-parse", "HEAD").strip()
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="add use"))
+    assert e.value.code == dl.EXIT_OPEN
+    err = capsys.readouterr().err
+    assert str(run2 / "checks-commit.log") in err
+    assert "MISMATCH_JUNCTION" in err
+    assert "llm-loop run --worktree pkt-2 -f <fix.md> --allow-dirty --base HEAD" in err
+    assert "--scope use.py" in err and "--scope 'src/**'" in err
+    assert "--unlock Makefile" in err
+
+    # MAIN_ROOT остался чистым на H1, result["commit"] is None, а pkt-2 стоит на H1 с объединёнными правками
+    assert sh(repo, "git", "rev-parse", "HEAD").strip() == h1
+    assert sh(repo, "git", "status", "--porcelain").strip() == ""
+    assert json.loads((run2 / "result.json").read_text())["commit"] is None
+    assert sh(wt2, "git", "rev-parse", "HEAD").strip() == h1
+    assert (wt2 / "api.py").read_text() == "VAL = 1\n"
+    assert (wt2 / "use.py").read_text() == "EXPECT = 2\n"
+
+    # Доделка в том же pkt-2 с --allow-dirty --base HEAD и коммит нового запуска
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "use.py").write_text("EXPECT = 1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", allow_dirty=True, base="HEAD", task="fix junction")) == dl.EXIT_PASS
+    assert dl.commit(commit_args(run="pkt-2", message="add use fixed")) == 0
+    assert (repo / "use.py").read_text() == "EXPECT = 1\n"
+    assert not wt2.exists()
+
+
+def test_cross_worktree_commit_infra_timeout_and_idempotent_retry(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p1.txt").write_text("1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="t1")) == dl.EXIT_PASS
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p2.txt").write_text("2\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", task="t2")) == dl.EXIT_PASS
+    assert dl.commit(commit_args(run="pkt-1", message="c1")) == 0
+    h1 = sh(repo, "git", "rev-parse", "HEAD").strip()
+
+    orig_checks = dl.checks
+
+    def fail_timeout(out_dir, tag):
+        raise dl.Stop(dl.EXIT_INFRA, "проверки не уложились в 10 с")
+
+    monkeypatch.setattr(dl, "checks", fail_timeout)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="c2"))
+    assert e.value.code == dl.EXIT_INFRA
+    assert "llm-loop commit pkt-2" in capsys.readouterr().err
+    assert sh(repo, "git", "rev-parse", "HEAD").strip() == h1
+    assert sh(repo, "git", "status", "--porcelain").strip() == ""
+
+    # Идемпотентный повтор после INFRA завершает посадку
+    monkeypatch.setattr(dl, "checks", orig_checks)
+    assert dl.commit(commit_args(run="pkt-2", message="c2")) == 0
+    assert (repo / "p2.txt").read_text() == "2\n"
+    assert not (dl.worktrees_root() / "pkt-2" / repo.name).exists()
+
+
+def test_cross_worktree_commit_safety_guards(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p1.txt").write_text("1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="t1")) == dl.EXIT_PASS
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p2.txt").write_text("2\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", task="t2")) == dl.EXIT_PASS
+    wt2 = dl.worktrees_root() / "pkt-2" / repo.name
+    run2 = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+
+    # 1) Грязный MAIN_ROOT -> EXIT_SAFETY
+    (repo / "dirty.txt").write_text("dirty\n")
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-1", message="dirty"))
+    assert e.value.code == dl.EXIT_SAFETY
+    (repo / "dirty.txt").unlink()
+
+    # Коммитим pkt-1, чтобы pkt-2 пошёл на checks-commit
+    assert dl.commit(commit_args(run="pkt-1", message="c1")) == 0
+    h1 = sh(repo, "git", "rev-parse", "HEAD").strip()
+
+    # 2) Занятый замок <wt-lock> -> EXIT_SAFETY
+    wt2_lock = dl.git_common_dir(repo) / "llm-loop-locks" / "pkt-2.lock"
+    fd = dl._open_flock(wt2_lock, shared=False, blocking=False, create=True)
+    try:
+        with pytest.raises(SystemExit) as e:
+            dl.commit(commit_args(run="pkt-2", message="locked"))
+        assert e.value.code == dl.EXIT_SAFETY
+    finally:
+        dl._release_run_locks([(fd, wt2_lock, True)])
+
+    # 3) Мутация <wt> после ревью -> EXIT_SAFETY
+    (wt2 / "extra.txt").write_text("mutated\n")
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="mutated"))
+    assert e.value.code == dl.EXIT_SAFETY
+    (wt2 / "extra.txt").unlink()
+
+    # 4) Мутация дерева самим checks-commit (stray file) -> EXIT_SAFETY, MAIN_ROOT чист
+    monkeypatch.setattr(dl, "CHECK_CMD", "echo stray > stray_from_check.txt")
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="stray"))
+    assert e.value.code == dl.EXIT_SAFETY
+    assert sh(repo, "git", "rev-parse", "HEAD").strip() == h1
+    assert sh(repo, "git", "status", "--porcelain").strip() == ""
+
+    # 5) Удалённый слот <wt> -> EXIT_SAFETY с подсказкой пути к патчу
+    dl._remove_managed_worktree(dl.worktrees_root() / "pkt-2", wt2)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="deleted"))
+    assert e.value.code == dl.EXIT_SAFETY
+    assert str(run2 / "diff-0.patch") in capsys.readouterr().err
 
