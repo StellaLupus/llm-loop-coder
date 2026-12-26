@@ -14,7 +14,7 @@
 
 - Опечатка в имени ключа завершает запуск с кодом `64` (а не молча игнорируется).
 - Переменные окружения `LLM_LOOP_<КЛЮЧ>` перекрывают скалярные ключи обоих конфигов, а `LLM_LOOP_REVIEW_MODELS` и `LLM_LOOP_GATE_REVIEW_MODELS` принимают список через запятую или JSON-массив (пустая строка сбрасывает).
-- В `git worktree` проектный `.llm-loop.toml` берётся из основного репозитория.
+- В `git worktree` используется локальный `.llm-loop.toml` самого worktree (если он есть и отличается от основного репозитория), иначе проектный `.llm-loop.toml` берётся из `MAIN_ROOT`.
 
 > [!TIP]
 > Подписки, модели, таймауты и общие `impl_rules` удобно вынести один раз в `~/.config/llm-loop.toml` (или `$XDG_CONFIG_HOME/llm-loop.toml`). Тогда в репозитории достаточно оставить только `check_cmd` и проектные ограничения.
@@ -48,6 +48,8 @@ forbidden_extra = ["openspec/specs/*"]
 | `check_fix_turns` | `2` | Число ходов исполнителя на исправление красных проверок (с логом, без ревьюера); `0` — сразу `OPEN` |
 | `check_timeout_retries` | `1` | Повторов проверок после таймаута до `INFRA`; при таймауте пишутся `checks-N.timeout.txt` (снимок процессов) и `checks-N.timeout1.log`; `0` — сразу `INFRA` |
 | `reuse_green_checks` | `true` | Переиспользовать результат `checks-0` из прошлого запуска при совпадении дерева и `check_cmd` (`run`, `--review-only`, `--skip-impl`, `--continue`); `false` — всегда гонять заново |
+| `serialize_checks` | `true` | Сериализовать `check_cmd` между параллельными worktree одного репозитория через `<git-common-dir>/llm-loop-checks.lock` (`LLM_LOOP_SERIALIZE_CHECKS`); время ожидания пишется в `timings.checks_wait` и не расходует `check_timeout`; `false` — запускать параллельно |
+| `worktree_setup_cmd` | `""` | Команда инициализации окружения нового управляемого worktree (`run --worktree <name>`): запускается в `<wt>` с `LLM_LOOP_MAIN_ROOT`, `LLM_LOOP_WORKTREE`, `GIT_OPTIONAL_LOCKS=0` и таймаутом `check_timeout`. При ошибке, таймауте, сигнале или незакоммиченных/неигнорируемых файлах слот откатывается (`EXIT_INFRA`). Рецепты: `uv sync --frozen`, `pnpm install --prefer-offline` / `npm ci --prefer-offline`, `cp "$LLM_LOOP_MAIN_ROOT/.env.test" .env.test` (если `.env.test` в `.gitignore`). Не делайте симлинки на editable `.venv` или `node_modules` из `MAIN_ROOT` — они ломают `.pth`/workspace-резолвинг и песочницы |
 | `turn_timeout` | `3000` с | Дедлайн одного хода исполнителя; превышение — `INFRA` |
 | `review_timeout` | `1200` с | Дедлайн ревью/валидации; превышение — `INFRA`. Синоним — `claude_timeout` (на каждом слое важнее `review_timeout`, приоритет слоёв: глобальный < репо < env) |
 | `check_timeout` | `1800` с | Дедлайн `check_cmd`; превышение — `INFRA` |

@@ -7,22 +7,28 @@
     llm-loop init                      создать .llm-loop.toml и добавить .llm-loop/ в .gitignore (записки оркестратора)
     llm-loop run "задача"              полный цикл
     llm-loop run -f task.md            задача из файла
+    llm-loop run --worktree NAME -f task.md
+                                       параллельный запуск в управляемом detached git worktree (требует git >= 2.40)
     llm-loop run --skip-impl --base HEAD   реализация уже в дереве, начать с ревью
     llm-loop run --review-only --base $(git merge-base main HEAD)
                                        только ревью + проверки, без правок (финальный гейт ветки)
-    llm-loop commit [RUN] -m "..."     закоммитить результат PASS-запуска (только его файлы)
-    llm-loop commit [RUN] -m "..." --accept-open --reason "..."
+    llm-loop commit [RUN|NAME] -m "..."
+                                       закоммитить результат PASS-запуска (только его файлы)
+    llm-loop commit [RUN|NAME] -m "..." --accept-open --reason "..."
                                        закоммитить OPEN-запуск по решению арбитра (причина — в result.json)
-    llm-loop run --continue RUN [--note "..."]
-                                       продолжить прерванный или остановленный запуск в той же сессии клиента
-                                       (или в новой сессии при смене транспорта с передачей контекста)
+    llm-loop run --continue RUN|NAME [--note "..."]
+                                       продолжить прерванный или остановленный запуск (автопереключение в worktree)
+                                       в той же сессии клиента (или в новой сессии при смене транспорта)
     llm-loop run --review-only --base REF --after RUN
                                        повторный гейт: закрытие находок прошлого гейта и только новые изменения
+    llm-loop worktree [list|rm NAME|RUN]
+                                       список управляемых worktree с живым статусом и удаление неактивных слотов
     llm-loop home                      каталог журнала этого репозитория (запуски и ledger.jsonl)
     llm-loop migrate                   перенести запуски и ledger из .llm-loop/ проекта в этот каталог
     llm-loop spent [--since ISO]       сколько потрачено на ревью/валидацию (по ledger)
     llm-loop stats [--since ISO]       на что ушло время: статусы, шаги, причины остановок (по ledger)
-    llm-loop leftovers [--since ISO]   находки, оставшиеся после PASS, текстом — для следующих заданий и PR
+    llm-loop leftovers [RUN|NAME ...] [--since ISO]
+                                       находки, оставшиеся после PASS, текстом — для следующих заданий и PR
     llm-loop epic ["задание"] [-- аргументы клиента]
                                        сессия оркестратора в клиенте epic_transport (claude, opencode, agy);
                                        для claude — порог автосжатия epic_compact_window только для сессии;
@@ -4835,6 +4841,7 @@ def atomic_write_json(path, data):
 
 def write_state(out_dir):
     """Атомарно сохраняет чекпоинт state.json для --continue после SIGKILL."""
+    slug = worktree_slug()
     state = {
         "status": "RUNNING",
         "run_dir": str(out_dir),
@@ -4848,6 +4855,8 @@ def write_state(out_dir):
         "impl_models": list(RUN.get("impl_models") or []),
         "impl_tree": RUN.get("impl_tree"),
         "impl_agy_usage": _current_impl_agy_usage(),
+        "worktree": str(ROOT.resolve()) if slug is not None else None,
+        "worktree_name": managed_worktree_name(),
     }
     try:
         atomic_write_json(out_dir / "state.json", state)
@@ -4934,6 +4943,7 @@ def finish(out_dir, task, code, reason):
         "safety_step": RUN.get("safety_step"), "safety_role": RUN.get("safety_role"),
         "short_circuit": RUN.get("short_circuit"),
         "worktree": str(ROOT.resolve()) if slug is not None else None,
+        "worktree_name": managed_worktree_name(),
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     try:
@@ -5426,14 +5436,33 @@ def _read_tail_lines(fp, max_lines=40):
 
 
 @contextlib.contextmanager
-def _enter_run_worktree(args):
+def _enter_run_worktree(args, *, continue_ctx=None):
     """Глубокий контекст входа в целевой worktree для run():
+    - при --continue: переключается в проверенный target_root до проверки CHECK_CMD, HEAD и захвата замков;
     - без --worktree: проверяет CHECK_CMD и захватывает _acquire_run_locks();
     - с --worktree <name>: валидирует аргументы/git >= 2.40/симлинки, берёт LOCK_SH на RUNS/llm-loop.lock,
       под llm-loop-wt.lock создаёт или проверяет существующий слот, берёт <wt-lock> до снятия llm-loop-wt.lock,
       входит в in_worktree(wt, discover_mcp=True) и для нового слота выполняет worktree_setup_cmd с полным откатом.
     Возвращает (locks, early_exit_code)."""
     wt_name = getattr(args, "worktree", None)
+    if continue_ctx is not None:
+        prev_dir, prev, target_root = continue_ctx
+        with contextlib.ExitStack() as stack:
+            if target_root != ROOT.resolve():
+                stack.enter_context(in_worktree(target_root, discover_mcp=True))
+            if not CHECK_CMD:
+                usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
+            _check_continue_head_and_base(prev_dir, prev)
+            locks, lock_err = _acquire_run_locks()
+            if lock_err is not None:
+                print(lock_err, file=sys.stderr, flush=True)
+                yield None, EXIT_SAFETY
+                return
+            try:
+                yield locks, None
+            finally:
+                _release_run_locks(locks)
+        return
     if wt_name is None:
         if not CHECK_CMD:
             usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
@@ -5734,13 +5763,18 @@ def run(args):
         usage(f"нет файла задачи: {args.file}")
     if args.note and not (args.cont or args.review_only):
         usage("--note — пояснение к --continue или решения по находкам для --review-only")
-    prev_dir = prev = None
+    prev_dir = prev = continue_ctx = None
     if args.cont:
-        prev_dir, prev = continue_source(args)
+        prev_dir, prev = _load_continue_meta(args)
+        target_root = _resolve_continue_worktree(prev_dir, prev)
+        continue_ctx = (prev_dir, prev, target_root)
         # Область и снятые запреты прежнего запуска остаются в силе; новые добавляются к ним.
         args.scope = list(dict.fromkeys(prev["args"].get("scope", []) + args.scope))
         args.unlock = list(dict.fromkeys(prev["args"].get("unlock", []) + args.unlock))
-        task = (prev_dir / "task.md").read_text()
+        try:
+            task = _read_text_nofollow(prev_dir / "task.md")
+        except OSError as e:
+            usage(f"запуск {prev_dir.name}: не удалось безопасно прочитать task.md ({e.strerror or e})")
         if args.note:
             task = f"{task.rstrip()}\n\n## Пояснение к продолжению\n\n{args.note}\n"
     elif args.after:
@@ -5753,7 +5787,7 @@ def run(args):
         task = (f"Финальный гейт: ревью ветки относительно {args.base}" if args.review_only
                 else "(реализация уже сделана, нужно только ревью текущего diff)")
 
-    with _enter_run_worktree(args) as (locks, early_code):
+    with _enter_run_worktree(args, continue_ctx=continue_ctx) as (locks, early_code):
         if early_code is not None:
             return early_code
         old = {}
@@ -6085,12 +6119,12 @@ def read_result(run, allow_state=False):
     При allow_state=True (только --continue) и FileNotFoundError на result.json пробует state.json (SIGKILL)."""
     out_dir = resolve_run_dir(run, allow_state=allow_state)
     try:
-        raw = (out_dir / "result.json").read_text()
+        raw = _read_text_nofollow(out_dir / "result.json")
     except FileNotFoundError:
         if not allow_state:
             usage(f"{run}: нет result.json — это не каталог запуска")
         try:
-            state = json.loads((out_dir / "state.json").read_text())
+            state = json.loads(_read_text_nofollow(out_dir / "state.json"))
         except (OSError, ValueError):
             usage(f"{run}: нет result.json — это не каталог запуска")
         if not isinstance(state, dict) or state.get("run_dir") != str(out_dir):
@@ -6098,7 +6132,11 @@ def read_result(run, allow_state=False):
         impl_models = state.get("impl_models")
         if impl_models is not None and not isinstance(impl_models, list):
             usage(f"{run}: state.json повреждён (impl_models не список)")
-        return out_dir, {
+        for fld in ("worktree", "worktree_name"):
+            val = state.get(fld)
+            if val is not None and not isinstance(val, str):
+                usage(f"{run}: state.json повреждён ({fld} не строка и не null)")
+        res = {
             "status": "INFRA",
             "reason": "запуск прерван аварийно без result.json",
             "run_dir": state["run_dir"],
@@ -6112,7 +6150,11 @@ def read_result(run, allow_state=False):
             "impl_models": list(impl_models or []),
             "impl_tree": state.get("impl_tree"),
             "impl_agy_usage": state.get("impl_agy_usage"),
+            "worktree_name": state.get("worktree_name"),
         }
+        if "worktree" in state:
+            res["worktree"] = state["worktree"]
+        return out_dir, res
     except OSError:
         usage(f"{run}: нет result.json — это не каталог запуска")
     try:
@@ -6121,6 +6163,10 @@ def read_result(run, allow_state=False):
         usage(f"{run}: нет result.json — это не каталог запуска")
     if not isinstance(result, dict) or result.get("run_dir") != str(out_dir):
         usage(f"{run}: result.json не принадлежит этому каталогу запуска")
+    for fld in ("worktree", "worktree_name"):
+        val = result.get(fld)
+        if val is not None and not isinstance(val, str):
+            usage(f"{run}: result.json повреждён ({fld} не строка и не null)")
     return out_dir, result
 
 
@@ -6129,8 +6175,8 @@ def tree_exists(tree):
                                          stderr=subprocess.DEVNULL).returncode == 0
 
 
-def continue_source(args):
-    """Проверки --continue до создания каталога запуска. Возвращает (каталог, result.json) прежнего запуска."""
+def _load_continue_meta(args):
+    """Проверяет флаги --continue и читает метаданные прежнего запуска до переключения в целевой worktree."""
     if args.task or args.file or args.skip_impl or args.review_only or args.base or args.after:
         usage("--continue берёт задачу и базу из прежнего запуска: без текста задачи, -f, --base, --skip-impl, "
               "--review-only и --after (пояснение — через --note)")
@@ -6142,11 +6188,102 @@ def continue_source(args):
     if not prev.get("head") or not isinstance(prev.get("args"), dict):
         usage(f"запуск {out_dir.name} сделан старой версией llm-loop (нет head и args): повторите обычным запуском "
               "с --allow-dirty --base HEAD")
+    return out_dir, prev
+
+
+def _resolve_continue_worktree(out_dir, prev):
+    """Определяет и строго валидирует целевой рабочий каталог для --continue (код 64 при нарушении)."""
+    if "worktree" not in prev:
+        _validate_worktree_placement(ROOT)
+        return ROOT.resolve()
+    raw_wt = prev["worktree"]
+    wt_name = prev.get("worktree_name")
+    if raw_wt is None:
+        if wt_name is not None:
+            usage(f"запуск {out_dir.name}: некорректные метаданные (worktree=null при worktree_name={wt_name!r})")
+        if MAIN_ROOT.is_symlink() or not MAIN_ROOT.is_dir():
+            usage(f"запуск {out_dir.name}: основной репозиторий {MAIN_ROOT} не существует или является симлинком")
+        dot_git_main = MAIN_ROOT / ".git"
+        if dot_git_main.is_symlink() or not dot_git_main.is_dir():
+            usage(f"запуск {out_dir.name}: {dot_git_main} должен быть каталогом (не симлинком)")
+        return MAIN_ROOT.resolve()
+    if not isinstance(raw_wt, str) or not raw_wt.strip():
+        usage(f"запуск {out_dir.name}: некорректное значение worktree {raw_wt!r}")
+    p_wt = Path(raw_wt)
+    if not p_wt.is_absolute():
+        usage(f"запуск {out_dir.name}: путь worktree должен быть абсолютным ({raw_wt!r})")
+    wt_root = worktrees_root()
+    if wt_name is not None:
+        if not isinstance(wt_name, str) or not WORKTREE_NAME_RE.fullmatch(wt_name):
+            usage(f"запуск {out_dir.name}: некорректное имя управляемого worktree {wt_name!r}")
+        slot_dir = wt_root / wt_name
+        expected_wt = slot_dir / MAIN_ROOT.name
+        for path, stop in ((wt_root, state_home()), (slot_dir, wt_root),
+                           (expected_wt, slot_dir), (expected_wt / ".git", expected_wt)):
+            sym_err = _check_no_symlink_components(path, stop_at=stop)
+            if sym_err is not None:
+                usage(f"запуск {out_dir.name}: {sym_err}")
+        if not expected_wt.is_dir():
+            usage(f"запуск {out_dir.name}: каталог управляемого worktree {expected_wt} не найден "
+                  f"(возможно, слот {wt_name!r} удалён)")
+        if expected_wt.resolve() != p_wt.resolve():
+            usage(f"запуск {out_dir.name}: путь worktree {p_wt} не совпадает со слотом {expected_wt}")
+    if p_wt.is_symlink() or not p_wt.is_dir():
+        usage(f"запуск {out_dir.name}: каталог worktree {p_wt} не существует или является симлинком")
+    if (p_wt / ".git").is_symlink():
+        usage(f"запуск {out_dir.name}: {p_wt / '.git'} является симлинком")
+    try:
+        in_wt_root = p_wt.is_relative_to(wt_root)
+    except (OSError, ValueError):
+        in_wt_root = False
+    if in_wt_root:
+        sym_err = _check_no_symlink_components(p_wt, stop_at=state_home())
+        if sym_err is not None:
+            usage(f"запуск {out_dir.name}: {sym_err}")
+    _validate_worktree_placement(p_wt)
+    if not is_linked_worktree(p_wt):
+        usage(f"запуск {out_dir.name}: путь {p_wt} не является валидным linked worktree этого репозитория")
+    return p_wt.resolve()
+
+
+def _format_continue_restart_cmd(out_dir, prev):
+    prev_args = prev.get("args") or {}
+    extra = []
+    for s in prev_args.get("scope") or []:
+        if isinstance(s, str):
+            extra += ["--scope", shlex.quote(s)]
+    for u in prev_args.get("unlock") or []:
+        if isinstance(u, str):
+            extra += ["--unlock", shlex.quote(u)]
+    extra_s = (" " + " ".join(extra)) if extra else ""
+    task_path = shlex.quote(str(out_dir / "task.md"))
+    wt_name = prev.get("worktree_name")
+    wt_path = prev.get("worktree")
+    if wt_name:
+        return f"llm-loop run --worktree {shlex.quote(wt_name)} -f {task_path} --allow-dirty --base HEAD{extra_s}"
+    if wt_path:
+        return f"cd {shlex.quote(str(wt_path))} && llm-loop run -f {task_path} --allow-dirty --base HEAD{extra_s}"
+    return f"llm-loop run -f {task_path} --allow-dirty --base HEAD{extra_s}"
+
+
+def _check_continue_head_and_base(out_dir, prev):
     if git("rev-parse", "HEAD").strip() != prev["head"]:
+        restart_cmd = _format_continue_restart_cmd(out_dir, prev)
         usage(f"HEAD сдвинулся после запуска {out_dir.name}: его база уже не описывает пункт; "
-              "обычный запуск с --allow-dirty --base HEAD")
+              f"обычный запуск с --allow-dirty --base HEAD:\n  {restart_cmd}")
     if not tree_exists(prev.get("base_tree")):
         usage(f"база запуска {out_dir.name} не найдена в git (дерево {prev.get('base_tree')})")
+
+
+def continue_source(args):
+    """Проверки --continue до создания каталога запуска. Возвращает (каталог, result.json) прежнего запуска."""
+    out_dir, prev = _load_continue_meta(args)
+    target_root = _resolve_continue_worktree(out_dir, prev)
+    if target_root != ROOT.resolve():
+        with in_worktree(target_root, discover_mcp=False):
+            _check_continue_head_and_base(out_dir, prev)
+    else:
+        _check_continue_head_and_base(out_dir, prev)
     return out_dir, prev
 
 
@@ -6909,6 +7046,16 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # claude_timeout = 1200                            # (на слое важнее review_timeout, окружение важнее файлов)
 # check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
 # check_timeout_retries = 1                        # повторов проверок после таймаута до INFRA (0 — сразу INFRA)
+# serialize_checks = true                          # очередь check_cmd между параллельными worktree репозитория
+                                                   # на <git-common-dir>/llm-loop-checks.lock (false — параллельно)
+# worktree_setup_cmd = ""                          # инициализация нового --worktree (в <wt>, таймаут check_timeout;
+                                                   # env: LLM_LOOP_MAIN_ROOT, LLM_LOOP_WORKTREE, GIT_OPTIONAL_LOCKS=0).
+                                                   # Рецепты:
+                                                   #   "uv sync --frozen"
+                                                   #   "pnpm install --prefer-offline" / "npm ci --prefer-offline"
+                                                   #   "cp \"$LLM_LOOP_MAIN_ROOT/.env.test\" .env.test" (если в .gitignore)
+                                                   # Не делайте симлинки на editable .venv или node_modules из MAIN_ROOT —
+                                                   # это ломает .pth/workspace-резолвинг и песочницы.
 # epic_transport = "claude"                        # клиент оркестратора: claude | opencode | agy
 # epic_compact_window = "300k"                     # порог автосжатия сессии llm-loop epic ("" — не задавать)
 # epic_model = ""                                  # модель сессии llm-loop epic (пусто — модель клиента по умолчанию)
@@ -7100,10 +7247,10 @@ def main():
                    help="снять запрет с пути из списка forbidden (Cargo.toml, migrations/* ...)")
     r.add_argument("--allow-dirty", action="store_true",
                    help="стартовать при грязном дереве (обязателен --base, обычно HEAD)")
-    r.add_argument("--continue", dest="cont", metavar="RUN",
-                   help="продолжить остановленный запуск (каталог): та же сессия клиента "
-                        "(при смене транспорта — новая сессия с отчётами), задача, база, "
-                        "--scope и --unlock; новые --scope/--unlock добавляются")
+    r.add_argument("--continue", dest="cont", metavar="RUN|NAME",
+                   help="продолжить остановленный запуск (каталог, ID или имя слота worktree — автопереключается "
+                        "в целевой worktree): та же сессия клиента (при смене транспорта — новая сессия с отчётами), "
+                        "задача, база, --scope и --unlock; новые --scope/--unlock добавляются")
     r.add_argument("--note", help="пояснение исполнителю и ревьюеру к --continue (например, решение человека); "
                                   "с --review-only — решения по известным находкам, гейт их не повторяет "
                                   "(в цепочке --after переходят в следующие гейты)")
@@ -7119,7 +7266,8 @@ def main():
     w_rm.add_argument("target", metavar="NAME|RUN", help="имя слота или каталог/ID запуска")
     w.set_defaults(fn=worktree_cmd)
     c = sub.add_parser("commit", help="закоммитить файлы запуска")
-    c.add_argument("run", nargs="?", help="каталог запуска (по умолчанию последний)")
+    c.add_argument("run", nargs="?", metavar="RUN|NAME",
+                   help="каталог/ID запуска или имя слота worktree (по умолчанию последний)")
     c.add_argument("-m", "--message", required=True)
     c.add_argument("--accept-open", action="store_true", help="принять OPEN-запуск по решению арбитра")
     c.add_argument("--reason", help="обоснование решения арбитра (для --accept-open)")
@@ -7135,7 +7283,8 @@ def main():
     t.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
     t.set_defaults(fn=stats)
     lf = sub.add_parser("leftovers", help="находки, оставшиеся после PASS, с текстом и ответом исполнителя")
-    lf.add_argument("runs", nargs="*", metavar="RUN", help="каталоги запусков (по умолчанию все)")
+    lf.add_argument("runs", nargs="*", metavar="RUN|NAME",
+                    help="каталоги/ID запусков или имена слотов worktree (по умолчанию все)")
     lf.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
     lf.set_defaults(fn=leftovers)
     e = sub.add_parser("epic", help="сессия оркестратора: claude, opencode или agy со skill llm-loop-epic",

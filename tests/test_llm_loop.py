@@ -9687,5 +9687,358 @@ def test_managed_worktree_cli_list_and_rm(dl, repo, tmp_path, monkeypatch, capsy
     assert not extra_slot.exists()
 
 
+def test_state_json_and_result_json_record_worktree_and_worktree_name(dl, repo, tmp_path, monkeypatch):
+    # 1. MAIN_ROOT -> worktree=None, worktree_name=None
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    dl.RUN.update(head="h0", base_tree="t0", args={"scope": [], "unlock": [], "base": None, "rounds": 2})
+    main_dir = dl.RUNS / "wt-meta-main"
+    main_dir.mkdir(parents=True)
+    dl.write_state(main_dir)
+    st_main = json.loads((main_dir / "state.json").read_text())
+    assert "worktree" in st_main and st_main["worktree"] is None
+    assert "worktree_name" in st_main and st_main["worktree_name"] is None
+    _, prev_main = dl.read_result(str(main_dir), allow_state=True)
+    assert "worktree" in prev_main and prev_main["worktree"] is None
+    assert prev_main["worktree_name"] is None
+    dl.finish(main_dir, "t", dl.EXIT_PASS, "ok")
+    res_main = json.loads((main_dir / "result.json").read_text())
+    assert res_main["worktree"] is None and res_main["worktree_name"] is None
+
+    # 2. Управляемый слот -> worktree=<wt>, worktree_name=<name>
+    wt_slot = dl.worktrees_root() / "pkt-meta" / repo.name
+    wt_slot.parent.mkdir(parents=True, exist_ok=True)
+    dl.git("worktree", "add", "--detach", str(wt_slot), "HEAD")
+    with dl.in_worktree(wt_slot):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        dl.RUN.update(head="h0", base_tree="t0", args={"scope": [], "unlock": [], "base": None, "rounds": 2})
+        slot_dir = dl.RUNS / "wt" / "pkt-meta" / "20260101-000001-pkt-meta"
+        slot_dir.mkdir(parents=True)
+        dl.write_state(slot_dir)
+        st_slot = json.loads((slot_dir / "state.json").read_text())
+        assert st_slot["worktree"] == str(wt_slot.resolve())
+        assert st_slot["worktree_name"] == "pkt-meta"
+        _, prev_slot = dl.read_result(str(slot_dir), allow_state=True)
+        assert prev_slot["worktree"] == str(wt_slot.resolve())
+        assert prev_slot["worktree_name"] == "pkt-meta"
+        dl.finish(slot_dir, "t", dl.EXIT_PASS, "ok")
+        res_slot = json.loads((slot_dir / "result.json").read_text())
+        assert res_slot["worktree"] == str(wt_slot.resolve())
+        assert res_slot["worktree_name"] == "pkt-meta"
+
+    # 3. Ручной linked worktree -> worktree=<wt>, worktree_name=None
+    manual_wt = tmp_path.parent / f"{tmp_path.name}-manual-meta"
+    dl.git("worktree", "add", "--detach", str(manual_wt), "HEAD")
+    with dl.in_worktree(manual_wt):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        dl.RUN.update(head="h0", base_tree="t0", args={"scope": [], "unlock": [], "base": None, "rounds": 2})
+        man_slug = dl.worktree_slug(manual_wt)
+        man_dir = dl.RUNS / "wt" / man_slug / f"20260101-000002-{man_slug}"
+        man_dir.mkdir(parents=True)
+        dl.write_state(man_dir)
+        st_man = json.loads((man_dir / "state.json").read_text())
+        assert st_man["worktree"] == str(manual_wt.resolve())
+        assert st_man["worktree_name"] is None
+        _, prev_man = dl.read_result(str(man_dir), allow_state=True)
+        assert prev_man["worktree"] == str(manual_wt.resolve())
+        assert prev_man["worktree_name"] is None
+        dl.finish(man_dir, "t", dl.EXIT_PASS, "ok")
+        res_man = json.loads((man_dir / "result.json").read_text())
+        assert res_man["worktree"] == str(manual_wt.resolve())
+        assert res_man["worktree_name"] is None
+
+    # 4. Симлинки и невалидные типы worktree/worktree_name -> код 64
+    bad_dir = dl.RUNS / "wt-meta-bad"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "state.json").write_text(json.dumps({
+        "status": "RUNNING", "run_dir": str(bad_dir), "worktree": 123, "worktree_name": None,
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.read_result(str(bad_dir), allow_state=True)
+    assert exc.value.code == dl.EXIT_USAGE
+
+    (bad_dir / "state.json").write_text(json.dumps({
+        "status": "RUNNING", "run_dir": str(bad_dir), "worktree": None, "worktree_name": ["bad"],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.read_result(str(bad_dir), allow_state=True)
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # Симлинк result.json не откатывается на state.json -> код 64
+    (bad_dir / "state.json").write_text(json.dumps({
+        "status": "RUNNING", "run_dir": str(bad_dir), "worktree": None, "worktree_name": None,
+    }))
+    target_json = tmp_path / "real.json"
+    target_json.write_text(json.dumps({"run_dir": str(bad_dir), "status": "OPEN"}))
+    (bad_dir / "result.json").symlink_to(target_json)
+    with pytest.raises(SystemExit) as exc:
+        dl.read_result(str(bad_dir), allow_state=True)
+    assert exc.value.code == dl.EXIT_USAGE
+    (bad_dir / "result.json").unlink()
+
+    # Невалидный worktree в result.json -> код 64
+    (bad_dir / "result.json").write_text(json.dumps({
+        "run_dir": str(bad_dir), "status": "OPEN", "worktree": {"bad": 1},
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.read_result(str(bad_dir), allow_state=True)
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_continue_from_main_root_into_worktree_after_main_head_moved_open_infra_sigkill(dl, repo, tmp_path, monkeypatch):
+    # Создаём слот pkt-2 от H0 с собственным .llm-loop.toml (локальный check_cmd)
+    wt_marker = tmp_path / "wt-check-ran.txt"
+    wt_check_cmd = f'echo ok >> {dl.shlex.quote(str(wt_marker))}'
+    # 1) Первичный запуск в pkt-2 останавливается в OPEN (rounds=0, CHANGES_REQUESTED)
+    def exec_open(tag):
+        (dl.ROOT / "a.txt").write_text("draft-from-pkt-2\n")
+        # Добавляем локальный .llm-loop.toml, игнорируемый или неотслеживаемый? Лучше записать после первого запуска.
+
+    stub(dl, monkeypatch, exec_open, lambda tag: CHANGES)
+    assert dl.run(ns(worktree="pkt-2", task="задача для pkt-2", rounds=0)) == dl.EXIT_OPEN
+    wt2 = dl.worktrees_root() / "pkt-2" / repo.name
+    open_run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+    open_res = json.loads((open_run_dir / "result.json").read_text())
+    assert open_res["worktree"] == str(wt2.resolve())
+    assert open_res["worktree_name"] == "pkt-2"
+
+    # Записываем локальный .llm-loop.toml в pkt-2 (проверим, что --continue его подхватит)
+    (wt2 / ".llm-loop.toml").write_text(f'check_cmd = {json.dumps(wt_check_cmd)}\n')
+    # Делаем коммит в MAIN_ROOT (имитация посадки pkt-1 -> HEAD в MAIN_ROOT сдвинулся!)
+    (repo / "pkt1.txt").write_text("from pkt-1\n")
+    sh(repo, "git", "add", "pkt1.txt")
+    sh(repo, "git", "commit", "-qm", "land pkt-1")
+
+    # Параллельно держим активный соседний слот pkt-3 (pkt-3.lock LOCK_EX + RUNS/llm-loop.lock LOCK_SH)
+    runs_sh = dl._open_flock(dl.RUNS / "llm-loop.lock", shared=True, blocking=False, create=True)
+    pkt3_ex = dl._open_flock(dl.git_common_dir() / "llm-loop-locks" / "pkt-3.lock",
+                             shared=False, blocking=False, create=True)
+    try:
+        # --- Сценарий A: продолжение OPEN по короткому имени "pkt-2" из MAIN_ROOT ---
+        seen_roots = []
+
+        def exec_continue_open(tag):
+            seen_roots.append(dl.ROOT.resolve())
+            (dl.ROOT / "a.txt").write_text("fixed-in-pkt-2\n")
+
+        stub(dl, monkeypatch, exec_continue_open, lambda tag: APPROVE)
+        monkeypatch.setattr(dl, "CHECK_CMD", "false")  # в MAIN_ROOT команда красная, в pkt-2 — локальная зелёная!
+        assert dl.run(ns(task=None, cont="pkt-2")) == dl.EXIT_PASS
+        assert seen_roots == [wt2.resolve()]
+        assert wt_marker.is_file() and len(wt_marker.read_text().splitlines()) >= 1
+        assert dl.ROOT.resolve() == repo.resolve()
+        # Новый запуск лёг в RUNS/wt/pkt-2/
+        pkt2_runs = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())
+        assert len(pkt2_runs) == 2
+        res_open_cont = json.loads((pkt2_runs[-1] / "result.json").read_text())
+        assert res_open_cont["continued_from"] == open_run_dir.name
+        assert res_open_cont["worktree"] == str(wt2.resolve())
+        assert res_open_cont["worktree_name"] == "pkt-2"
+        assert res_open_cont["check_cmd"] == wt_check_cmd
+
+        # --- Сценарий B: продолжение INFRA с быстрым пропуском can_skip_impl_on_continue по полному имени запуска ---
+        # Создаём новый INFRA-запуск в pkt-2: impl прошёл, ревьюер упал с INFRA
+        monkeypatch.setattr(dl, "CHECK_CMD", "true")
+        (wt2 / ".llm-loop.toml").unlink()
+        stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("infra-draft\n"),
+             lambda tag: (_ for _ in ()).throw(dl.Stop(dl.EXIT_INFRA, "review timeout")))
+        assert dl.run(ns(worktree="pkt-2", task="infra task", allow_dirty=True, base="HEAD")) == dl.EXIT_INFRA
+        infra_run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+
+        exec_called = []
+        stub(dl, monkeypatch, lambda tag: exec_called.append(tag), lambda tag: APPROVE)
+        assert dl.run(ns(task=None, cont=infra_run_dir.name)) == dl.EXIT_PASS
+        assert exec_called == []  # fast-continue пропустил impl!
+
+        # --- Сценарий C: продолжение после SIGKILL (только state.json без result.json) по имени "pkt-2" ---
+        # Имитируем аварийный запуск в RUNS/wt/pkt-2/
+        sigkill_dir = dl.RUNS / "wt" / "pkt-2" / "20990101-000001-pkt-2"
+        sigkill_dir.mkdir(parents=True)
+        (sigkill_dir / "task.md").write_text("sigkill task\n")
+        with dl.in_worktree(wt2):
+            wt2_head = dl.git("rev-parse", "HEAD").strip()
+            wt2_base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+        (sigkill_dir / "state.json").write_text(json.dumps({
+            "status": "RUNNING",
+            "run_dir": str(sigkill_dir),
+            "head": wt2_head,
+            "base_tree": wt2_base_tree,
+            "args": {"scope": ["a.txt"], "unlock": [], "base": None, "rounds": 2},
+            "review_only": False,
+            "rounds": 0,
+            "session": "ses_sigkill",
+            "impl_transport": "opencode",
+            "impl_models": ["m"],
+            "impl_tree": None,
+            "impl_agy_usage": None,
+            "worktree": str(wt2.resolve()),
+            "worktree_name": "pkt-2",
+        }))
+        seen_sigkill = []
+        stub(dl, monkeypatch,
+             lambda tag: (seen_sigkill.append(dl.ROOT.resolve()), (dl.ROOT / "a.txt").write_text("after-sigkill\n")),
+             lambda tag: APPROVE)
+        assert dl.run(ns(task=None, cont="pkt-2")) == dl.EXIT_PASS
+        assert seen_sigkill == [wt2.resolve()]
+    finally:
+        dl._release_run_locks([(pkt3_ex, None, False), (runs_sh, None, False)])
+
+
+def test_continue_from_other_worktree_into_main_root(dl, repo, tmp_path, monkeypatch):
+    # Запуск в MAIN_ROOT остановился с INFRA (worktree: null)
+    stub(dl, monkeypatch,
+         lambda tag: (dl.ROOT / "a.txt").write_text("main-wip\n"),
+         lambda tag: (_ for _ in ()).throw(dl.Stop(dl.EXIT_INFRA, "review boom")))
+    assert dl.run(ns(task="main task")) == dl.EXIT_INFRA
+    main_run_dir = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1]
+    assert json.loads((main_run_dir / "result.json").read_text())["worktree"] is None
+
+    # Вызываем --continue изнутри другого linked worktree -> переключается в MAIN_ROOT
+    other_wt = tmp_path.parent / f"{tmp_path.name}-other-wt"
+    dl.git("worktree", "add", "--detach", str(other_wt), "HEAD")
+    seen_roots = []
+    stub(dl, monkeypatch,
+         lambda tag: (seen_roots.append(dl.ROOT.resolve()), (dl.ROOT / "a.txt").write_text("main-done\n")),
+         lambda tag: APPROVE)
+    with dl.in_worktree(other_wt):
+        assert dl.run(ns(task=None, cont=main_run_dir.name)) == dl.EXIT_PASS
+    assert seen_roots == [] or seen_roots == [repo.resolve()]
+    # Новый запуск создан в RUNS/, а не в RUNS/wt/
+    main_runs = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")
+    assert len(main_runs) == 2
+    assert json.loads((main_runs[-1] / "result.json").read_text())["worktree"] is None
+
+
+def test_continue_worktree_validation_refusals_and_moved_head_hint(dl, repo, tmp_path, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("wip\n"), lambda tag: CHANGES)
+    assert dl.run(ns(worktree="pkt-val", task="val task", rounds=0,
+                     scope=["src/a b.py"], unlock=["Makefile"])) == dl.EXIT_OPEN
+    wt_val = dl.worktrees_root() / "pkt-val" / repo.name
+    run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-val").iterdir() if d.is_dir())[-1]
+    res_path = run_dir / "result.json"
+    orig_res = json.loads(res_path.read_text())
+
+    # 1) Сдвинувшийся HEAD самого целевого слота pkt-val -> код 64 + подсказка с --worktree и --scope/--unlock
+    sh(wt_val, "git", "add", "a.txt")
+    sh(wt_val, "git", "commit", "-qm", "move slot head")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont="pkt-val"))
+    assert exc.value.code == dl.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--allow-dirty --base HEAD" in err
+    assert "--worktree pkt-val" in err
+    assert "--scope 'src/a b.py'" in err
+    assert "--unlock Makefile" in err
+
+    # 2) Сдвинувшийся HEAD ручного worktree -> подсказка с cd <wt> && llm-loop run ...
+    manual_wt = tmp_path.parent / f"{tmp_path.name}-manual-moved"
+    dl.git("worktree", "add", "--detach", str(manual_wt), "HEAD")
+    with dl.in_worktree(manual_wt):
+        assert dl.run(ns(task="manual moved", rounds=0, scope=["a.txt"])) == dl.EXIT_OPEN
+    man_slug = dl.worktree_slug(manual_wt)
+    man_run = sorted(d for d in (dl.RUNS / "wt" / man_slug).iterdir() if d.is_dir())[-1]
+    sh(manual_wt, "git", "commit", "-qam", "move manual head")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=man_run.name))
+    assert exc.value.code == dl.EXIT_USAGE
+    err_man = capsys.readouterr().err
+    assert f"cd {dl.shlex.quote(str(manual_wt.resolve()))} && llm-loop run" in err_man
+    assert "--allow-dirty --base HEAD" in err_man
+    assert "--scope a.txt" in err_man
+
+    # 3) Симлинковый task.md -> код 64
+    real_task = tmp_path / "real-task.md"
+    real_task.write_text("hi\n")
+    (run_dir / "task.md").unlink()
+    (run_dir / "task.md").symlink_to(real_task)
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+    (run_dir / "task.md").unlink()
+    (run_dir / "task.md").write_text("val task\n")
+
+    # 4) Удалённый worktree -> код 64
+    dl._remove_managed_worktree(dl.worktrees_root() / "pkt-val", wt_val)
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # 5) Симлинковый worktree -> код 64
+    sym_wt = tmp_path / "sym-wt"
+    sym_wt.symlink_to(manual_wt)
+    res_path.write_text(json.dumps({**orig_res, "worktree": str(sym_wt), "worktree_name": None}))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # 6) Чужой репозиторий (linked worktree другого git-репозитория) -> код 64
+    other_repo = tmp_path / "foreign-repo"
+    other_repo.mkdir()
+    sh(other_repo, "git", "init", "-q")
+    sh(other_repo, "git", "config", "user.email", "t@e.com")
+    sh(other_repo, "git", "config", "user.name", "t")
+    (other_repo / "x.txt").write_text("x\n")
+    sh(other_repo, "git", "add", ".")
+    sh(other_repo, "git", "commit", "-qm", "init")
+    foreign_wt = tmp_path / "foreign-wt"
+    sh(other_repo, "git", "worktree", "add", "--detach", str(foreign_wt), "HEAD")
+    res_path.write_text(json.dumps({**orig_res, "worktree": str(foreign_wt), "worktree_name": None}))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # 7) Нарушение размещения: вложен в RUNS или MAIN_ROOT/.claude/worktrees/* -> код 64
+    runs_wt = dl.RUNS / "bad-nested-wt"
+    dl.git("worktree", "add", "--detach", str(runs_wt), "HEAD")
+    res_path.write_text(json.dumps({**orig_res, "worktree": str(runs_wt), "worktree_name": None}))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    claude_wt = repo / ".claude" / "worktrees" / "bad-claude-wt"
+    claude_wt.parent.mkdir(parents=True, exist_ok=True)
+    dl.git("worktree", "add", "--detach", str(claude_wt), "HEAD")
+    res_path.write_text(json.dumps({**orig_res, "worktree": str(claude_wt), "worktree_name": None}))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_config_template_includes_worktree_setup_cmd_and_serialize_checks(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+    for env_key in list(os.environ):
+        if env_key.startswith("LLM_LOOP_"):
+            monkeypatch.delenv(env_key, raising=False)
+
+    tmpl = dl.CONFIG_TEMPLATE
+    for needle in (
+        "# serialize_checks = true",
+        "# worktree_setup_cmd = \"\"",
+        "uv sync --frozen",
+        "pnpm",
+        "npm",
+        ".env.test",
+        ".venv",
+        "node_modules",
+    ):
+        assert needle in tmpl
+
+    rendered = tmpl.format(check_line='check_cmd = "make test"')
+    assert dl.tomllib.loads(rendered)["check_cmd"] == "make test"
+
+    # Раскомментированные serialize_checks и worktree_setup_cmd валидны в load_config()
+    lines = []
+    for line in rendered.splitlines():
+        if line.startswith(("# serialize_checks =", "# worktree_setup_cmd =")):
+            line = line[2:]
+        lines.append(line)
+    (repo / ".llm-loop.toml").write_text("\n".join(lines) + "\n")
+    cfg = dl.load_config()
+    assert cfg["serialize_checks"] is True
+    assert cfg["worktree_setup_cmd"] == ""
+
+
+
 
 
