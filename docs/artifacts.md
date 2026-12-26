@@ -13,22 +13,28 @@
 ```text
 <состояние>/
 └── <имя-репозитория>-<хеш-пути>/
-    ├── ledger.jsonl              # сводный журнал для stats и spent
-    └── <время>/                  # каталог конкретного запуска
-        ├── task.md
-        ├── impl.jsonl / impl.md
-        ├── checks-0.log
-        ├── diff-0.patch
-        ├── review-1.md
-        ├── result.json
-        └── summary.md
+    ├── ledger.jsonl                        # сводный журнал запусков MAIN_ROOT
+    ├── committed-check.json / .log         # кэш зелёных проверок последнего кросс-worktree коммита
+    ├── <время>/                            # каталог запуска в MAIN_ROOT
+    │   ├── task.md
+    │   ├── impl.jsonl / impl.md
+    │   ├── checks-0.log
+    │   ├── diff-0.patch
+    │   ├── review-1.md
+    │   ├── result.json
+    │   └── summary.md
+    └── wt/
+        └── <wt-slug>/                      # иммутабельный поджурнал linked worktree
+            ├── ledger.jsonl                # журнал слота (агрегируется в stats и spent)
+            └── <время>-<wt-slug>/          # каталог конкретного запуска в слоте
+                └── ...
 ```
 
-Базовый каталог `<состояние>` выбирается по порядку: `$LLM_LOOP_HOME` → `$XDG_STATE_HOME/llm-loop` → `~/.local/state/llm-loop`. Узнать путь для текущего репозитория: `llm-loop home`.
+Базовый каталог `<состояние>` выбирается по порядку: `$LLM_LOOP_HOME` → `$XDG_STATE_HOME/llm-loop` → `~/.local/state/llm-loop`. Узнать путь для текущего репозитория: `llm-loop home` (всегда печатает корневой `RUNS`).
 
-- **Общий журнал для `git worktree`:** все worktree одного репозитория пишут в один каталог (в `result.json` и `ledger.jsonl` сохраняется поле `worktree`).
+- **Поджурналы для `git worktree`:** запуски в `MAIN_ROOT` пишутся в `RUNS/<время>/` и `RUNS/ledger.jsonl`; запуски в linked worktree сразу создаются на постоянном пути `RUNS/wt/<wt-slug>/<время>-<wt-slug>[-n]/` и пишут в `RUNS/wt/<wt-slug>/ledger.jsonl` (в `result.json` сохраняется `worktree`). Каталоги запусков не перемещаются, а `stats` и `spent` агрегируют все `ledger.jsonl`.
 - **Миграция старых запусков:** `llm-loop migrate` переносит запуски из `.llm-loop/` проекта во внешний журнал (переписывает `run_dir`, архивирует `ledger.jsonl` → `ledger.jsonl.migrated`). Записки оркестратора (`epic.md`, `pr.md`) остаются в `.llm-loop/`, поэтому каталог по-прежнему добавляется в `.gitignore`.
-- Аргумент `<запуск>` в CLI принимает имя каталога из журнала, полный путь или `.llm-loop/<запуск>`.
+- Аргумент `<запуск>` в CLI принимает имя каталога из журнала (`RUNS/*` или `RUNS/wt/*/*`), короткое имя слота `<name>` (разрешается в последний запуск не-симлинкового поджурнала `RUNS/wt/<name>/` без коллизии с одноимённой папкой в `cwd`), полный путь или legacy-префикс `.llm-loop/<запуск>`.
 
 ---
 
@@ -67,7 +73,7 @@
 
 | Группа | Поля | Описание |
 |---|---|---|
-| **Тайминги и проверки** | `timings`, `executor`, `check_fixes`, `retries`, `check_timeouts`, `diff_bytes`, `raw_diff_bytes`, `collapsed_files`, `checks_reused_from`, `short_circuit`, `read_coverage` | Секунды по шагам (`impl`, `fix`, `checks`, `review`, `respond`, `validate`, `total`), время shell-команд исполнителя, размер патча до/после `diff_collapse`, список свёрнутых файлов, причина короткого замыкания в `OPEN` (`"clarify"`, `"noop"`, `"flake_check"` или `null`) и компактное покрытие чтения первого ревью (`ratio`, `context_reads`, `git_diff_calls` или `null`) |
+| **Тайминги и проверки** | `timings`, `executor`, `check_fixes`, `retries`, `check_timeouts`, `diff_bytes`, `raw_diff_bytes`, `collapsed_files`, `checks_reused_from`, `short_circuit`, `read_coverage` | Секунды по шагам (`impl`, `fix`, `checks`, `checks_wait` при ожидании очереди `serialize_checks`, `review`, `respond`, `validate`, `total`), время shell-команд исполнителя, размер патча до/после `diff_collapse`, список свёрнутых файлов, причина короткого замыкания в `OPEN` (`"clarify"`, `"noop"`, `"flake_check"` или `null`) и компактное покрытие чтения первого ревью (`ratio`, `context_reads`, `git_diff_calls` или `null`) |
 | **Нагрузка машины** | `checks_load` | По прогону проверок: длительность, ожидание памяти/диска по PSI, load average и swap до/после — позволяет отличить медленные тесты от перегруженного хоста (сводка в `stats`) |
 | **Модели и продолжение** | `impl_models`, `impl_transport`, `reviewer`, `review_transport`, `impl_agy_usage`, `impl_tree`, `review_sides`, `safety_step`, `safety_role`, `head`, `args`, `note`, `worktree`, `background_turns` | Реально работавшие модели исполнителя и ревьюера (`stats` сводит по ним; `reviewer`/`review_transport` равны `null` при остановке до ревью), транспорт (`"opencode"`/`"agy"`/`"claude"`/`"dual"`/`null`), кумулятивный `usage` для дельт `agy`, снимок дерева для быстрого `--continue`, разбивка сторон `dual`, атрибуция `SAFETY` (`step`/`role`) |
 | **Расходы и токены** | `cost_usd`, `executor_cost_usd`, `review_cost_usd`, `opencode_cost_usd`, `executor_tokens`, `review_tokens`, `tokens` | `cost_usd = executor_cost_usd + review_cost_usd` (Claude); токены `input`/`output`/`reasoning`/`cache` раздельно и суммой (с дельтовым учётом многоходовых бесед `agy`, `--continue` и форматного догона `dual`) |
@@ -102,7 +108,7 @@ flowchart LR
 
 - Конвейер сам запускает `check_cmd` сразу после хода исполнителя: при красных проверках лог возвращается исполнителю в ту же сессию (до `check_fix_turns` ходов, без вызова ревьюера), а ревьюер смотрит уже зелёное дерево. Исполнителю достаточно запускать точечные тесты. Если в ходе исправления `checks-*-fixK` дерево не изменилось или в ответе есть `нужно решение:`, конвейер немедленно останавливается в `OPEN` (`short_circuit = "flake_check"`) без повторного прогона проверок (чтобы не маскировать флейк).
 - В `--review-only` и `--skip-impl` сессии исполнителя нет, поэтому красные проверки уходят в раунд вместе с ревью (для ответа и последующих исправлений в новой сессии подкладывается `build_handoff_head`).
-- При `reuse_green_checks = true` любой запуск не повторяет `checks-0`, если ровно это дерево уже прошло ту же `check_cmd` в прошлом запуске — результат и лог переиспользуются (`checks_reused_from` в `result.json`).
+- При `reuse_green_checks = true` любой запуск не повторяет `checks-0`, если ровно это дерево уже прошло ту же `check_cmd` в прошлом запуске — результат и лог переиспользуются (`checks_reused_from` в `result.json` указывает на первоисточник проверок без дублирования шапки). В `MAIN_ROOT` кандидаты ищутся среди `RUNS/*/result.json` и кэша `RUNS/committed-check.{json,log}` (ранжируется по `source_run`), в linked worktree — также в собственном `RUNS/wt/<wt-slug>/*/result.json`. Чужие `RUNS/wt/<other>/*`, активный `out_dir`, незавершённые каталоги со `state.json`, симлинки, несовпадающий `run_dir` и path traversal в `checks_log` игнорируются.
 
 ---
 
