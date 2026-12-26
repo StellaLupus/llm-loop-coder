@@ -8997,3 +8997,247 @@ def test_green_run_for_and_reuse_checks_committed_check_and_guards(dl, repo, tmp
     assert found_wt is not None and found_wt[0] == own_wt_run
 
 
+# ---------- Регрессионные тесты на находки ревью-гейта раздела 1 (F1–F13) ----------
+
+def test_finish_and_run_summary_symlink_and_ledger_consistency(dl, repo, tmp_path, monkeypatch, capsys):
+    victim = tmp_path / "victim-summary.txt"
+    victim.write_text("KEEP_SUMMARY\n")
+
+    # 1. Прямой вызов finish() при симлинке out_dir/summary.md -> EXIT_SAFETY без traceback,
+    #    result.json переведён в SAFETY, ledger.jsonl записан с SAFETY, цель симлинка не тронута
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_sym = dl.RUNS / "20260302-100000-sumsym"
+    out_sym.mkdir(parents=True)
+    (out_sym / "summary.md").symlink_to(victim)
+    rc = dl.finish(out_sym, "task sumsym", dl.EXIT_PASS, "ok")
+    assert rc == dl.EXIT_SAFETY
+    assert "SAFETY:" in capsys.readouterr().err
+    assert victim.read_text() == "KEEP_SUMMARY\n"
+    res = json.loads((out_sym / "result.json").read_text())
+    assert res["status"] == "SAFETY" and res["exit_code"] == dl.EXIT_SAFETY
+    rows = [json.loads(line) for line in (dl.RUNS / "ledger.jsonl").read_text().splitlines() if line.strip()]
+    assert any(r["run_dir"] == str(out_sym) and r["status"] == "SAFETY" for r in rows)
+
+    # 2. Через run(): подмена out_dir/summary.md симлинком во время pipeline() -> EXIT_SAFETY (3)
+    def fake_pipeline(args, task, out_dir, prev_dir=None, prev=None):
+        (out_dir / "summary.md").symlink_to(victim)
+        return dl.finish(out_dir, task, dl.EXIT_OPEN, "open reason")
+
+    monkeypatch.setattr(dl, "pipeline", fake_pipeline)
+    rc_run = dl.run(ns(task="run sumsym", rounds=0))
+    assert rc_run == dl.EXIT_SAFETY
+    assert "SAFETY:" in capsys.readouterr().err
+    assert victim.read_text() == "KEEP_SUMMARY\n"
+    res_run = result_of(dl)
+    assert res_run["status"] == "SAFETY" and res_run["exit_code"] == dl.EXIT_SAFETY
+
+    # 3. При отказе записи ledger.jsonl уже записанный summary.md обновляется на SAFETY (не остаётся PASS)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_led = dl.RUNS / "20260302-100001-ledsym"
+    out_led.mkdir(parents=True)
+    ledger_path = dl.RUNS / "ledger.jsonl"
+    ledger_path.unlink(missing_ok=True)
+    ledger_path.symlink_to(victim)
+    try:
+        assert dl.finish(out_led, "task led", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert victim.read_text() == "KEEP_SUMMARY\n"
+        assert json.loads((out_led / "result.json").read_text())["status"] == "SAFETY"
+        assert (out_led / "summary.md").read_text().startswith("SAFETY:")
+    finally:
+        ledger_path.unlink(missing_ok=True)
+
+
+def test_open_flock_rejects_dir_and_fifo_on_shared(dl, tmp_path):
+    # Подмена lock-файла каталогом при shared=True -> Stop(EXIT_SAFETY)
+    dir_lock = tmp_path / "dir.lock"
+    dir_lock.mkdir()
+    with pytest.raises(dl.Stop) as exc_dir:
+        dl._open_flock(dir_lock, shared=True, blocking=False, create=True)
+    assert exc_dir.value.code == dl.EXIT_SAFETY
+    assert dl._read_lock_meta(dir_lock) == {}
+
+    # Подмена lock-файла FIFO при shared=True не должна зависать -> Stop(EXIT_SAFETY)
+    fifo_lock = tmp_path / "fifo.lock"
+    os.mkfifo(fifo_lock)
+    with pytest.raises(dl.Stop) as exc_fifo:
+        dl._open_flock(fifo_lock, shared=True, blocking=False, create=True)
+    assert exc_fifo.value.code == dl.EXIT_SAFETY
+    assert dl._read_lock_meta(fifo_lock) == {}
+
+
+def test_checks_once_timeout_symlink_kills_process_group_and_releases_lock(dl, repo, tmp_path, monkeypatch):
+    victim = tmp_path / "victim-timeout.txt"
+    victim.write_text("KEEP_TIMEOUT\n")
+    pid_file = tmp_path / "child.pid"
+    out_dir = dl.RUNS / "20260302-100100-timeout-sym"
+    out_dir.mkdir(parents=True)
+    (out_dir / "checks-0.timeout.txt").symlink_to(victim)
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "SERIALIZE_CHECKS", True)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1.0)
+    monkeypatch.setattr(
+        dl,
+        "CHECK_CMD",
+        f'{dl.shlex.quote(dl.sys.executable)} -c "import os, sys, time; open(sys.argv[1], \'w\').write(str(os.getpid())); time.sleep(30)" {dl.shlex.quote(str(pid_file))}',
+    )
+
+    with pytest.raises(dl.Stop) as exc:
+        dl.checks_once(out_dir, "checks-0")
+    assert exc.value.code == dl.EXIT_SAFETY
+    assert victim.read_text() == "KEEP_TIMEOUT\n"
+
+    # Процесс проверок должен быть убит до возврата из checks_once
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+    # Замок llm-loop-checks.lock должен быть освобождён
+    checks_lock = dl.git_common_dir() / "llm-loop-checks.lock"
+    fd = dl._open_flock(checks_lock, shared=False, blocking=False, create=True)
+    assert fd is not None
+    dl.fcntl.flock(fd, dl.fcntl.LOCK_UN)
+    os.close(fd)
+
+    # При исключении из _write_lock_fd() замок llm-loop-checks.lock также освобождается (F3/F13)
+    def boom_write_lock(_fd, _payload):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dl, "_write_lock_fd", boom_write_lock)
+    with pytest.raises(RuntimeError, match="boom"):
+        dl.checks_once(out_dir, "checks-1")
+    fd2 = dl._open_flock(checks_lock, shared=False, blocking=False, create=True)
+    assert fd2 is not None
+    dl.fcntl.flock(fd2, dl.fcntl.LOCK_UN)
+    os.close(fd2)
+
+
+def test_executor_config_does_not_allow_skill_dir_covered_by_abs_protected(dl, repo, tmp_path, monkeypatch):
+    home = tmp_path / "home-skill-prot"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+    claude_parent = home / ".claude"
+    claude_skills = claude_parent / "skills"
+    opencode_skills = home / ".config" / "opencode" / "skills"
+
+    # ~/.claude в protected (предок ~/.claude/skills) не должен перекрываться allow для ~/.claude/skills/**
+    cfg = dl.executor_config([".env*", str(claude_parent)])["permission"]["external_directory"]
+    assert cfg[f"{claude_parent}/**"] == "deny"
+    assert f"{claude_skills}/**" not in cfg
+    # Другие skill-каталоги по-прежнему разрешены
+    assert cfg[f"{opencode_skills}/**"] == "allow"
+
+
+def test_validate_worktree_placement_symlink_loop_and_worktree_slug_symlink_git(dl, repo, tmp_path, monkeypatch):
+    # 1. Симлинк .git -> MAIN_ROOT/.git в worktree_slug() не должен маскировать linked worktree под MAIN_ROOT
+    wt_sym = tmp_path / "wt-symgit"
+    wt_sym.mkdir()
+    (wt_sym / ".git").symlink_to(repo / ".git")
+    slug = dl.worktree_slug(wt_sym)
+    assert slug is not None and slug.startswith("wt-symgit-")
+
+    # 2. Петля симлинков в PROTECTED при проверке размещения linked worktree -> код 64
+    loop_a = repo / "loop_a"
+    loop_b = repo / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    monkeypatch.setattr(dl, "PROTECTED", [*dl.PROTECTED, "loop_a"])
+
+    wt_normal = tmp_path / "wt-loop-check"
+    dl.git("worktree", "add", "--detach", str(wt_normal), "HEAD")
+    with pytest.raises(SystemExit) as exc:
+        dl._validate_worktree_placement(wt_normal)
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_acquire_run_locks_rejects_symlink_runs_parent_and_run_task_md_symlink(dl, repo, tmp_path, monkeypatch, capsys):
+    # 1. Симлинк RUNS -> wt_lock.parent не должен пропускаться дедупликацией при прямом вызове _acquire_run_locks()
+    wt_lock = dl._worktree_lock_path()
+    wt_lock.parent.mkdir(parents=True, exist_ok=True)
+    runs_sym = tmp_path / "runs-sym-to-wt"
+    runs_sym.symlink_to(wt_lock.parent)
+    monkeypatch.setattr(dl, "RUNS", runs_sym)
+    locks, err = dl._acquire_run_locks()
+    assert locks is None and err is not None and "SAFETY:" in err
+
+    # 2. Подмена task.md симлинком в run() возвращает EXIT_SAFETY (3), не traceback
+    real_runs = tmp_path / "runs-real"
+    monkeypatch.setattr(dl, "RUNS", real_runs)
+    victim = tmp_path / "victim-task.md"
+    victim.write_text("KEEP_TASK\n")
+
+    orig_write_run_locks = dl._write_run_locks
+
+    def plant_task_symlink(acquired, out_dir):
+        orig_write_run_locks(acquired, out_dir)
+        (out_dir / "task.md").symlink_to(victim)
+
+    monkeypatch.setattr(dl, "_write_run_locks", plant_task_symlink)
+    rc = dl.run(ns(task="hello task", rounds=0))
+    assert rc == dl.EXIT_SAFETY
+    assert victim.read_text() == "KEEP_TASK\n"
+    assert result_of(dl)["status"] == "SAFETY"
+
+
+def test_protected_state_unreadable_top_level_runs_dir_and_nofollow_journal_reads(dl, repo, tmp_path, monkeypatch):
+    # 1. Нечитаемый подкаталог верхнего RUNS/* в protected_state() -> Stop(EXIT_SAFETY)
+    if os.geteuid() != 0:
+        bad_run = dl.RUNS / "20260302-unreadable"
+        bad_run.mkdir(parents=True)
+        (bad_run / "result.json").write_text('{"status": "PASS"}')
+        bad_run.chmod(0o000)
+        try:
+            with pytest.raises(dl.Stop) as exc:
+                dl.protected_state()
+            assert exc.value.code == dl.EXIT_SAFETY
+        finally:
+            bad_run.chmod(0o755)
+            shutil.rmtree(bad_run)
+
+    # 2. latest_run(), ledger_rows(), leftovers() читают через _read_text_nofollow()
+    called = []
+    orig_read = dl._read_text_nofollow
+
+    def spy_read(path):
+        called.append(Path(path).name)
+        return orig_read(path)
+
+    monkeypatch.setattr(dl, "_read_text_nofollow", spy_read)
+    run_dir = dl.RUNS / "20260302-120000"
+    run_dir.mkdir(parents=True)
+    (run_dir / "result.json").write_text(json.dumps({
+        "task": "t", "status": "PASS", "ts": "2026-03-02T12:00:00",
+        "worktree": None, "leftover_findings": ["F1"], "responses": [], "commit": None,
+    }))
+    (run_dir / "review-1.md").write_text("**F1 (nit)**\nмелочь\n\nCOVERAGE: full\nNONBLOCKING: F1\nVERDICT: APPROVE")
+    (dl.RUNS / "ledger.jsonl").write_text(json.dumps({"ts": "2026-03-02T12:00:00", "task": "t", "status": "PASS"}) + "\n")
+
+    assert dl.latest_run() == run_dir
+    assert len(dl.ledger_rows()) == 1
+    dl.leftovers(types.SimpleNamespace(runs=[str(run_dir)], since=None))
+    assert "result.json" in called and "ledger.jsonl" in called and "review-1.md" in called
+
+    # 3. _read_text_nofollow() и _append_ledger() не зависают и отвергают FIFO (F3)
+    fifo_read = tmp_path / "read.fifo"
+    os.mkfifo(fifo_read)
+    with pytest.raises(OSError):
+        dl._read_text_nofollow(fifo_read)
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_fifo = dl.RUNS / "20260303-130000-fifo"
+    out_fifo.mkdir(parents=True)
+    ledger_fifo = dl.RUNS / "ledger.jsonl"
+    ledger_fifo.unlink(missing_ok=True)
+    os.mkfifo(ledger_fifo)
+    try:
+        assert dl.finish(out_fifo, "fifo ledger", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert json.loads((out_fifo / "result.json").read_text())["status"] == "SAFETY"
+        assert (out_fifo / "summary.md").read_text().startswith("SAFETY:")
+    finally:
+        ledger_fifo.unlink(missing_ok=True)
+
+
+
