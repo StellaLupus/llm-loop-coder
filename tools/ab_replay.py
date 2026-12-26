@@ -113,6 +113,12 @@ def resolve_journal_run(journal, name):
                 cur = cur / part
                 if cur.is_symlink():
                     sys.exit(f"запуск {raw!r} содержит симлинк")
+        elif not p.is_absolute():
+            cur = Path()
+            for part in p.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    sys.exit(f"запуск {raw!r} содержит симлинк")
         res = cand / "result.json"
         if cand.is_symlink() or not cand.is_dir() or res.is_symlink() or not res.is_file():
             sys.exit(f"запуск {raw!r} не найден в {journal}")
@@ -146,6 +152,8 @@ def load_items(repo, journal, first, last):
             r = json.loads((run_dir / "result.json").read_text())
         except (OSError, ValueError):
             continue
+        if not isinstance(r, dict):
+            continue
         by_parent_name[(run_dir.parent.resolve(), run_dir.name)] = (run_dir, r)
         if r.get("commit") and not r.get("review_only"):
             by[r["commit"][:8]] = (run_dir, r)
@@ -167,7 +175,7 @@ def load_items(repo, journal, first, last):
         commit_parent = sh("git", "rev-parse", f"{c}^", cwd=repo).stdout.strip()
         base = orig_r.get("head")
         if (isinstance(base, str) and base
-                and sh("git", "rev-parse", "--verify", base, cwd=repo, check=False).returncode == 0):
+                and sh("git", "rev-parse", "--verify", f"{base}^{{commit}}", cwd=repo, check=False).returncode == 0):
             parent = base
         else:
             parent = commit_parent
@@ -188,7 +196,9 @@ def load_runs(repo, journal, names):
     all_runs = []
     for d in iter_journal_run_dirs(journal):
         try:
-            all_runs.append((d.name, d, json.loads((d / "result.json").read_text())))
+            data = json.loads((d / "result.json").read_text())
+            if isinstance(data, dict):
+                all_runs.append((d.name, d, data))
         except (OSError, ValueError):
             pass
     items = []
@@ -196,15 +206,19 @@ def load_runs(repo, journal, names):
         name = raw.strip()
         run_dir = resolve_journal_run(journal, name)
         r = json.loads((run_dir / "result.json").read_text())
+        if not isinstance(r, dict):
+            sys.exit(f"{name}: некорректный result.json")
         cur_name, cur_dir, last = run_dir.name, run_dir, r
         visited = {run_dir.resolve()}
         cur_parent = run_dir.parent.resolve()
         while not last.get("commit"):  # идём вперёд по --continue до коммита
-            nxt = [(n, d, x) for n, d, x in all_runs
-                   if x.get("continued_from") == cur_name and d.resolve() not in visited]
-            same_sub = [t for t in nxt if t[1].parent.resolve() == cur_parent]
-            if same_sub:
-                nxt = same_sub
+            nxt = [
+                (n, d, x) for n, d, x in all_runs
+                if isinstance(x, dict)
+                and x.get("continued_from") == cur_name
+                and d.parent.resolve() == cur_parent
+                and d.resolve() not in visited
+            ]
             if not nxt:
                 sys.exit(f"{name}: нет коммита в цепочке")
             cur_name, cur_dir, last = nxt[-1]
@@ -213,7 +227,7 @@ def load_runs(repo, journal, names):
         commit_parent = sh("git", "rev-parse", f"{commit}^", cwd=repo).stdout.strip()
         base = r.get("head")
         if (isinstance(base, str) and base
-                and sh("git", "rev-parse", "--verify", base, cwd=repo, check=False).returncode == 0):
+                and sh("git", "rev-parse", "--verify", f"{base}^{{commit}}", cwd=repo, check=False).returncode == 0):
             parent = base
         else:
             parent = commit_parent

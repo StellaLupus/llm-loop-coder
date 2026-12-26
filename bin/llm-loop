@@ -6914,9 +6914,13 @@ def _uncommitted_wt_runs_hint():
             run_dirs = sorted(slot.iterdir(), key=lambda x: x.name)
         except OSError:
             continue
-        for run_d in run_dirs:
-            if run_d.is_symlink() or not run_d.is_dir():
-                continue
+        slot_with_result = [
+            d for d in run_dirs
+            if not d.is_symlink() and d.is_dir()
+            and not (d / "result.json").is_symlink() and (d / "result.json").is_file()
+        ]
+        latest_slot_run = slot_with_result[-1] if slot_with_result else None
+        for run_d in slot_with_result:
             res_p = run_d / "result.json"
             try:
                 res = json.loads(_read_text_nofollow(res_p))
@@ -6930,7 +6934,11 @@ def _uncommitted_wt_runs_hint():
             if not (status == "PASS" or (status == "OPEN" and res.get("checks_rc") == 0)):
                 continue
             wt_name = res.get("worktree_name")
-            label = wt_name if isinstance(wt_name, str) and wt_name else run_d.name
+            label = (
+                wt_name
+                if isinstance(wt_name, str) and wt_name and run_d == latest_slot_run
+                else run_d.name
+            )
             if label not in seen:
                 seen.add(label)
                 labels.append(label)
@@ -7029,20 +7037,21 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
     wt_root = worktrees_root()
     slot_dir = wt_root / wt_name
     wt = slot_dir / MAIN_ROOT.name
-    slot_ok = bool(WORKTREE_NAME_RE.fullmatch(wt_name))
-    if slot_ok:
+
+    def _check_slot_valid():
+        if not WORKTREE_NAME_RE.fullmatch(wt_name):
+            return False
         for path, stop in ((wt_root, state_home()), (slot_dir, wt_root), (wt, slot_dir)):
             if _check_no_symlink_components(path, stop_at=stop) is not None:
-                slot_ok = False
-                break
-    if slot_ok and ((wt / ".git").is_symlink() or not wt.is_dir()):
-        slot_ok = False
-    if slot_ok:
+                return False
+        if (wt / ".git").is_symlink() or not wt.is_dir():
+            return False
         try:
-            slot_ok = (Path(wt_str).resolve() == wt.resolve()) and is_linked_worktree(wt)
+            return (Path(wt_str).resolve() == wt.resolve()) and is_linked_worktree(wt)
         except (OSError, RuntimeError):
-            slot_ok = False
-    if not slot_ok:
+            return False
+
+    if not _check_slot_valid():
         die(EXIT_SAFETY, f"SAFETY: управляемый worktree {wt_name!r} ({wt}) отсутствует или повреждён; патч запуска сохранён: {patch_path}")
 
     dirty_main = git("status", "--porcelain").strip()
@@ -7075,6 +7084,18 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
                 locks.append((fd, lp, True))
 
     try:
+        try:
+            fresh_result = json.loads(_read_text_nofollow(res_path))
+        except (OSError, ValueError):
+            die(EXIT_SAFETY, f"SAFETY: не удалось перечитать result.json ({out_dir.name}) после захвата замков; патч запуска сохранён: {patch_path}")
+        if not isinstance(fresh_result, dict) or fresh_result.get("run_dir") != str(out_dir):
+            die(EXIT_SAFETY, f"SAFETY: result.json ({out_dir.name}) не принадлежит этому каталогу запуска")
+        if fresh_result.get("commit"):
+            die(EXIT_OPEN, f"запуск {out_dir.name} уже закоммичен: {fresh_result['commit']}")
+        result = fresh_result
+        if not _check_slot_valid():
+            die(EXIT_SAFETY, f"SAFETY: управляемый worktree {wt_name!r} ({wt}) отсутствует или повреждён; патч запуска сохранён: {patch_path}")
+
         h_main = git("rev-parse", "HEAD").strip()
         head_tree = git("rev-parse", "HEAD^{tree}").strip()
         if not tree_exists(base_tree) or not tree_exists(run_tree):
@@ -7107,6 +7128,7 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
             die(EXIT_SAFETY, f"SAFETY: дерево worktree {wt_name!r} изменилось после ревью ({out_dir.name}); патч запуска: {patch_path}")
 
         ran_checks_commit = False
+        ran_check_cmd = wt_check_cmd
         need_checks = not (
             target_tree == result.get("checks_tree")
             and result.get("checks_rc") == 0
@@ -7121,30 +7143,32 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
             try:
                 wt_c = str(wt)
                 try:
-                    subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", wt_tree], check=True)
-                    subprocess.run(["git", "-C", wt_c, "update-index", "-q", "--refresh"], check=False)
-                    subprocess.run(["git", "-C", wt_c, "read-tree", "-u", "-m", wt_tree, target_tree], check=True)
-                    subprocess.run(["git", "-C", wt_c, "update-ref", "--no-deref", "HEAD", h_main], check=True)
-                    subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", h_main], check=True)
-                except subprocess.CalledProcessError as e:
-                    die(EXIT_INFRA, f"не удалось подготовить worktree {wt_name!r} к checks-commit ({e}); "
-                                    f"основной репозиторий чист на {h_main[:9]}")
-                with in_worktree(wt, discover_mcp=False):
-                    if snapshot_tree() != target_tree:
-                        die(EXIT_SAFETY, f"SAFETY: дерево worktree {wt_name!r} после перехода не совпало с target_tree ({out_dir.name})")
                     try:
-                        rc, tail = checks(out_dir, "checks-commit")
-                    except Stop as e:
-                        code = EXIT_SAFETY if e.code == EXIT_SAFETY else EXIT_INFRA
-                        die(code, f"{e.reason}; основной репозиторий чист на {h_main[:9]}. "
-                                  f"Повторите: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}")
-                    except (Interrupted, KeyboardInterrupt) as e:
-                        die(EXIT_INFRA, f"прервано во время checks-commit ({e or 'SIGINT'}); основной репозиторий чист на {h_main[:9]}. "
-                                        f"Повторите: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}")
-                    after_checks_tree = snapshot_tree()
-                    if after_checks_tree != target_tree:
-                        stray = changed_files(target_tree, after_checks_tree)
-                        die(EXIT_SAFETY, f"SAFETY: проверки checks-commit изменили дерево в {wt_name!r}: {', '.join(stray[:10])}")
+                        subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", wt_tree], check=True)
+                        subprocess.run(["git", "-C", wt_c, "update-index", "-q", "--refresh"], check=False)
+                        subprocess.run(["git", "-C", wt_c, "read-tree", "-u", "-m", wt_tree, target_tree], check=True)
+                        subprocess.run(["git", "-C", wt_c, "update-ref", "--no-deref", "HEAD", h_main], check=True)
+                        subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", h_main], check=True)
+                    except subprocess.CalledProcessError as e:
+                        die(EXIT_INFRA, f"не удалось подготовить worktree {wt_name!r} к checks-commit ({e}); "
+                                        f"основной репозиторий чист на {h_main[:9]}")
+                    with in_worktree(wt, discover_mcp=False):
+                        ran_check_cmd = CHECK_CMD
+                        if snapshot_tree() != target_tree:
+                            die(EXIT_SAFETY, f"SAFETY: дерево worktree {wt_name!r} после перехода не совпало с target_tree ({out_dir.name})")
+                        try:
+                            rc, tail = checks(out_dir, "checks-commit")
+                        except Stop as e:
+                            code = EXIT_SAFETY if e.code == EXIT_SAFETY else EXIT_INFRA
+                            die(code, f"{e.reason}; основной репозиторий чист на {h_main[:9]}. "
+                                      f"Повторите: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}")
+                        after_checks_tree = snapshot_tree()
+                        if after_checks_tree != target_tree:
+                            stray = changed_files(target_tree, after_checks_tree)
+                            die(EXIT_SAFETY, f"SAFETY: проверки checks-commit изменили дерево в {wt_name!r}: {', '.join(stray[:10])}")
+                except (Interrupted, KeyboardInterrupt) as e:
+                    die(EXIT_INFRA, f"прервано во время checks-commit ({e or 'SIGINT'}); основной репозиторий чист на {h_main[:9]}. "
+                                    f"Повторите: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}")
                 if rc != 0:
                     res_args = result.get("args") if isinstance(result.get("args"), dict) else {}
                     extra_flags = []
@@ -7200,7 +7224,7 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
             result["accepted_open"] = {"reason": args.reason, "open_findings": result["open_findings"]}
         if ran_checks_commit:
             result["checks_rc"] = 0
-            result["check_cmd"] = wt_check_cmd
+            result["check_cmd"] = ran_check_cmd
             result["checks_tree"] = target_tree
             result["checks_log"] = "checks-commit.log"
             result["checks_reused_from"] = None
@@ -7244,7 +7268,7 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
                             cache_status = "пропущен (нет лога проверок)"
                     else:
                         cache_status = "пропущен (нет метаданных проверок)"
-                except (Stop, OSError):
+                except (Stop, OSError, ValueError):
                     cache_status = "пропущен (ошибка записи)"
                 finally:
                     if runs_lock_fd is not None:

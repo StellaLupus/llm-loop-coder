@@ -10741,3 +10741,43 @@ def test_cross_worktree_commit_safety_guards(dl, repo, monkeypatch, capsys):
     assert e.value.code == dl.EXIT_SAFETY
     assert str(run2 / "diff-0.patch") in capsys.readouterr().err
 
+
+def test_uncommitted_wt_runs_hint_non_latest_uses_run_dir_name(dl, repo):
+    slot = dl.RUNS / "wt" / "pkt-1"
+    r1 = slot / "20261226-100000-pkt-1"
+    r2 = slot / "20261226-100500-pkt-1"
+    r1.mkdir(parents=True)
+    r2.mkdir(parents=True)
+    (r1 / "result.json").write_text(json.dumps({
+        "run_dir": str(r1.resolve()), "status": "PASS", "checks_rc": 0,
+        "commit": None, "review_only": False, "worktree_name": "pkt-1",
+    }))
+    # Когда r1 — последний запуск слота с result.json, подсказка использует короткое имя pkt-1
+    assert "llm-loop commit pkt-1 " in dl._uncommitted_wt_runs_hint()
+
+    # После более позднего запуска r2 (INFRA) короткое имя pkt-1 указывает уже на r2,
+    # поэтому подсказка для r1 должна содержать точное имя каталога r1.name
+    (r2 / "result.json").write_text(json.dumps({
+        "run_dir": str(r2.resolve()), "status": "INFRA", "checks_rc": 1,
+        "commit": None, "review_only": False, "worktree_name": "pkt-1",
+    }))
+    hint = dl._uncommitted_wt_runs_hint()
+    assert r1.name in hint
+    assert "llm-loop commit pkt-1 " not in hint
+
+
+def test_cross_worktree_commit_non_utf8_checks_log_best_effort(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p1.txt").write_text("1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="t1")) == dl.EXIT_PASS
+    run1 = sorted(d for d in (dl.RUNS / "wt" / "pkt-1").iterdir() if d.is_dir())[-1]
+    res1 = json.loads((run1 / "result.json").read_text())
+    (run1 / res1["checks_log"]).write_bytes(b"\xff\xfe\x00not-utf8\n")
+
+    capsys.readouterr()
+    assert dl.commit(commit_args(run="pkt-1", message="c1 non-utf8 log")) == 0
+    out = capsys.readouterr().out
+    assert "кэш гейта: пропущен" in out
+    assert (repo / "p1.txt").read_text() == "1\n"
+    assert json.loads((run1 / "result.json").read_text())["commit"] is not None
+
+

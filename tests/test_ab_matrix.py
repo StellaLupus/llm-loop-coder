@@ -662,3 +662,54 @@ def test_ab_matrix_resolve_task_parallel_wave_symlinks_and_ambiguity(tmp_path, m
     with pytest.raises(RuntimeError, match="неоднозначн"):
         ab.resolve_task({"id": "t-dup", "repo_path": fx["repo"], "run": fx["r2_pass"].name, "phases": ["impl"]})
 
+
+def test_run_review_cell_includes_review_rules(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    make_git_repo(repo)
+    (repo / "REVIEW.md").write_text("# Правила ревью\nПроверяй инвариант XYZ.\n")
+    subprocess.run(["git", "add", "REVIEW.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add REVIEW.md"], cwd=repo, check=True)
+    parent = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    (repo / "a.txt").write_text("v2\n")
+    diff0 = tmp_path / "run1" / "diff-0.patch"
+    diff0.parent.mkdir(parents=True)
+    diff0.write_text(subprocess.check_output(["git", "diff"], cwd=repo, text=True))
+    subprocess.run(["git", "checkout", "--", "a.txt"], cwd=repo, check=True)
+
+    wt = tmp_path / "wt-rev"
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(wt), parent], cwd=repo, check=True)
+    captured = {}
+
+    def fake_run_readonly(dl_arg, spec, prompt, wt_arg, raw_path, timeout_s, tag, nudge_review=False):
+        captured["prompt"] = prompt
+        return "COVERAGE: full\nNONBLOCKING: none\nVERDICT: APPROVE\n", {
+            "wall_s": 1.0, "tokens": ab.zero_tokens(), "cost_usd": 0.0,
+        }
+
+    monkeypatch.setattr(ab, "run_readonly_model", fake_run_readonly)
+    dl = ab.load_dl()
+    task = {
+        "id": "t1", "repo_path": repo, "parent": parent, "stack": "Test",
+        "run_dir": diff0.parent, "diff0_path": diff0, "task_text": "Обнови a.txt",
+        "orig": {"args": {"scope": ["a.txt"]}, "out_of_scope": []},
+    }
+    cand = {"id": "c1", "model": "agy:gemini-helium-high"}
+    suite = {"review": {"timeout_s": 60}}
+    meta = ab.run_review_cell(dl, task, cand, suite, wt, tmp_path / "cell")
+    assert meta["status"] == "OK"
+    assert "Проверяй инвариант XYZ." in captured["prompt"]
+
+
+def test_ab_replay_resolve_journal_run_rejects_relative_symlink_in_cwd(tmp_path, monkeypatch):
+    ar = load_tool_mod("tools/ab_replay.py", "ab_replay_sym_mod")
+    real_dir = tmp_path / "real-run"
+    real_dir.mkdir()
+    (real_dir / "result.json").write_text(json.dumps({"status": "PASS"}))
+    link_dir = tmp_path / "link-parent"
+    link_dir.symlink_to(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit, match="симлинк"):
+        ar.resolve_journal_run(tmp_path / "journal", "link-parent/real-run")
+
+

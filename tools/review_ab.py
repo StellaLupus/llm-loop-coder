@@ -290,7 +290,7 @@ def load_items(dl, repo, names):
         if res_file.is_symlink() or not res_file.is_file():
             sys.exit(f"{name}: нет result.json в {run_dir}")
         r = json.loads(res_file.read_text())
-        if r.get("review_only") or not r.get("commit"):
+        if not isinstance(r, dict) or r.get("review_only") or not r.get("commit"):
             sys.exit(f"{name}: нужен PASS-пункт с коммитом (не гейт)")
         for f in ("task.md", "diff-0.patch", "review-1.md"):
             if not (run_dir / f).exists():
@@ -299,7 +299,7 @@ def load_items(dl, repo, names):
         commit_parent = sh("git", "rev-parse", f"{commit}^", cwd=repo).stdout.strip()
         orig_head = r.get("head")
         if (isinstance(orig_head, str) and orig_head
-                and sh("git", "rev-parse", "--verify", orig_head, cwd=repo, check=False).returncode == 0):
+                and sh("git", "rev-parse", "--verify", f"{orig_head}^{{commit}}", cwd=repo, check=False).returncode == 0):
             parent = orig_head
         else:
             parent = commit_parent
