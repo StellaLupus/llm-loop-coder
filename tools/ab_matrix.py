@@ -387,33 +387,53 @@ def resolve_task(task, verify_diff0=False):
     if not (repo / ".git").exists():
         raise RuntimeError(f"{task['id']}: репозиторий не найден: {repo}")
     jdir = journal_of(repo)
-    run_dir = jdir / task["run"]
+    dl = load_dl()
+    try:
+        run_dir = dl.resolve_run_dir(task["run"], base=jdir)
+    except SystemExit as e:
+        raise RuntimeError(f"{task['id']}: неоднозначное имя запуска {task['run']!r} ({e})") from None
     res_file = run_dir / "result.json"
-    if not res_file.exists():
+    if res_file.is_symlink() or not res_file.is_file():
         raise RuntimeError(f"{task['id']}: запуск не найден: {res_file}")
     orig = json.loads(res_file.read_text())
-    cur_name, last = task["run"], orig
+    if not isinstance(orig, dict):
+        raise RuntimeError(f"{task['id']}: некорректный result.json: {res_file}")
+    cur_name, last = run_dir.name, orig
     if not last.get("commit"):
-        all_res = {}
-        for f in jdir.glob("*/result.json"):
+        all_runs = []
+        for d in dl.iter_run_dirs(base=jdir, require_result=True):
+            rp = d / "result.json"
+            if d.is_symlink() or rp.is_symlink() or not rp.is_file():
+                continue
             try:
-                all_res[f.parent.name] = json.loads(f.read_text())
-            except ValueError:
+                data = json.loads(rp.read_text())
+                if isinstance(data, dict):
+                    all_runs.append((d.name, d, data))
+            except (OSError, ValueError):
                 pass
-        visited = {cur_name}
+        visited = {run_dir.resolve()}
+        cur_parent = run_dir.parent.resolve()
         while not last.get("commit"):
-            nxt = [(n, x) for n, x in sorted(all_res.items())
-                   if x.get("continued_from") == cur_name and n not in visited]
+            nxt = [
+                (n, d, x) for n, d, x in all_runs
+                if isinstance(x, dict)
+                and x.get("continued_from") == cur_name
+                and d.parent.resolve() == cur_parent
+                and d.resolve() not in visited
+            ]
             if not nxt:
                 raise RuntimeError(f"{task['id']}: у запуска {task['run']} нет коммита в цепочке")
-            cur_name, last = nxt[-1]
-            visited.add(cur_name)
+            cur_name, cur_dir, last = nxt[-1]
+            visited.add(cur_dir.resolve())
     commit = last["commit"]
     p_chk = sh("git", "rev-parse", "--verify", f"{commit}^", cwd=repo, check=False)
     if p_chk.returncode != 0:
         raise RuntimeError(f"{task['id']}: родитель коммита {commit[:8]} не найден в git")
-    parent = orig.get("head") or p_chk.stdout.strip()
-    if sh("git", "rev-parse", "--verify", parent, cwd=repo, check=False).returncode != 0:
+    orig_head = orig.get("head")
+    if (isinstance(orig_head, str) and orig_head
+            and sh("git", "rev-parse", "--verify", f"{orig_head}^{{commit}}", cwd=repo, check=False).returncode == 0):
+        parent = orig_head
+    else:
         parent = p_chk.stdout.strip()
     task_file = run_dir / "task.md"
     if not task_file.exists():
@@ -893,6 +913,22 @@ def run_impl_cell(task, cand, suite, wt, repo_cfg, cell_dir, out_dir):
     return meta
 
 
+def read_base_review_rules(repo, base, max_chars=8192):
+    """Читает REVIEW.md из базового коммита/дерева репозитория без опоры на глобальный dl.ROOT."""
+    try:
+        res = sh("git", "cat-file", "blob", f"{base}:REVIEW.md", cwd=repo, check=False)
+    except UnicodeDecodeError:
+        return ""
+    if res.returncode != 0:
+        return ""
+    text = res.stdout.strip()
+    if not text:
+        return ""
+    if len(text) > max_chars:
+        text = text[:max_chars].rstrip() + "\n… (REVIEW.md обрезан)"
+    return f"\nПравила ревью репозитория (REVIEW.md из базового дерева — следуй им строго):\n{text}\n"
+
+
 def run_review_cell(dl, task, cand, suite, wt, cell_dir):
     """Один прогон ревьюера на точном дереве parent + diff-0.patch без шага исправления."""
     cell_dir.mkdir(parents=True, exist_ok=True)
@@ -914,9 +950,11 @@ def run_review_cell(dl, task, cand, suite, wt, cell_dir):
     oargs = task["orig"].get("args") or {}
     dl.RUN["out_of_scope"] = task["orig"].get("out_of_scope") or []
     scope = dl.outside_note(type("A", (), {"scope": oargs.get("scope") or []})()) + dl.TASK_SCOPE
+    review_rules = read_base_review_rules(wt, task["parent"])
     prompt = dl.REVIEW_PROMPT.format(
         task=task["task_text"], report=report_text, diff=str(diff_copy),
-        scope=scope, stat=stat, review_skill=dl.REVIEW_SKILL, respond_skill=dl.RESPOND_SKILL,
+        scope=scope, stat=stat, review_rules=review_rules,
+        review_skill=dl.REVIEW_SKILL, respond_skill=dl.RESPOND_SKILL,
     )
     (cell_dir / "prompt.md").write_text(prompt)
     timeout_s = int(suite["review"].get("timeout_s", 2400))

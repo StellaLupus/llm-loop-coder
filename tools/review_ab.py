@@ -196,15 +196,21 @@ def replay_item(dl, i, item, args, wt, out):
     reset_to(wt, item["parent"])
     applied = sh("git", "apply", "--whitespace=nowarn", str(diff_file), cwd=wt, check=False)
     if applied.returncode != 0:
-        log(f"[{i}] diff не применился к родителю ({applied.stderr[:120]}), беру коммит пункта")
+        log(f"[{i}] diff не применился к базе ({applied.stderr[:120]}), беру коммит пункта")
         reset_to(wt, item["commit"])
-        stat = sh("git", "diff", "--stat=120", item["parent"], item["commit"], cwd=wt).stdout
+        stat = sh(
+            "git", "diff", "--stat=120",
+            item.get("commit_parent") or f"{item['commit']}^", item["commit"],
+            cwd=wt,
+        ).stdout
     else:
         stat = sh("git", "diff", "--stat=120", cwd=wt).stdout
     oargs = r.get("args") or {}
     dl.RUN["out_of_scope"] = r.get("out_of_scope") or []
     scope = dl.outside_note(type("A", (), {"scope": oargs.get("scope") or []})()) + dl.TASK_SCOPE
+    review_rules = dl.base_review_rules(item["parent"]) if hasattr(dl, "base_review_rules") else ""
     prompt = dl.REVIEW_PROMPT.format(task=task, report=report, diff=str(diff_file), scope=scope, stat=stat,
+                                     review_rules=review_rules,
                                      review_skill=dl.REVIEW_SKILL, respond_skill=dl.RESPOND_SKILL)
     (out / f"prompt-{i:02d}.md").write_text(prompt)
     log(f"[{i}] {item['title']}: diff {len(diff) // 1024} КБ, коммит {item['commit'][:8]}")
@@ -272,6 +278,39 @@ def report(rows, args, out):
     (out / "report.md").write_text("\n".join(L) + "\n")
 
 
+def load_items(dl, repo, names):
+    items = []
+    for raw in names:
+        name = raw.strip()
+        try:
+            run_dir = dl.resolve_run_dir(name, base=dl.RUNS)
+        except SystemExit as e:
+            sys.exit(f"{name}: не удалось разрешить запуск ({e})")
+        res_file = run_dir / "result.json"
+        if res_file.is_symlink() or not res_file.is_file():
+            sys.exit(f"{name}: нет result.json в {run_dir}")
+        r = json.loads(res_file.read_text())
+        if not isinstance(r, dict) or r.get("review_only") or not r.get("commit"):
+            sys.exit(f"{name}: нужен PASS-пункт с коммитом (не гейт)")
+        for f in ("task.md", "diff-0.patch", "review-1.md"):
+            if not (run_dir / f).exists():
+                sys.exit(f"{name}: нет {f}")
+        commit = r["commit"]
+        commit_parent = sh("git", "rev-parse", f"{commit}^", cwd=repo).stdout.strip()
+        orig_head = r.get("head")
+        if (isinstance(orig_head, str) and orig_head
+                and sh("git", "rev-parse", "--verify", f"{orig_head}^{{commit}}", cwd=repo, check=False).returncode == 0):
+            parent = orig_head
+        else:
+            parent = commit_parent
+        items.append({
+            "commit": commit, "parent": parent, "commit_parent": commit_parent,
+            "run_dir": run_dir, "orig": r,
+            "title": sh("git", "log", "-1", "--format=%s", commit, cwd=repo).stdout.strip()[:90],
+        })
+    return items
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=".", help="основной репозиторий проекта")
@@ -290,19 +329,7 @@ def main():
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
     dl = load_dl(repo)
-    items = []
-    for name in args.runs.split(","):
-        run_dir = dl.RUNS / name.strip()
-        r = json.loads((run_dir / "result.json").read_text())
-        if r.get("review_only") or not r.get("commit"):
-            sys.exit(f"{name}: нужен PASS-пункт с коммитом (не гейт)")
-        for f in ("task.md", "diff-0.patch", "review-1.md"):
-            if not (run_dir / f).exists():
-                sys.exit(f"{name}: нет {f}")
-        commit = r["commit"]
-        items.append({"commit": commit, "parent": sh("git", "rev-parse", f"{commit}^", cwd=repo).stdout.strip(),
-                      "run_dir": run_dir, "orig": r,
-                      "title": sh("git", "log", "-1", "--format=%s", commit, cwd=repo).stdout.strip()[:90]})
+    items = load_items(dl, repo, args.runs.split(","))
     if args.list:
         for i, it in enumerate(items, 1):
             print(i, it["run_dir"].name, it["orig"]["status"], "R%s" % it["orig"].get("rounds"),

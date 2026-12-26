@@ -390,3 +390,326 @@ phases = ["impl"]
     assert summ["phases"]["impl"]["candidates"]["m1"]["ok"] == 1
     assert summ["phases"]["impl"]["candidates"]["m1"]["failed"] == 1
     assert summ["phases"]["impl"]["judge_calls"] == 0
+
+
+def load_tool_mod(rel_path, mod_name):
+    loader = importlib.machinery.SourceFileLoader(mod_name, str(ROOT / rel_path))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def make_parallel_wave_fixture(tmp_path):
+    """Создаёт репозиторий с параллельной волной H0 -> C1 (pkt-1) -> C2 (pkt-2) и журналом RUNS/wt/*/*."""
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("base\n")
+    (repo / "f1.txt").write_text("orig1\n")
+    (repo / "f2.txt").write_text("orig2\n")
+    (repo / "tasks.md").write_text("- [ ] 1\n- [ ] 2\n")
+    subprocess.run(["git", "add", "a.txt", "f1.txt", "f2.txt", "tasks.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "H0 base"], cwd=repo, check=True)
+    h0 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    t_h0 = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True).strip()
+
+    # Подготовим diff-0 и tree для pkt-2 на базе H0 (до посадки C1, чтобы diff-0 конфликтовал с C1 по tasks.md)
+    (repo / "f2.txt").write_text("from pkt-2 final\n")
+    (repo / "tasks.md").write_text("- [ ] 1\n- [x] 2\n")
+    subprocess.run(["git", "add", "f2.txt", "tasks.md"], cwd=repo, check=True)
+    diff0_pkt2 = subprocess.check_output(["git", "diff", "--cached"], cwd=repo, text=True)
+    t_pkt2 = subprocess.check_output(["git", "write-tree"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "reset", "-q", "--hard", h0], cwd=repo, check=True)
+    subprocess.run(["git", "clean", "-qfd"], cwd=repo, check=True)
+
+    # Коммит C1 (pkt-1 поверх H0)
+    (repo / "f1.txt").write_text("from pkt-1\n")
+    (repo / "tasks.md").write_text("- [x] 1\n- [ ] 2\n")
+    subprocess.run(["git", "add", "f1.txt", "tasks.md"], cwd=repo, check=True)
+    diff0_pkt1 = subprocess.check_output(["git", "diff", "--cached"], cwd=repo, text=True)
+    subprocess.run(["git", "commit", "-qm", "C1 pkt-1"], cwd=repo, check=True)
+    c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    t_c1 = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=repo, text=True).strip()
+
+    # Коммит C2 (линейная посадка pkt-2 поверх C1: H0 -> C1 -> C2)
+    (repo / "f2.txt").write_text("from pkt-2 final\n")
+    (repo / "tasks.md").write_text("- [x] 1\n- [x] 2\n")
+    subprocess.run(["git", "add", "f2.txt", "tasks.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "C2 pkt-2"], cwd=repo, check=True)
+    c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    jdir = tmp_path / "journal"
+    # RUNS/wt/pkt-1/20261226-120000-pkt-1
+    r1 = jdir / "wt" / "pkt-1" / "20261226-120000-pkt-1"
+    r1.mkdir(parents=True)
+    (r1 / "task.md").write_text("Implement pkt-1\n")
+    (r1 / "impl.md").write_text("Done pkt-1\n")
+    (r1 / "diff-0.patch").write_text(diff0_pkt1)
+    (r1 / "review-1.md").write_text("COVERAGE: full\nNONBLOCKING: none\nVERDICT: APPROVE\n")
+    (r1 / "result.json").write_text(json.dumps({
+        "status": "PASS", "head": h0, "commit": c1, "base_tree": t_h0, "tree": t_c1,
+        "rounds": 0, "check_fixes": 0, "diff_bytes": len(diff0_pkt1),
+        "timings": {"impl": 10.0, "checks": 2.0, "review": 5.0},
+        "verdicts": [{"step": "review-1", "verdict": "APPROVE", "coverage": "full"}],
+        "args": {"scope": ["f1.txt", "tasks.md"], "unlock": []},
+    }))
+
+    # RUNS/wt/pkt-2/20261226-120100-pkt-2 (OPEN) -> 20261226-120500-pkt-2 (--continue -> PASS, commit=C2)
+    r2_open = jdir / "wt" / "pkt-2" / "20261226-120100-pkt-2"
+    r2_open.mkdir(parents=True)
+    (r2_open / "task.md").write_text("Implement pkt-2\n")
+    (r2_open / "impl.md").write_text("First try pkt-2\n")
+    (r2_open / "diff-0.patch").write_text(diff0_pkt2)
+    (r2_open / "review-1.md").write_text("**F1 (major)** fix\nCOVERAGE: full\nVERDICT: CHANGES_REQUESTED\n")
+    (r2_open / "result.json").write_text(json.dumps({
+        "status": "OPEN", "head": h0, "commit": None,
+        "rounds": 1, "check_fixes": 0, "diff_bytes": len(diff0_pkt2),
+        "timings": {"impl": 20.0, "checks": 3.0, "review": 6.0},
+        "verdicts": [{"step": "review-1", "verdict": "CHANGES_REQUESTED", "coverage": "full"}],
+        "args": {"scope": ["f2.txt", "tasks.md"], "unlock": []},
+    }))
+
+    r2_pass = jdir / "wt" / "pkt-2" / "20261226-120500-pkt-2"
+    r2_pass.mkdir(parents=True)
+    (r2_pass / "task.md").write_text("Implement pkt-2\n")
+    (r2_pass / "impl.md").write_text("Continued pkt-2\n")
+    (r2_pass / "diff-0.patch").write_text(diff0_pkt2)
+    (r2_pass / "review-1.md").write_text("COVERAGE: full\nNONBLOCKING: none\nVERDICT: APPROVE\n")
+    (r2_pass / "result.json").write_text(json.dumps({
+        "status": "PASS", "continued_from": r2_open.name,
+        "head": h0, "commit": c2, "base_tree": t_h0, "tree": t_pkt2,
+        "rounds": 0, "check_fixes": 0, "diff_bytes": len(diff0_pkt2),
+        "timings": {"impl": 15.0, "checks": 2.0, "review": 4.0},
+        "verdicts": [{"step": "review-1", "verdict": "APPROVE", "coverage": "full"}],
+        "args": {"scope": ["f2.txt", "tasks.md"], "unlock": []},
+    }))
+
+    return {
+        "repo": repo, "jdir": jdir,
+        "h0": h0, "c1": c1, "c2": c2, "t_h0": t_h0, "t_c1": t_c1, "t_pkt2": t_pkt2,
+        "r1": r1, "r2_open": r2_open, "r2_pass": r2_pass,
+    }
+
+
+def test_ab_replay_parallel_wave_items_runs_and_orig_patch(tmp_path, monkeypatch):
+    fx = make_parallel_wave_fixture(tmp_path)
+    ar = load_tool_mod("tools/ab_replay.py", "ab_replay_test_mod")
+
+    # load_items по диапазону H0..C2 находит оба запуска в RUNS/wt/*/* и раскручивает цепочку --continue
+    items = ar.load_items(fx["repo"], fx["jdir"], fx["h0"], fx["c2"])
+    assert len(items) == 2
+    it1, it2 = items
+    assert it1["commit"] == fx["c1"] and it1["parent"] == fx["h0"]
+    assert it2["commit"] == fx["c2"]
+    assert it2["parent"] == fx["h0"]
+    assert it2["commit_parent"] == fx["c1"]
+    assert it2["run_dir"] == fx["r2_open"]
+    assert it2["orig"]["status"] == "OPEN"
+    assert it2["last"]["status"] == "PASS" and it2["last"]["commit"] == fx["c2"]
+
+    # load_runs по полному имени первого запуска (OPEN -> --continue -> C2) и по короткому имени слота pkt-2
+    by_full = ar.load_runs(fx["repo"], fx["jdir"], [fx["r2_open"].name])
+    assert len(by_full) == 1
+    assert by_full[0]["commit"] == fx["c2"] and by_full[0]["parent"] == fx["h0"]
+    assert by_full[0]["commit_parent"] == fx["c1"] and by_full[0]["last"]["commit"] == fx["c2"]
+
+    by_slot = ar.load_runs(fx["repo"], fx["jdir"], ["pkt-2"])
+    assert len(by_slot) == 1
+    assert by_slot[0]["commit"] == fx["c2"] and by_slot[0]["parent"] == fx["h0"]
+    assert by_slot[0]["commit_parent"] == fx["c1"] and by_slot[0]["run_dir"] == fx["r2_pass"]
+
+    # replay_item с --no-judge: база переигровки H0 (f1.txt нет), orig_patch содержит только pkt-2 без C1
+    wt = tmp_path / "wt-replay"
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(wt), fx["h0"]], cwd=fx["repo"], check=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    seen_files = tmp_path / "seen.json"
+    stub = fake_bin / "llm-loop"
+    stub.write_text(f"""#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+Path({str(seen_files)!r}).write_text(json.dumps({{"f1": Path("f1.txt").read_text(), "tasks": Path("tasks.md").read_text()}}))
+Path("f2.txt").write_text("candidate impl\\n")
+rdir = Path(os.environ["LLM_LOOP_HOME"]) / "cand-run"
+rdir.mkdir(parents=True, exist_ok=True)
+(rdir / "result.json").write_text(json.dumps({{
+    "status": "PASS", "rounds": 0, "check_fixes": 0, "diff_bytes": 10,
+    "timings": {{"impl": 1.0, "checks": 1.0}}, "verdicts": [{{"verdict": "APPROVE", "coverage": "full"}}],
+    "reason": "ok",
+}}))
+print(f"artifacts: {{rdir}}")
+""")
+    stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+    out = tmp_path / "out-replay"
+    out.mkdir()
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}", "LLM_LOOP_HOME": str(tmp_path / "ab-home")}
+    args = SimpleNamespace(no_judge=True)
+
+    ar.replay_item(1, it2, args, wt, env, out)
+    seen = json.loads(seen_files.read_text())
+    assert seen["f1"] == "orig1\n" and seen["tasks"] == "- [ ] 1\n- [ ] 2\n"
+    orig_patch_tree = (out / "orig-01.patch").read_text()
+    assert "f2.txt" in orig_patch_tree and "from pkt-2 final" in orig_patch_tree
+    assert "f1.txt" not in orig_patch_tree
+
+    # Fallback без base_tree/tree: строит orig_patch по C2^..C2, также без примеси C1
+    it2_legacy = {**it2, "last": {k: v for k, v in it2["last"].items() if k not in ("base_tree", "tree")}}
+    ar.replay_item(2, it2_legacy, args, wt, env, out)
+    orig_patch_fb = (out / "orig-02.patch").read_text()
+    assert "f2.txt" in orig_patch_fb and "from pkt-2 final" in orig_patch_fb
+    assert "f1.txt" not in orig_patch_fb
+
+    # Симлинки игнорируются, неоднозначное имя -> SystemExit
+    sym_slot = fx["jdir"] / "wt" / "sym-slot"
+    sym_slot.symlink_to(fx["jdir"] / "wt" / "pkt-1")
+    with pytest.raises(SystemExit):
+        ar.resolve_journal_run(fx["jdir"], "sym-slot")
+    dup = fx["jdir"] / "wt" / "pkt-1" / fx["r2_pass"].name
+    dup.mkdir()
+    (dup / "result.json").write_text((fx["r2_pass"] / "result.json").read_text())
+    with pytest.raises(SystemExit, match="неоднозначн"):
+        ar.resolve_journal_run(fx["jdir"], fx["r2_pass"].name)
+
+
+def test_ab_review_parallel_wave_resolve_base_and_fallback_stat(tmp_path, monkeypatch):
+    fx = make_parallel_wave_fixture(tmp_path)
+    rab = load_tool_mod("tools/review_ab.py", "review_ab_test_mod")
+    monkeypatch.chdir(Path.cwd())
+    dl = rab.load_dl(fx["repo"])
+    monkeypatch.setattr(dl, "RUNS", fx["jdir"])
+
+    # Разрешение полного имени в RUNS/wt/pkt-2/ и короткого имени слота pkt-2
+    items = rab.load_items(dl, fx["repo"], [fx["r2_pass"].name, "pkt-2"])
+    assert len(items) == 2
+    for it in items:
+        assert it["run_dir"] == fx["r2_pass"].resolve()
+        assert it["parent"] == fx["h0"]
+        assert it["commit_parent"] == fx["c1"]
+        assert it["commit"] == fx["c2"]
+
+    wt = tmp_path / "wt-review"
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(wt), fx["h0"]], cwd=fx["repo"], check=True)
+    out = tmp_path / "out-review"
+    out.mkdir()
+    captured = []
+
+    def fake_run_opencode(dl_arg, prompt, wt_arg, model, out_arg, tag, timeout):
+        captured.append({
+            "prompt": prompt,
+            "f1": (wt_arg / "f1.txt").read_text(),
+            "f2": (wt_arg / "f2.txt").read_text(),
+        })
+        return "COVERAGE: full\nNONBLOCKING: none\nVERDICT: APPROVE\n", {"wall_s": 1, "cost_usd": 0, "tokens": {}}
+
+    monkeypatch.setattr(rab, "run_opencode_review", fake_run_opencode)
+    args = SimpleNamespace(model="p/m", timeout=60, no_judge=True, judge_model="p/j", judge_timeout=60)
+
+    # Штатный путь: diff-0.patch применяется к H0 чисто (f1.txt ещё в состоянии H0, f2.txt изменён)
+    rab.replay_item(dl, 1, items[0], args, wt, out)
+    assert captured[-1]["f1"] == "orig1\n" and captured[-1]["f2"] == "from pkt-2 final\n"
+    assert "f2.txt" in captured[-1]["prompt"] and "f1.txt" not in captured[-1]["prompt"]
+
+    # Fallback-путь: если diff-0.patch не применился, stat берётся строго по C2^..C2 без f1.txt
+    (fx["r2_pass"] / "diff-0.patch").write_text("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-MISSING\n+x\n")
+    rab.replay_item(dl, 2, items[0], args, wt, out)
+    assert "f2.txt" in captured[-1]["prompt"] and "f1.txt" not in captured[-1]["prompt"]
+
+    # Неоднозначное имя и симлинк result.json -> SystemExit
+    dup = fx["jdir"] / "wt" / "pkt-1" / fx["r2_pass"].name
+    dup.mkdir()
+    (dup / "result.json").write_text((fx["r2_pass"] / "result.json").read_text())
+    with pytest.raises(SystemExit):
+        rab.load_items(dl, fx["repo"], [fx["r2_pass"].name])
+
+    sym_dir = fx["jdir"] / "sym-res"
+    sym_dir.mkdir()
+    (sym_dir / "result.json").symlink_to(fx["r1"] / "result.json")
+    with pytest.raises(SystemExit):
+        rab.load_items(dl, fx["repo"], ["sym-res"])
+
+
+def test_ab_matrix_resolve_task_parallel_wave_symlinks_and_ambiguity(tmp_path, monkeypatch):
+    fx = make_parallel_wave_fixture(tmp_path)
+    monkeypatch.setattr(ab, "journal_of", lambda r: fx["jdir"])
+
+    # Полное имя первого OPEN-запуска в RUNS/wt/pkt-2/: находит цепочку --continue до C2, база H0, verify_diff0=True
+    t_open = {"id": "t-open", "repo_path": fx["repo"], "run": fx["r2_open"].name, "phases": ["impl", "review"]}
+    res_open = ab.resolve_task(t_open, verify_diff0=True)
+    assert res_open["run_dir"] == fx["r2_open"].resolve()
+    assert res_open["commit"] == fx["c2"]
+    assert res_open["parent"] == fx["h0"]
+    assert res_open["diff0_ok"] is True
+
+    # Короткое имя слота pkt-2: разрешается в последний запуск RUNS/wt/pkt-2/20261226-120500-pkt-2
+    t_slot = {"id": "t-slot", "repo_path": fx["repo"], "run": "pkt-2", "phases": ["impl", "review"]}
+    res_slot = ab.resolve_task(t_slot, verify_diff0=True)
+    assert res_slot["run_dir"] == fx["r2_pass"].resolve()
+    assert res_slot["commit"] == fx["c2"]
+    assert res_slot["parent"] == fx["h0"]
+    assert res_slot["diff0_ok"] is True
+
+    # Симлинк в RUNS/wt игнорируется
+    (fx["jdir"] / "wt" / "sym-slot").symlink_to(fx["jdir"] / "wt" / "pkt-1")
+    with pytest.raises(RuntimeError, match="запуск не найден"):
+        ab.resolve_task({"id": "t-sym", "repo_path": fx["repo"], "run": "sym-slot", "phases": ["impl"]})
+
+    # Неоднозначное имя запуска -> RuntimeError
+    dup = fx["jdir"] / "wt" / "pkt-1" / fx["r2_pass"].name
+    dup.mkdir()
+    (dup / "result.json").write_text((fx["r2_pass"] / "result.json").read_text())
+    with pytest.raises(RuntimeError, match="неоднозначн"):
+        ab.resolve_task({"id": "t-dup", "repo_path": fx["repo"], "run": fx["r2_pass"].name, "phases": ["impl"]})
+
+
+def test_run_review_cell_includes_review_rules(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    make_git_repo(repo)
+    (repo / "REVIEW.md").write_text("# Правила ревью\nПроверяй инвариант XYZ.\n")
+    subprocess.run(["git", "add", "REVIEW.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "add REVIEW.md"], cwd=repo, check=True)
+    parent = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    (repo / "a.txt").write_text("v2\n")
+    diff0 = tmp_path / "run1" / "diff-0.patch"
+    diff0.parent.mkdir(parents=True)
+    diff0.write_text(subprocess.check_output(["git", "diff"], cwd=repo, text=True))
+    subprocess.run(["git", "checkout", "--", "a.txt"], cwd=repo, check=True)
+
+    wt = tmp_path / "wt-rev"
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(wt), parent], cwd=repo, check=True)
+    captured = {}
+
+    def fake_run_readonly(dl_arg, spec, prompt, wt_arg, raw_path, timeout_s, tag, nudge_review=False):
+        captured["prompt"] = prompt
+        return "COVERAGE: full\nNONBLOCKING: none\nVERDICT: APPROVE\n", {
+            "wall_s": 1.0, "tokens": ab.zero_tokens(), "cost_usd": 0.0,
+        }
+
+    monkeypatch.setattr(ab, "run_readonly_model", fake_run_readonly)
+    dl = ab.load_dl()
+    task = {
+        "id": "t1", "repo_path": repo, "parent": parent, "stack": "Test",
+        "run_dir": diff0.parent, "diff0_path": diff0, "task_text": "Обнови a.txt",
+        "orig": {"args": {"scope": ["a.txt"]}, "out_of_scope": []},
+    }
+    cand = {"id": "c1", "model": "agy:gemini-helium-high"}
+    suite = {"review": {"timeout_s": 60}}
+    meta = ab.run_review_cell(dl, task, cand, suite, wt, tmp_path / "cell")
+    assert meta["status"] == "OK"
+    assert "Проверяй инвариант XYZ." in captured["prompt"]
+
+
+def test_ab_replay_resolve_journal_run_rejects_relative_symlink_in_cwd(tmp_path, monkeypatch):
+    ar = load_tool_mod("tools/ab_replay.py", "ab_replay_sym_mod")
+    real_dir = tmp_path / "real-run"
+    real_dir.mkdir()
+    (real_dir / "result.json").write_text(json.dumps({"status": "PASS"}))
+    link_dir = tmp_path / "link-parent"
+    link_dir.symlink_to(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit, match="симлинк"):
+        ar.resolve_journal_run(tmp_path / "journal", "link-parent/real-run")
+
+

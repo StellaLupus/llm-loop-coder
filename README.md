@@ -47,7 +47,7 @@ flowchart LR
 
 ## Установка
 
-**Требования:** Python ≥ 3.11 (stdlib), `git`, хотя бы один клиент в `PATH` (`opencode`, `claude` или `agy`), для PR — `gh`.
+**Требования:** Python ≥ 3.11 (stdlib), `git` (для параллельных управляемых worktree `--worktree` требуется `git >= 2.40`), хотя бы один клиент в `PATH` (`opencode`, `claude` или `agy`), для PR — `gh`.
 
 ```sh
 git clone git@github.com:StellaLupus/llm-loop-coder.git ~/work_home/llm-loop-coder
@@ -92,10 +92,12 @@ llm-loop commit -m "Сообщение"        # закоммитить, есл�
 |---|---|
 | `llm-loop init` | Создать `.llm-loop.toml` (угадывает `check_cmd`) и добавить `.llm-loop/` в `.gitignore` |
 | `llm-loop run -f task.md` | Запустить полный цикл реализации, проверок и ревью |
-| `llm-loop run --continue <id>` | Продолжить остановленный запуск (`INFRA`, `OPEN`, `SAFETY` после решения); принимает `--note`, `--scope`, `--unlock` |
+| `llm-loop run --worktree <name> -f task.md` | Запустить задачу параллельно в изолированном управляемом `git worktree` (требует `git >= 2.40`) |
+| `llm-loop run --continue <id\|name>` | Продолжить остановленный запуск (`INFRA`, `OPEN`, `SAFETY`, `SIGKILL`) по ID или короткому имени слота (автопереключается в его worktree); принимает `--note`, `--scope`, `--unlock` |
 | `llm-loop run --review-only --base <ref>` | Гейт ветки: ревью + проверки, без правок и коммита |
 | `llm-loop run --review-only --base <ref> --after <id>` | Повторный гейт: только новые изменения и проверка прошлых находок (`--note` фиксирует решения) |
-| `llm-loop commit -m "..."` | Закоммитить файлы `PASS`-запуска (для `OPEN` — `--accept-open --reason "..."`) |
+| `llm-loop commit [id\|name] -m "..."` | Закоммитить файлы `PASS`-запуска (в т.ч. по короткому имени слота; для `OPEN` — `--accept-open --reason "..."`) |
+| `llm-loop worktree [list\|rm <name\|id>]` | Показать управляемые worktree с живым статусом и удалить неактивный слот |
 | `llm-loop epic "задание"` | Интерактивная сессия оркестратора (`epic_transport` или `--transport`) |
 | `llm-loop stats` · `spent` · `leftovers` | Время по шагам и причины остановок · расходы в `$`/токенах · отложенные находки (`--since ISO`) |
 

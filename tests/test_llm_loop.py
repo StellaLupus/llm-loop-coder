@@ -8033,3 +8033,2751 @@ def test_compute_read_coverage_merges_agy_recovery_logs(dl, repo, tmp_path, monk
     assert dl.RUN["review_sides"][0]["read_coverage"]["ratio"] == 1.0
     assert dl.RUN["verdicts"][0]["read_coverage"]["ratio"] == 1.0
     assert not any("предупреждение:" in m for m in logged)
+
+
+# ---------- параллельные worktree: поджурнал RUNS/wt, RW-замки, serialize_checks ----------
+
+def test_run_lock_parallel_linked_worktrees_and_main_conflict(dl, repo, tmp_path, monkeypatch, capsys):
+    wt1 = tmp_path / "wt-par-1"
+    wt2 = tmp_path / "wt-par-2"
+    dl.git("worktree", "add", "--detach", str(wt1), "HEAD")
+    dl.git("worktree", "add", "--detach", str(wt2), "HEAD")
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+
+    # 1. Активный MAIN_ROOT блокирует linked worktree и НЕ создаёт RUNS/wt
+    main_locks, err = dl._acquire_run_locks()
+    assert err is None and len(main_locks) == 2
+    main_run_dir = dl.RUNS / "20260101-000001"
+    dl._write_run_locks(main_locks, main_run_dir)
+    try:
+        monkeypatch.setattr(dl, "ROOT", wt1)
+        rc = dl.run(ns(task="blocked by main", rounds=1))
+        err_out = capsys.readouterr().err
+        assert rc == dl.EXIT_SAFETY
+        assert f"PID {os.getpid()}" in err_out
+        assert str(main_run_dir) in err_out
+        assert "--worktree" in err_out and "LLM_LOOP_HOME" in err_out
+        assert not (dl.RUNS / "wt").exists()
+    finally:
+        monkeypatch.setattr(dl, "ROOT", repo)
+        dl._release_run_locks(main_locks)
+
+    # 2. Два разных linked worktree работают параллельно на общем RUNS (LOCK_SH на RUNS/llm-loop.lock)
+    runs_lock_before = (dl.RUNS / "llm-loop.lock").read_text()
+    monkeypatch.setattr(dl, "ROOT", wt1)
+    wt1_lock_path = dl._worktree_lock_path()
+    assert wt1_lock_path.parent.name == "llm-loop-locks"
+    locks1, err1 = dl._acquire_run_locks()
+    assert err1 is None and len(locks1) == 2
+    assert locks1[0][2] is True and locks1[1][2] is False
+    wt1_run_dir = dl.RUNS / "wt" / dl.worktree_slug(wt1) / "20260101-000002-wt1"
+    dl._write_run_locks(locks1, wt1_run_dir)
+    # linked worktree (LOCK_SH, O_RDONLY) не перезаписывает RUNS/llm-loop.lock
+    assert (dl.RUNS / "llm-loop.lock").read_text() == runs_lock_before
+    try:
+        # Повторный запуск в том же wt1 блокируется без создания RUNS/wt
+        locks1_dup, err1_dup = dl._acquire_run_locks()
+        assert locks1_dup is None and err1_dup is not None
+        assert f"PID {os.getpid()}" in err1_dup and str(wt1_run_dir) in err1_dup
+        assert "--worktree" in err1_dup and "LLM_LOOP_HOME" in err1_dup
+        assert not (dl.RUNS / "wt").exists()
+
+        # Второй linked worktree wt2 успешно берёт LOCK_SH на RUNS/llm-loop.lock + свой <slug>.lock
+        monkeypatch.setattr(dl, "ROOT", wt2)
+        wt2_lock_path = dl._worktree_lock_path()
+        assert wt2_lock_path != wt1_lock_path and wt2_lock_path.parent == wt1_lock_path.parent
+        locks2, err2 = dl._acquire_run_locks()
+        assert err2 is None and len(locks2) == 2
+        try:
+            # MAIN_ROOT блокируется активными слотами и опрашивает *.lock для диагностики PID/run_dir
+            monkeypatch.setattr(dl, "ROOT", repo)
+            locks_main_busy, err_main_busy = dl._acquire_run_locks()
+            assert locks_main_busy is None and err_main_busy is not None
+            assert f"PID {os.getpid()}" in err_main_busy
+            assert str(wt1_run_dir) in err_main_busy
+            assert "--worktree" in err_main_busy and "LLM_LOOP_HOME" in err_main_busy
+        finally:
+            dl._release_run_locks(locks2)
+    finally:
+        monkeypatch.setattr(dl, "ROOT", repo)
+        dl._release_run_locks(locks1)
+
+
+def test_run_lock_and_atomic_write_json_reject_symlinks(dl, repo, tmp_path, monkeypatch, capsys):
+    victim = tmp_path / "victim.json"
+    victim.write_text("KEEP_ME\n")
+
+    # _open_flock отклоняет симлинк с Stop(EXIT_SAFETY) без перезаписи цели, _read_lock_meta не идёт по симлинку
+    link_lock = tmp_path / "bad.lock"
+    link_lock.symlink_to(victim)
+    with pytest.raises(dl.Stop) as exc_lock:
+        dl._open_flock(link_lock, shared=False, blocking=False)
+    assert exc_lock.value.code == dl.EXIT_SAFETY
+    assert victim.read_text() == "KEEP_ME\n"
+    assert dl._read_lock_meta(link_lock) == {}
+
+    # RUNS/llm-loop.lock как симлинк на wt_lock не должен пропускаться дедупликацией
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    wt_lock = dl._worktree_lock_path()
+    wt_lock.parent.mkdir(parents=True, exist_ok=True)
+    wt_lock.touch()
+    runs_lock = dl.RUNS / "llm-loop.lock"
+    runs_lock.unlink(missing_ok=True)
+    runs_lock.symlink_to(wt_lock)
+    try:
+        locks_sym, err_sym = dl._acquire_run_locks()
+        assert locks_sym is None and err_sym is not None and "SAFETY:" in err_sym
+    finally:
+        runs_lock.unlink(missing_ok=True)
+
+    # atomic_write_json пишет корректно и отклоняет симлинк без перезаписи цели
+    normal_json = tmp_path / "ok.json"
+    dl.atomic_write_json(normal_json, {"a": 1})
+    assert json.loads(normal_json.read_text()) == {"a": 1}
+
+    link_json = tmp_path / "link.json"
+    link_json.symlink_to(victim)
+    with pytest.raises(dl.Stop) as exc_json:
+        dl.atomic_write_json(link_json, {"a": 2})
+    assert exc_json.value.code == dl.EXIT_SAFETY
+    assert victim.read_text() == "KEEP_ME\n"
+
+    # finish() при симлинке на result.json или ledger.jsonl возвращает EXIT_SAFETY (3) без traceback
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_res_sym = dl.RUNS / "sym-res"
+    out_res_sym.mkdir(parents=True, exist_ok=True)
+    (out_res_sym / "result.json").symlink_to(victim)
+    assert dl.finish(out_res_sym, "t", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+    assert "SAFETY:" in capsys.readouterr().err
+    assert victim.read_text() == "KEEP_ME\n"
+
+    out_led_sym = dl.RUNS / "sym-led"
+    out_led_sym.mkdir(parents=True, exist_ok=True)
+    ledger_link = dl.RUNS / "ledger.jsonl"
+    ledger_link.unlink(missing_ok=True)
+    ledger_link.symlink_to(victim)
+    try:
+        assert dl.finish(out_led_sym, "t", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert victim.read_text() == "KEEP_ME\n"
+        assert json.loads((out_led_sym / "result.json").read_text())["status"] == "SAFETY"
+    finally:
+        ledger_link.unlink(missing_ok=True)
+
+    # run() и finish() в linked worktree отклоняют симлинк на RUNS/wt и RUNS/wt/<slug> с EXIT_SAFETY без мутации цели
+    wt_sym = tmp_path / "wt-sym-check"
+    dl.git("worktree", "add", "--detach", str(wt_sym), "HEAD")
+    wt_sym_slug = dl.worktree_slug(wt_sym)
+    outside_dir = tmp_path / "outside-wt"
+    outside_dir.mkdir()
+    monkeypatch.setattr(dl, "ROOT", wt_sym)
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    wt_root_link = dl.RUNS / "wt"
+    wt_root_link.symlink_to(outside_dir)
+    try:
+        assert dl.run(ns(task="wt symlink", rounds=1)) == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert list(outside_dir.iterdir()) == []
+        # Прямой вызов finish() при симлинке RUNS/wt не пишет result.json/summary.md и не удаляет state.json в цели
+        ext_run = outside_dir / wt_sym_slug / "20260101-000000-sym"
+        ext_run.mkdir(parents=True)
+        (ext_run / "state.json").write_text('{"keep": true}')
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        assert dl.finish(wt_root_link / wt_sym_slug / "20260101-000000-sym", "t", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert not (ext_run / "result.json").exists() and not (ext_run / "summary.md").exists()
+        assert (ext_run / "state.json").read_text() == '{"keep": true}'
+        shutil.rmtree(outside_dir / wt_sym_slug)
+    finally:
+        wt_root_link.unlink(missing_ok=True)
+
+    wt_root_link.mkdir(parents=True, exist_ok=True)
+    slot_link = wt_root_link / wt_sym_slug
+    slot_link.symlink_to(outside_dir)
+    try:
+        assert dl.run(ns(task="slot symlink", rounds=1)) == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert list(outside_dir.iterdir()) == []
+        # Прямой вызов finish() при симлинке RUNS/wt/<slug> не пишет result.json/summary.md и не удаляет state.json в цели
+        ext_slot_run = outside_dir / "20260101-000001-sym"
+        ext_slot_run.mkdir()
+        (ext_slot_run / "state.json").write_text('{"keep": true}')
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        assert dl.finish(slot_link / "20260101-000001-sym", "t", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert not (ext_slot_run / "result.json").exists() and not (ext_slot_run / "summary.md").exists()
+        assert (ext_slot_run / "state.json").read_text() == '{"keep": true}'
+    finally:
+        slot_link.unlink(missing_ok=True)
+        monkeypatch.setattr(dl, "ROOT", repo)
+
+    # checks_once отклоняет симлинк на <git-common-dir>/llm-loop-checks.lock с EXIT_SAFETY
+    checks_lock = dl.git_common_dir() / "llm-loop-checks.lock"
+    checks_lock.unlink(missing_ok=True)
+    checks_lock.symlink_to(victim)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "SERIALIZE_CHECKS", True)
+    out_dir = dl.RUNS / "sym-checks"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with pytest.raises(dl.Stop) as exc_chk:
+            dl.checks_once(out_dir, "checks-0")
+        assert exc_chk.value.code == dl.EXIT_SAFETY
+        assert victim.read_text() == "KEEP_ME\n"
+    finally:
+        checks_lock.unlink(missing_ok=True)
+
+
+def test_wt_ledger_run_path_latest_run_and_leftovers(dl, repo, tmp_path, monkeypatch, capsys):
+    # Создаём управляемый слот pkt-1 и запускаем в MAIN_ROOT + в pkt-1
+    managed_wt = dl.worktrees_root() / "pkt-1" / repo.name
+    managed_wt.parent.mkdir(parents=True, exist_ok=True)
+    dl.git("worktree", "add", "--detach", str(managed_wt), "HEAD")
+    assert dl.managed_worktree_name(managed_wt) == "pkt-1"
+    assert dl.worktree_slug(managed_wt) == "pkt-1"
+    assert dl.worktree_slug(repo) is None
+
+    # 1. Запуск в MAIN_ROOT
+    stub(dl, monkeypatch, edit_a(repo, "main-edit\n"), lambda tag: APPROVE)
+    assert dl.run(ns(task="main task", rounds=1)) == dl.EXIT_PASS
+    main_latest = dl.latest_run()
+    assert main_latest.parent == dl.RUNS
+
+    # 2. Запуск в управляемом worktree pkt-1
+    monkeypatch.setattr(dl, "ROOT", managed_wt)
+    # home() всегда печатает общий RUNS
+    capsys.readouterr()
+    dl.home(None)
+    assert capsys.readouterr().out.strip() == str(dl.RUNS)
+
+    review_with_leftover = (
+        "**F2 (nit) — a.txt: стиль**\nпоправить стиль\n\n"
+        "COVERAGE: full\nNONBLOCKING: F2\nVERDICT: APPROVE"
+    )
+    stub(dl, monkeypatch, edit_a(managed_wt, "wt-edit\n"), lambda tag: review_with_leftover)
+    assert dl.run(ns(task="wt task", rounds=1)) == dl.EXIT_PASS
+
+    wt_slot_dir = dl.RUNS / "wt" / "pkt-1"
+    assert (wt_slot_dir / "ledger.jsonl").is_file()
+    wt_runs = [d for d in wt_slot_dir.iterdir() if d.is_dir()]
+    assert len(wt_runs) == 1 and wt_runs[0].name.endswith("-pkt-1")
+
+    # latest_run() фильтрует по ROOT
+    assert dl.latest_run() == wt_runs[0]
+    monkeypatch.setattr(dl, "ROOT", repo)
+    assert dl.latest_run() == main_latest
+
+    # resolve_run_dir / run_path: точное имя, короткое имя слота без коллизии с ./pkt-1 в репо
+    (repo / "pkt-1").mkdir()
+    assert dl.run_path(wt_runs[0].name) == wt_runs[0].resolve()
+    assert dl.run_path("pkt-1") == wt_runs[0].resolve()
+
+    # Если локальная папка ./pkt-1 содержит result.json — приоритет у неё; state.json учитывается только при allow_state=True
+    (repo / "pkt-1" / "result.json").write_text(json.dumps({"status": "PASS"}))
+    assert dl.run_path("pkt-1") == (repo / "pkt-1").resolve()
+    (repo / "pkt-1" / "result.json").unlink()
+    (repo / "pkt-1" / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+    assert dl.resolve_run_dir("pkt-1", allow_state=False) == wt_runs[0].resolve()
+    assert dl.resolve_run_dir("pkt-1", allow_state=True) == (repo / "pkt-1").resolve()
+    (repo / "pkt-1" / "state.json").unlink()
+    assert dl.run_path("pkt-1") == wt_runs[0].resolve()
+
+    # Слот с одним state.json разрешается только при allow_state=True
+    state_only_run = dl.RUNS / "wt" / "pkt-state" / "20260203-000000-pkt-state"
+    state_only_run.mkdir(parents=True)
+    (state_only_run / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+    assert dl.resolve_run_dir("pkt-state", allow_state=False) == (repo / "pkt-state").resolve()
+    assert dl.resolve_run_dir("pkt-state", allow_state=True) == state_only_run.resolve()
+
+    # Неоднозначное имя в двух поджурналах -> EXIT_USAGE (64)
+    dup_name = "20260202-120000"
+    (dl.RUNS / dup_name).mkdir(parents=True)
+    (dl.RUNS / "wt" / "pkt-1" / dup_name).mkdir(parents=True)
+    with pytest.raises(SystemExit) as exc_amb:
+        dl.run_path(dup_name)
+    assert exc_amb.value.code == dl.EXIT_USAGE
+
+    # Симлинки в RUNS/wt игнорируются в iter_run_dirs и leftovers
+    outside = tmp_path / "outside-run"
+    outside.mkdir()
+    (outside / "result.json").write_text(json.dumps({
+        "task": "evil", "status": "PASS", "ts": "2099-01-01T00:00:00",
+        "leftover_findings": ["F9"], "responses": [], "commit": None,
+    }))
+    (dl.RUNS / "wt" / "evil-slot").symlink_to(outside.parent)
+    (wt_slot_dir / "20990101-000000-sym").symlink_to(outside)
+    all_dirs = dl.iter_run_dirs(require_result=True)
+    assert outside not in [d.resolve() for d in all_dirs]
+    # Симлинковый каталог слота RUNS/wt/evil-slot не разрешается по короткому имени слота
+    assert dl.resolve_run_dir("evil-slot") == (repo / "evil-slot").resolve()
+
+    # leftovers по короткому имени слота и без аргументов
+    dl.leftovers(types.SimpleNamespace(runs=["pkt-1"], since=None))
+    out_slot = capsys.readouterr().out
+    assert "поправить стиль" in out_slot
+    dl.leftovers(types.SimpleNamespace(runs=[], since=None))
+    out_all = capsys.readouterr().out
+    assert "поправить стиль" in out_all and "evil" not in out_all
+
+
+def test_wt_ledger_aggregates_in_spent_and_stats_ignoring_symlinks(dl, repo, tmp_path, capsys):
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    (dl.RUNS / "ledger.jsonl").write_text(json.dumps({
+        "ts": "2026-03-01T10:00:00", "task": "main", "status": "PASS", "reason": "ok",
+        "cost_usd": 0.2, "timings": {"total": 60.0, "checks": 10.0},
+    }) + "\n")
+    wt1 = dl.RUNS / "wt" / "pkt-1"
+    wt2 = dl.RUNS / "wt" / "pkt-2"
+    wt1.mkdir(parents=True)
+    wt2.mkdir(parents=True)
+    (wt1 / "ledger.jsonl").write_text(json.dumps({
+        "ts": "2026-03-01T09:00:00", "task": "wt1", "status": "PASS", "reason": "ok",
+        "cost_usd": 0.3, "timings": {"total": 120.0, "checks": 20.0},
+    }) + "\n")
+    (wt2 / "ledger.jsonl").write_text(json.dumps({
+        "ts": "2026-03-01T11:00:00", "task": "wt2", "status": "PASS", "reason": "ok",
+        "cost_usd": 0.5, "timings": {"total": 180.0, "checks": 30.0, "checks_wait": 12.0},
+    }) + "\n")
+
+    # Симлинк на чужой ledger.jsonl должен игнорироваться
+    evil_ledger = tmp_path / "evil.jsonl"
+    evil_ledger.write_text(json.dumps({
+        "ts": "2026-03-01T12:00:00", "task": "evil", "status": "SAFETY", "reason": "bad",
+        "cost_usd": 99.0,
+    }) + "\n")
+    wt_evil = dl.RUNS / "wt" / "evil"
+    wt_evil.mkdir(parents=True)
+    (wt_evil / "ledger.jsonl").symlink_to(evil_ledger)
+
+    rows = dl.ledger_rows()
+    assert [r["task"] for r in rows] == ["wt1", "main", "wt2"]
+
+    dl.spent(types.SimpleNamespace(since=None))
+    spent_out = capsys.readouterr().out
+    assert "запусков: 3" in spent_out and "$1.00" in spent_out
+
+    dl.stats(types.SimpleNamespace(since=None))
+    stats_out = capsys.readouterr().out
+    assert "запусков: 3 (PASS 3)" in stats_out
+    assert "ожидание очереди проверок" in stats_out
+    assert "evil" not in stats_out
+
+
+def test_serialize_checks_queues_and_records_wait_without_eating_timeout(dl, repo, tmp_path, monkeypatch):
+    # Проверка конфига и env LLM_LOOP_SERIALIZE_CHECKS
+    assert dl.DEFAULTS["serialize_checks"] is True
+    monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", "0")
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.SERIALIZE_CHECKS is False
+    monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", "1")
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.SERIALIZE_CHECKS is True
+
+    # 1. Свободный замок: checks_wait не записывается, метаданные владельца пишутся
+    out1 = dl.RUNS / "chk-1"
+    out1.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    rc, _ = dl.checks_once(out1, "checks-0")
+    assert rc == 0
+    assert "checks_wait" not in dl.RUN["timings"]
+    meta = json.loads((dl.git_common_dir() / "llm-loop-checks.lock").read_text())
+    assert meta["pid"] == os.getpid()
+    assert meta["run_dir"] == str(out1)
+    assert meta["tag"] == "checks-0"
+    assert meta["worktree"] == str(repo.resolve())
+
+    # 2. Занятый замок: ожидание не съедает CHECK_TIMEOUT и не искажает checks_load, checks_wait пишется
+    checks_lock = dl.git_common_dir() / "llm-loop-checks.lock"
+    holder = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, json, os, sys, time\n"
+            "p = sys.argv[1]\n"
+            "fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "os.ftruncate(fd, 0)\n"
+            "os.write(fd, json.dumps({'pid': os.getpid(), 'worktree': '/wt/a', 'run_dir': '/runs/a', 'tag': 'checks-0'}).encode())\n"
+            "print('HELD', flush=True)\n"
+            "time.sleep(0.5)\n"
+            "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "os.close(fd)\n"
+        ), str(checks_lock)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert holder.stdout.readline().strip() == "HELD"
+    try:
+        out2 = dl.RUNS / "chk-2"
+        out2.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        monkeypatch.setattr(dl, "CHECK_TIMEOUT", 0.4)
+        monkeypatch.setattr(dl, "CHECK_CMD", f"{dl.sys.executable} -c 'import time; time.sleep(0.15)'")
+        logged = []
+        monkeypatch.setattr(dl, "log", logged.append)
+        rc2, _ = dl.checks_once(out2, "checks-1")
+        assert rc2 == 0
+        assert any("ожидание очереди" in m and "tag=checks-0" in m and "/wt/a" in m and "/runs/a" in m for m in logged)
+        assert "checks_wait" in dl.RUN["timings"]
+        assert dl.RUN["timings"]["checks_wait"] >= 0.3
+        # Длительность самих проверок в checks_load не включает время ожидания замка (~0.5с)
+        assert dl.RUN["checks_load"][-1]["s"] < 0.4
+    finally:
+        holder.wait(timeout=5)
+
+    # 3. serialize_checks = False: проверки не ждут замок
+    holder2 = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "print('HELD2', flush=True)\n"
+            "time.sleep(2.0)\n"
+        ), str(checks_lock)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert holder2.stdout.readline().strip() == "HELD2"
+    try:
+        out3 = dl.RUNS / "chk-3"
+        out3.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        monkeypatch.setattr(dl, "SERIALIZE_CHECKS", False)
+        monkeypatch.setattr(dl, "CHECK_CMD", "true")
+        t0 = time.monotonic()
+        rc3, _ = dl.checks_once(out3, "checks-2")
+        elapsed = time.monotonic() - t0
+        assert rc3 == 0 and elapsed < 0.8
+        assert "checks_wait" not in dl.RUN["timings"]
+    finally:
+        holder2.kill()
+        holder2.wait(timeout=5)
+
+
+# ---------- 1.2: размещение worktree, protected_state, _read_agy_normalized_json, 3 транспорта, green_run_for ----------
+
+def test_validate_worktree_placement_rejects_disallowed_and_allows_normal_wt2(dl, repo, tmp_path_factory, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    ext_base = tmp_path_factory.mktemp("wt-ext")
+    # Сам MAIN_ROOT и обычный внешний/вложенный wt2 валидны
+    dl._validate_worktree_placement(repo)
+    wt_ext = ext_base / "wt2"
+    dl.git("worktree", "add", "-b", "wt-ok-ext", str(wt_ext))
+    dl._validate_worktree_placement(wt_ext)
+
+    wt_sub = repo / "wt2"
+    dl.git("worktree", "add", "-b", "wt-ok-sub", str(wt_sub))
+    dl._validate_worktree_placement(wt_sub)
+
+    # Недопустимые размещения: пересечение с RUNS (внутри и предок), предок MAIN_ROOT,
+    # вложенные в .claude/worktrees/*, .git/*, .llm-loop/*
+    bad_paths = [
+        dl.RUNS / "inside-runs",
+        dl.RUNS.parent,
+        repo.parent,
+        repo / ".claude" / "worktrees" / "agent-1",
+        repo / ".git" / "nested-wt",
+        repo / ".llm-loop" / "nested-wt",
+    ]
+    for bad in bad_paths:
+        bad.mkdir(parents=True, exist_ok=True)
+        with pytest.raises(SystemExit) as exc:
+            dl._validate_worktree_placement(bad)
+        assert exc.value.code == dl.EXIT_USAGE, bad
+
+    # Симлинк .git -> MAIN_ROOT/.git внутри запрещённого каталога не обходит код 64
+    sym_git_wt = repo / ".claude" / "worktrees" / "agent-symgit"
+    sym_git_wt.mkdir(parents=True, exist_ok=True)
+    (sym_git_wt / ".git").symlink_to(repo / ".git")
+    with pytest.raises(SystemExit) as exc_sym:
+        dl._validate_worktree_placement(sym_git_wt)
+    assert exc_sym.value.code == dl.EXIT_USAGE
+
+    # run() и commit() вызывают проверку на входе и возвращают код 64
+    claude_wt = repo / ".claude" / "worktrees" / "agent-run"
+    claude_wt.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dl, "ROOT", claude_wt)
+    with pytest.raises(SystemExit) as exc_run:
+        dl.run(ns(task="x"))
+    assert exc_run.value.code == dl.EXIT_USAGE
+    with pytest.raises(SystemExit) as exc_commit:
+        dl.commit(commit_args())
+    assert exc_commit.value.code == dl.EXIT_USAGE
+
+
+def test_protected_state_worktree_runs_committed_check_and_write_symlink_safety(dl, repo, tmp_path, monkeypatch):
+    # 1. Защита write() от симлинка в out_dir
+    out_dir = dl.RUNS / "20260301-100000"
+    out_dir.mkdir(parents=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("original")
+    (out_dir / "impl.md").symlink_to(victim)
+    with pytest.raises(dl.Stop) as exc:
+        dl.write(out_dir, "impl.md", "hijacked")
+    assert exc.value.code == dl.EXIT_SAFETY
+    assert victim.read_text() == "original"
+    # Обычная запись работает через атомарный replace
+    (out_dir / "impl.md").unlink()
+    assert dl.write(out_dir, "impl.md", "clean") == "clean"
+    assert (out_dir / "impl.md").read_text() == "clean"
+
+    # 2. В MAIN_ROOT protected_state хеширует committed-check.{json,log} и все RUNS/wt/*
+    (dl.RUNS / "committed-check.json").write_text('{"checks_rc": 0}')
+    (dl.RUNS / "committed-check.log").write_text("ok\n")
+    wt_slot_a = dl.RUNS / "wt" / "slot-a" / "20260301-100001-slot-a"
+    wt_slot_a.mkdir(parents=True)
+    (dl.RUNS / "wt" / "slot-a" / "ledger.jsonl").write_text('{"a": 1}\n')
+    (wt_slot_a / "result.json").write_text('{"status": "PASS"}')
+
+    st_main1 = dl.protected_state(skip=out_dir)
+    assert str(dl.RUNS / "committed-check.json") in st_main1
+    assert str(dl.RUNS / "committed-check.log") in st_main1
+    assert str(dl.RUNS / "wt" / "slot-a" / "ledger.jsonl") in st_main1
+    assert str(wt_slot_a / "result.json") in st_main1
+    (dl.RUNS / "committed-check.log").write_text("tampered\n")
+    st_main2 = dl.protected_state(skip=out_dir)
+    assert st_main2[str(dl.RUNS / "committed-check.log")] != st_main1[str(dl.RUNS / "committed-check.log")]
+
+    # 3. В linked worktree: свой RUNS/wt/<slug>, без чужих слотов, PROTECTED от обоих корней,
+    #    tracked_templates(.env.example) и ORCHESTRATOR_FILES на обоих корнях, ROOT/.git и <wt-git-dir>/*
+    (repo / ".env.example").write_text("KEY=\n")
+    sh(repo, "git", "add", ".env.example")
+    sh(repo, "git", "commit", "-qm", "track env example")
+    (repo / ".claude").mkdir(exist_ok=True)
+    (repo / ".claude" / "settings.json").write_text('{"x": 1}')
+    (repo / ".claude" / "scheduled_tasks.lock").write_text("lock-main")
+
+    wt = tmp_path / "wt-prot"
+    dl.git("worktree", "add", "-b", "wt-prot-branch", str(wt))
+    (wt / ".claude").mkdir(exist_ok=True)
+    (wt / ".claude" / "scheduled_tasks.lock").write_text("lock-wt")
+    wt_git_dir = dl._worktree_git_dir(wt)
+    assert wt_git_dir is not None and wt_git_dir.is_dir()
+    (wt_git_dir / "config.worktree").write_text("[core]\n\tbare = false\n")
+
+    monkeypatch.setattr(dl, "ROOT", wt)
+    slug = dl.worktree_slug(wt)
+    assert slug is not None
+    own_run = dl.RUNS / "wt" / slug / "20260301-110000-own"
+    own_run.mkdir(parents=True)
+    (own_run / "state.json").write_text('{"status": "RUNNING"}')
+    own_prev = dl.RUNS / "wt" / slug / "20260301-105000-prev"
+    own_prev.mkdir(parents=True)
+    (own_prev / "result.json").write_text('{"status": "PASS"}')
+
+    st_wt1 = dl.protected_state(skip=own_run)
+    # Активный own_run пропущен, а прошлый свой запуск и committed-check хешируются
+    assert str(own_run / "state.json") not in st_wt1
+    assert str(own_prev / "result.json") in st_wt1
+    assert str(dl.RUNS / "committed-check.json") in st_wt1
+    # Чужой слот slot-a НЕ хешируется в linked worktree
+    assert str(wt_slot_a / "result.json") not in st_wt1
+    assert str(dl.RUNS / "wt" / "slot-a" / "ledger.jsonl") not in st_wt1
+    # Относительные PROTECTED MAIN_ROOT хешируются, а tracked .env.example и scheduled_tasks.lock — нет
+    assert str(repo / ".claude" / "settings.json") in st_wt1
+    assert str(repo / ".env.example") not in st_wt1
+    assert str(repo / ".claude" / "scheduled_tasks.lock") not in st_wt1
+    assert ".claude/scheduled_tasks.lock" not in st_wt1
+    # ROOT/.git и <wt-git-dir>/{config.worktree,commondir,gitdir} хешируются
+    assert ".git" in st_wt1
+    assert str(wt_git_dir / "config.worktree") in st_wt1
+    assert str(wt_git_dir / "commondir") in st_wt1
+    assert str(wt_git_dir / "gitdir") in st_wt1
+
+    # Мутация чужого слота и отслеживаемого MAIN_ROOT/.env.example не меняет protected_state
+    (wt_slot_a / "result.json").write_text('{"status": "OPEN"}')
+    (repo / ".env.example").write_text("KEY=changed\n")
+    (repo / ".claude" / "scheduled_tasks.lock").write_text("lock-main-2")
+    assert dl.protected_state(skip=own_run) == st_wt1
+
+    # Мутация config.worktree меняет protected_state
+    (wt_git_dir / "config.worktree").write_text("[core]\n\tbare = true\n")
+    assert dl.protected_state(skip=own_run) != st_wt1
+
+    # Нечитаемые RUNS/wt и slot (chmod 000 / 0400) в MAIN_ROOT и linked worktree -> Stop(EXIT_SAFETY), не OSError/INFRA
+    if os.geteuid() != 0:
+        wt_runs = dl.RUNS / "wt"
+        slot_a = wt_runs / "slot-a"
+        own_slot = wt_runs / slug
+        for cur_root, target, mode in (
+            (repo, wt_runs, 0o000),
+            (repo, wt_runs, 0o400),
+            (repo, slot_a, 0o000),
+            (repo, slot_a, 0o400),
+            (wt, wt_runs, 0o000),
+            (wt, own_slot, 0o400),
+        ):
+            monkeypatch.setattr(dl, "ROOT", cur_root)
+            target.chmod(mode)
+            try:
+                with pytest.raises(dl.Stop) as exc_perm:
+                    dl.protected_state()
+                assert exc_perm.value.code == dl.EXIT_SAFETY, (cur_root, target, oct(mode))
+            finally:
+                target.chmod(0o755)
+
+    # Симлинки RUNS/wt и RUNS/wt/<slug> в linked worktree -> Stop(EXIT_SAFETY)
+    monkeypatch.setattr(dl, "ROOT", wt)
+    slot_dir = dl.RUNS / "wt" / slug
+    shutil.rmtree(slot_dir)
+    slot_dir.symlink_to(tmp_path)
+    with pytest.raises(dl.Stop) as exc_slot_sym:
+        dl.protected_state()
+    assert exc_slot_sym.value.code == dl.EXIT_SAFETY
+    slot_dir.unlink()
+    shutil.rmtree(dl.RUNS / "wt")
+    (dl.RUNS / "wt").symlink_to(tmp_path)
+    with pytest.raises(dl.Stop) as exc_wt_sym:
+        dl.protected_state()
+    assert exc_wt_sym.value.code == dl.EXIT_SAFETY
+
+
+def test_read_agy_normalized_json_retries_transient_and_fails_closed(dl, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    cfg_dir = home / ".gemini" / "config"
+    cfg_dir.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    cfg = cfg_dir / "config.json"
+    cfg.write_text('{"plugins": ["a"], "userSettings": {"contrast": "high"}}')
+
+    sleeps = []
+    monkeypatch.setattr(dl.time, "sleep", sleeps.append)
+
+    # Кратковременный полузаписанный JSON на попытке 1, затем валидный на попытке 2
+    calls = {"n": 0}
+    orig_read = dl._read_bytes_limited
+
+    def flaky_read(p, limit=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return b'{"plugins": ["a"'
+        return orig_read(p, limit=limit)
+
+    monkeypatch.setattr(dl, "_read_bytes_limited", flaky_read)
+    d_retry = dl.file_digest(cfg)
+    assert calls["n"] == 2 and len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(0.025)
+
+    # Сравним с чистым чтением
+    monkeypatch.setattr(dl, "_read_bytes_limited", orig_read)
+    assert d_retry == dl.file_digest(cfg)
+
+    # Устойчивый OSError -> Stop(EXIT_SAFETY) в file_digest и _JSON_SKIP в _read_json_snapshot_entry
+    sleeps.clear()
+
+    def always_oserror(p, limit=None):
+        raise PermissionError("busy")
+
+    monkeypatch.setattr(dl, "_read_bytes_limited", always_oserror)
+    with pytest.raises(dl.Stop) as exc:
+        dl.file_digest(cfg)
+    assert exc.value.code == dl.EXIT_SAFETY
+    assert len(sleeps) == 2  # 3 попытки = 2 паузы между ними
+    assert dl._read_json_snapshot_entry(str(cfg)) is dl._JSON_SKIP
+
+    # Устойчиво битый JSON -> сырой sha256 в file_digest и _JSON_INVALID в _read_json_snapshot_entry
+    monkeypatch.setattr(dl, "_read_bytes_limited", orig_read)
+    cfg.write_text("{broken")
+    assert dl.file_digest(cfg) == dl.hashlib.sha256(b"{broken").hexdigest()
+    assert dl._read_json_snapshot_entry(str(cfg)) is dl._JSON_INVALID
+
+    # Превышение limit пробрасывает Stop(EXIT_SAFETY) сразу без retry (len(sleeps) == 0)
+    sleeps.clear()
+    cfg.write_text('{"plugins": ["very-long-payload"]}')
+    with pytest.raises(dl.Stop) as exc_lim:
+        dl.file_digest(cfg, limit=5)
+    assert exc_lim.value.code == dl.EXIT_SAFETY
+    assert len(sleeps) == 0
+
+
+def test_three_transports_worktree_denies_external_directory_and_main_root_mcp(dl, repo, tmp_path_factory, monkeypatch):
+    ext_base = tmp_path_factory.mktemp("wt-transports")
+    # Создаём два внешних linked worktree (wt1, wt2) и один вложенный в repo (nested_wt)
+    wt1 = ext_base / "wt-one"
+    wt2 = ext_base / "wt-two"
+    nested_wt = repo / "nested-wt"
+    dl.git("worktree", "add", "-b", "br-one", str(wt1))
+    dl.git("worktree", "add", "-b", "br-two", str(wt2))
+    dl.git("worktree", "add", "-b", "br-nested", str(nested_wt))
+
+    # 1. Запрет git worktree во всех 3 транспортах
+    assert re.search(dl.AGY_EXEC_DENY_RE, "git worktree add ../x")
+    assert re.search(dl.AGY_EXEC_DENY_RE, "git -C repo worktree list")
+    assert not re.search(dl.AGY_EXEC_DENY_RE, "git diff worktree.py")
+
+    out_dir = dl.RUNS / "wt" / "wt-one" / "20260301-120000-wt-one"
+    out_dir.mkdir(parents=True)
+
+    # В MAIN_ROOT: nested_wt — вложенный в ROOT, wt1 и wt2 — внешние
+    main_cfg = dl.executor_config([".claude", "/abs/file.key"], out_dir=out_dir)["permission"]
+    assert main_cfg["bash"]["git worktree*"] == "deny"
+    assert "/abs/file.key" not in main_cfg["edit"]
+    edit_keys = list(main_cfg["edit"])
+    assert edit_keys[-2:] == [".git/**", ".llm-loop/**"]
+    assert main_cfg["edit"][".git"] == "deny"
+    assert main_cfg["edit"]["nested-wt"] == "deny"
+    assert main_cfg["edit"]["nested-wt/**"] == "deny"
+    ext_dir = main_cfg["external_directory"]
+    assert ext_dir[f"{dl.RUNS}/**"] == "deny"
+    assert ext_dir[f"{wt1.resolve()}/**"] == "deny"
+    assert ext_dir[f"{wt2.resolve()}/**"] == "deny"
+    assert ext_dir[f"{out_dir}/**"] == "allow"
+    assert list(ext_dir).index(f"{out_dir}/**") > list(ext_dir).index(f"{dl.RUNS}/**")
+
+    # Несуществующий абсолютный путь в protected закрывает и сам путь, и <p>/** в external_directory
+    missing_abs = ext_base / "missing.env"
+    cfg_missing = dl.executor_config([".claude", str(missing_abs)], out_dir=out_dir)["permission"]["external_directory"]
+    assert cfg_missing[str(missing_abs)] == "deny"
+    assert cfg_missing[f"{missing_abs}/**"] == "deny"
+
+    # Ветка вложенного в MAIN_ROOT linked worktree (ROOT = repo / "nested-wt"):
+    # не блокирует весь MAIN_ROOT, но закрывает MAIN_ROOT/.git, MAIN_ROOT/.llm-loop и относительные PROTECTED MAIN_ROOT
+    (repo / ".env.example").write_text("A=\n")
+    sh(repo, "git", "add", ".env.example")
+    sh(repo, "git", "commit", "-qm", "track env example in main")
+    monkeypatch.setattr(dl, "ROOT", nested_wt)
+    nested_ext = dict(dl._external_locked_paths())
+    assert repo not in nested_ext
+    assert nested_ext[repo / ".git"] is True
+    assert nested_ext[repo / ".llm-loop"] is True
+    assert nested_ext[repo / ".claude"] is True
+    assert (repo / ".env.example") not in nested_ext
+    assert nested_ext[wt1.resolve()] is True
+    nested_cfg_ext = dl.executor_config(dl.PROTECTED, out_dir=out_dir)["permission"]["external_directory"]
+    assert f"{repo}/**" not in nested_cfg_ext
+    assert nested_cfg_ext[f"{repo / '.git'}/**"] == "deny"
+    assert nested_cfg_ext[f"{repo / '.claude'}/**"] == "deny"
+
+    # 2. В linked worktree wt1: MAIN_ROOT, wt-git-dir, wt2, RUNS — внешние; .git — файл
+    monkeypatch.setattr(dl, "ROOT", wt1)
+    wt1_git_dir = dl._worktree_git_dir(wt1)
+    assert wt1_git_dir is not None
+
+    ext_file = ext_base / "secret.key"
+    ext_file.write_text("k")
+    ext_locked = dict(dl._external_locked_paths([*dl.PROTECTED, str(ext_file)]))
+    assert ext_locked[dl.RUNS] is True
+    assert ext_locked[wt1_git_dir] is True
+    assert ext_locked[repo] is True
+    assert ext_locked[wt2.resolve()] is True
+    assert ext_locked[ext_file] is False
+
+    locked = dict(dl.locked_write_paths())
+    assert locked[wt1 / ".git"] is False
+    assert locked[dl.RUNS] is True
+    assert locked[wt1_git_dir] is True
+    assert locked[repo] is True
+    assert locked[wt2.resolve()] is True
+
+    wt_cfg = dl.executor_config([*dl.PROTECTED, str(ext_file)], out_dir=out_dir)["permission"]
+    assert wt_cfg["external_directory"][str(ext_file)] == "deny"
+    assert wt_cfg["external_directory"][f"{repo}/**"] == "deny"
+    assert wt_cfg["external_directory"][f"{wt1_git_dir}/**"] == "deny"
+    assert wt_cfg["external_directory"][f"{out_dir}/**"] == "allow"
+
+    agy_s = dl.executor_agy_settings(out_dir)
+    assert "command(git worktree)" in agy_s["permissions"]["deny"]
+    assert f"write_file({wt1 / '.git'})" in agy_s["permissions"]["deny"]
+    assert f"write_file({wt1_git_dir})" in agy_s["permissions"]["deny"]
+    assert f"write_file({repo})" in agy_s["permissions"]["deny"]
+
+    _, claude_disallowed = dl.executor_claude_tools(out_dir)
+    assert "Bash(git worktree:*)" in claude_disallowed
+    assert "Edit(.git)" in claude_disallowed and "Write(.git)" in claude_disallowed
+    assert f"Write(//{str(wt1_git_dir).lstrip('/')}/**)" in claude_disallowed
+
+    # 3. pipeline() передаёт out_dir=out_dir в executor_config()
+    seen_cfg = {}
+
+    def fake_opencode(prompt, od, tag, model, session=None, title=None):
+        seen_cfg["out_dir"] = od
+        seen_cfg["ext"] = dl.EXECUTOR_CONFIG["permission"]["external_directory"]
+        (wt1 / "a.txt").write_text("changed\n")
+        return "ses-wt", "готово"
+
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, od, tag: APPROVE)
+    assert dl.run(ns(task="check out_dir allow", rounds=0)) == dl.EXIT_PASS
+    assert seen_cfg["ext"][f"{seen_cfg['out_dir']}/**"] == "allow"
+
+    # 4. Учёт и приоритет проектных MCP MAIN_ROOT на всех 3 транспортах
+    home = ext_base / "home-mcp"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+    # opencode: mcp_server_names читает MAIN_ROOT и ROOT
+    (repo / "opencode.json").write_text(json.dumps({"mcp": {"main-srv": {"type": "local"}}}))
+    (wt1 / "opencode.json").write_text(json.dumps({"mcp": {"wt-srv": {"type": "local"}}}))
+    assert dl.mcp_server_names() == {"main-srv", "wt-srv"}
+
+    # agy: agy_mcp_deny читает MAIN_ROOT/.agents и ROOT/.agents
+    (repo / ".agents" / "plugins" / "p1").mkdir(parents=True)
+    (repo / ".agents" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"main-agy": {}}}))
+    (repo / ".agents" / "plugins" / "p1" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"plg-srv": {}}}))
+    (wt1 / ".agents").mkdir(exist_ok=True)
+    (wt1 / ".agents" / "mcp_config.json").write_text(json.dumps({"mcpServers": {"wt-agy": {}}}))
+    agy_deny = dl.agy_mcp_deny({"wt-agy"})
+    assert "mcp(main-agy/*)" in agy_deny
+    assert "mcp(plg-srv/*)" in agy_deny and "mcp(p1_plg-srv/*)" in agy_deny
+    assert "mcp(wt-agy/*)" not in agy_deny
+
+    # claude: приоритет top < projects[MAIN_ROOT] < MAIN_ROOT/.mcp.json < projects[ROOT] < ROOT/.mcp.json
+    (home / ".claude.json").write_text(json.dumps({
+        "mcpServers": {
+            "s1": {"src": "top"},
+            "s2": {"src": "top"},
+            "s3": {"src": "top"},
+            "s4": {"src": "top"},
+            "s5": {"src": "top"},
+        },
+        "projects": {
+            str(repo): {"mcpServers": {"s2": {"src": "proj-main"}, "s3": {"src": "proj-main"}}},
+            str(wt1): {"mcpServers": {"s4": {"src": "proj-wt"}, "s5": {"src": "proj-wt"}}},
+        },
+    }))
+    (repo / ".mcp.json").write_text(json.dumps({"mcpServers": {"s3": {"src": "main-mcp"}, "s4": {"src": "main-mcp"}}}))
+    (wt1 / ".mcp.json").write_text(json.dumps({"mcpServers": {"s5": {"src": "wt-mcp"}}}))
+    got_claude = dl.claude_mcp_servers({"s1", "s2", "s3", "s4", "s5"})
+    assert got_claude["s1"]["src"] == "top"
+    assert got_claude["s2"]["src"] == "proj-main"
+    assert got_claude["s3"]["src"] == "main-mcp"
+    assert got_claude["s4"]["src"] == "proj-wt"
+    assert got_claude["s5"]["src"] == "wt-mcp"
+
+    # Битый JSON в MAIN_ROOT -> код 64 на всех 3 транспортах
+    (repo / "opencode.json").write_text("{bad")
+    with pytest.raises(SystemExit) as e1:
+        dl.mcp_server_names()
+    assert e1.value.code == 64
+
+    (repo / ".agents" / "mcp_config.json").write_text("{bad")
+    with pytest.raises(SystemExit) as e2:
+        dl.agy_mcp_deny(set())
+    assert e2.value.code == 64
+
+    (repo / ".mcp.json").write_text("{bad")
+    with pytest.raises(SystemExit) as e3:
+        dl.claude_mcp_servers({"s3"})
+    assert e3.value.code == 64
+
+
+def test_green_run_for_and_reuse_checks_committed_check_and_guards(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "CHECK_CMD", "make test")
+    tree = "abc123def456"
+
+    # 1. Игнорирует чужой RUNS/wt/other/*, активный skip=out_dir, каталоги со state.json,
+    #    симлинки, несовпадающий run_dir и path traversal в checks_log
+    other_run = dl.RUNS / "wt" / "other" / "20260301-999999-other"
+    other_run.mkdir(parents=True)
+    (other_run / "checks-0.log").write_text("other ok\n")
+    (other_run / "result.json").write_text(json.dumps({
+        "run_dir": str(other_run.resolve()), "checks_tree": tree, "checks_rc": 0,
+        "check_cmd": "make test", "checks_log": "checks-0.log",
+    }))
+
+    active_run = dl.RUNS / "20260301-130000"
+    active_run.mkdir(parents=True)
+    (active_run / "checks-0.log").write_text("active\n")
+    (active_run / "result.json").write_text(json.dumps({
+        "run_dir": str(active_run.resolve()), "checks_tree": tree, "checks_rc": 0,
+        "check_cmd": "make test", "checks_log": "checks-0.log",
+    }))
+
+    inflight_run = dl.RUNS / "20260301-125000"
+    inflight_run.mkdir(parents=True)
+    (inflight_run / "checks-0.log").write_text("inflight\n")
+    (inflight_run / "state.json").write_text('{"status": "RUNNING"}')
+    (inflight_run / "result.json").write_text(json.dumps({
+        "run_dir": str(inflight_run.resolve()), "checks_tree": tree, "checks_rc": 0,
+        "check_cmd": "make test", "checks_log": "checks-0.log",
+    }))
+
+    traversal_run = dl.RUNS / "20260301-124000"
+    traversal_run.mkdir(parents=True)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("SECRET")
+    (traversal_run / "result.json").write_text(json.dumps({
+        "run_dir": str(traversal_run.resolve()), "checks_tree": tree, "checks_rc": 0,
+        "check_cmd": "make test", "checks_log": "../../secret.txt",
+    }))
+
+    sym_run = dl.RUNS / "20260301-123000"
+    sym_run.mkdir(parents=True)
+    (sym_run / "checks-0.log").symlink_to(secret)
+    (sym_run / "result.json").write_text(json.dumps({
+        "run_dir": str(sym_run.resolve()), "checks_tree": tree, "checks_rc": 0,
+        "check_cmd": "make test", "checks_log": "checks-0.log",
+    }))
+
+    bad_dir_run = dl.RUNS / "20260301-122000"
+    bad_dir_run.mkdir(parents=True)
+    (bad_dir_run / "checks-0.log").write_text("ok\n")
+    (bad_dir_run / "result.json").write_text(json.dumps({
+        "run_dir": "/wrong/dir", "checks_tree": tree, "checks_rc": 0,
+        "check_cmd": "make test", "checks_log": "checks-0.log",
+    }))
+
+    assert dl.green_run_for(tree, skip=active_run) is None
+
+    # 2. committed-check.json с невалидным/нестроковым source_run, null-байтом в checks_log или как симлинк игнорируется
+    (dl.RUNS / "committed-check.log").write_text("committed ok\n")
+    for bad_cc in (
+        {"run_dir": str(dl.RUNS.resolve()), "source_run": "../bad",
+         "checks_tree": tree, "checks_rc": 0, "check_cmd": "make test",
+         "checks_log": "committed-check.log", "checks_reused_from": "20260301-120000-pkt-1"},
+        {"run_dir": str(dl.RUNS.resolve()), "source_run": 12345,
+         "checks_tree": tree, "checks_rc": 0, "check_cmd": "make test",
+         "checks_log": "committed-check.log", "checks_reused_from": "20260301-120000-pkt-1"},
+        {"run_dir": str(dl.RUNS.resolve()), "source_run": "20260301-120000-pkt-1",
+         "checks_tree": tree, "checks_rc": 0, "check_cmd": "make test",
+         "checks_log": "a\x00b", "checks_reused_from": "20260301-120000-pkt-1"},
+        {"run_dir": str(dl.RUNS.resolve()), "source_run": "20260301\n120000",
+         "checks_tree": tree, "checks_rc": 0, "check_cmd": "make test",
+         "checks_log": "committed-check.log", "checks_reused_from": "20260301-120000-pkt-1"},
+        {"run_dir": str(dl.RUNS.resolve()), "source_run": "20260301\r120000",
+         "checks_tree": tree, "checks_rc": 0, "check_cmd": "make test",
+         "checks_log": "committed-check.log", "checks_reused_from": "20260301-120000-pkt-1"},
+    ):
+        (dl.RUNS / "committed-check.json").write_text(json.dumps(bad_cc))
+        assert dl.green_run_for(tree, skip=active_run) is None
+
+    real_cc = tmp_path / "real-committed.json"
+    real_cc.write_text(json.dumps({
+        "run_dir": str(dl.RUNS.resolve()), "source_run": "20260301-120000-pkt-1",
+        "checks_tree": tree, "checks_rc": 0, "check_cmd": "make test",
+        "checks_log": "committed-check.log", "checks_reused_from": "20260301-120000-pkt-1",
+    }))
+    (dl.RUNS / "committed-check.json").unlink()
+    (dl.RUNS / "committed-check.json").symlink_to(real_cc)
+    assert dl.green_run_for(tree, skip=active_run) is None
+    (dl.RUNS / "committed-check.json").unlink()
+
+    # 3. Валидный committed-check.json ранжируется по source_run (reverse=True) и не дублирует шапку
+    older_run = dl.RUNS / "20260301-110000"
+    older_run.mkdir(parents=True)
+    (older_run / "checks-0.log").write_text("older ok\n")
+    (older_run / "result.json").write_text(json.dumps({
+        "run_dir": str(older_run.resolve()), "checks_tree": tree, "checks_rc": 0,
+        "check_cmd": "make test", "checks_log": "checks-0.log",
+    }))
+
+    header = dl._reuse_checks_log_header(tree, "make test", "20260301-120000-pkt-1", "checks-0.log")
+    (dl.RUNS / "committed-check.log").write_text(header + "committed ok\n")
+    (dl.RUNS / "committed-check.json").write_text(json.dumps({
+        "run_dir": str(dl.RUNS.resolve()), "source_run": "20260301-120000-pkt-1",
+        "checks_tree": tree, "checks_rc": 0, "check_cmd": "make test",
+        "checks_log": "committed-check.log", "checks_reused_from": "20260301-120000-pkt-1",
+    }))
+
+    found = dl.green_run_for(tree, skip=active_run)
+    assert found is not None
+    src_dir, src = found
+    assert src_dir == dl.RUNS and src["source_run"] == "20260301-120000-pkt-1"
+
+    dst_out = dl.RUNS / "20260301-140000"
+    dst_out.mkdir(parents=True)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    rc, _ = dl.reuse_checks(dst_out, src_dir, src)
+    assert rc == 0
+    assert dl.RUN["checks_reused_from"] == "20260301-120000-pkt-1"
+    reused_log = (dst_out / "checks-0.log").read_text()
+    assert reused_log.count("# llm-loop: проверки не запускались") == 1
+
+    # 4. В linked worktree свой RUNS/wt/<slug>/* учитывается, чужой other — нет
+    wt = tmp_path / "wt-green"
+    dl.git("worktree", "add", "-b", "br-green", str(wt))
+    monkeypatch.setattr(dl, "ROOT", wt)
+    slug = dl.worktree_slug(wt)
+    own_wt_run = dl.RUNS / "wt" / slug / "20260301-150000-own"
+    own_wt_run.mkdir(parents=True)
+    (own_wt_run / "checks-0.log").write_text("own wt ok\n")
+    (own_wt_run / "result.json").write_text(json.dumps({
+        "run_dir": str(own_wt_run.resolve()), "checks_tree": tree, "checks_rc": 0,
+        "check_cmd": "make test", "checks_log": "checks-0.log",
+    }))
+    found_wt = dl.green_run_for(tree)
+    assert found_wt is not None and found_wt[0] == own_wt_run
+
+
+# ---------- Регрессионные тесты на находки ревью-гейта раздела 1 (F1–F13) ----------
+
+def test_finish_and_run_summary_symlink_and_ledger_consistency(dl, repo, tmp_path, monkeypatch, capsys):
+    victim = tmp_path / "victim-summary.txt"
+    victim.write_text("KEEP_SUMMARY\n")
+
+    # 1. Прямой вызов finish() при симлинке out_dir/summary.md -> EXIT_SAFETY без traceback,
+    #    result.json переведён в SAFETY, ledger.jsonl записан с SAFETY, цель симлинка не тронута
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_sym = dl.RUNS / "20260302-100000-sumsym"
+    out_sym.mkdir(parents=True)
+    (out_sym / "summary.md").symlink_to(victim)
+    rc = dl.finish(out_sym, "task sumsym", dl.EXIT_PASS, "ok")
+    assert rc == dl.EXIT_SAFETY
+    assert "SAFETY:" in capsys.readouterr().err
+    assert victim.read_text() == "KEEP_SUMMARY\n"
+    res = json.loads((out_sym / "result.json").read_text())
+    assert res["status"] == "SAFETY" and res["exit_code"] == dl.EXIT_SAFETY
+    rows = [json.loads(line) for line in (dl.RUNS / "ledger.jsonl").read_text().splitlines() if line.strip()]
+    assert any(r["run_dir"] == str(out_sym) and r["status"] == "SAFETY" for r in rows)
+
+    # 2. Через run(): подмена out_dir/summary.md симлинком во время pipeline() -> EXIT_SAFETY (3)
+    def fake_pipeline(args, task, out_dir, prev_dir=None, prev=None):
+        (out_dir / "summary.md").symlink_to(victim)
+        return dl.finish(out_dir, task, dl.EXIT_OPEN, "open reason")
+
+    monkeypatch.setattr(dl, "pipeline", fake_pipeline)
+    rc_run = dl.run(ns(task="run sumsym", rounds=0))
+    assert rc_run == dl.EXIT_SAFETY
+    assert "SAFETY:" in capsys.readouterr().err
+    assert victim.read_text() == "KEEP_SUMMARY\n"
+    res_run = result_of(dl)
+    assert res_run["status"] == "SAFETY" and res_run["exit_code"] == dl.EXIT_SAFETY
+
+    # 3. При отказе записи ledger.jsonl уже записанный summary.md обновляется на SAFETY (не остаётся PASS)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_led = dl.RUNS / "20260302-100001-ledsym"
+    out_led.mkdir(parents=True)
+    ledger_path = dl.RUNS / "ledger.jsonl"
+    ledger_path.unlink(missing_ok=True)
+    ledger_path.symlink_to(victim)
+    try:
+        assert dl.finish(out_led, "task led", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert victim.read_text() == "KEEP_SUMMARY\n"
+        assert json.loads((out_led / "result.json").read_text())["status"] == "SAFETY"
+        assert (out_led / "summary.md").read_text().startswith("SAFETY:")
+    finally:
+        ledger_path.unlink(missing_ok=True)
+
+
+def test_open_flock_rejects_dir_and_fifo_on_shared(dl, tmp_path):
+    # Подмена lock-файла каталогом при shared=True -> Stop(EXIT_SAFETY)
+    dir_lock = tmp_path / "dir.lock"
+    dir_lock.mkdir()
+    with pytest.raises(dl.Stop) as exc_dir:
+        dl._open_flock(dir_lock, shared=True, blocking=False, create=True)
+    assert exc_dir.value.code == dl.EXIT_SAFETY
+    assert dl._read_lock_meta(dir_lock) == {}
+
+    # Подмена lock-файла FIFO при shared=True не должна зависать -> Stop(EXIT_SAFETY)
+    fifo_lock = tmp_path / "fifo.lock"
+    os.mkfifo(fifo_lock)
+    with pytest.raises(dl.Stop) as exc_fifo:
+        dl._open_flock(fifo_lock, shared=True, blocking=False, create=True)
+    assert exc_fifo.value.code == dl.EXIT_SAFETY
+    assert dl._read_lock_meta(fifo_lock) == {}
+
+
+def test_checks_once_timeout_symlink_kills_process_group_and_releases_lock(dl, repo, tmp_path, monkeypatch):
+    victim = tmp_path / "victim-timeout.txt"
+    victim.write_text("KEEP_TIMEOUT\n")
+    pid_file = tmp_path / "child.pid"
+    out_dir = dl.RUNS / "20260302-100100-timeout-sym"
+    out_dir.mkdir(parents=True)
+    (out_dir / "checks-0.timeout.txt").symlink_to(victim)
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "SERIALIZE_CHECKS", True)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1.0)
+    monkeypatch.setattr(
+        dl,
+        "CHECK_CMD",
+        f'{dl.shlex.quote(dl.sys.executable)} -c "import os, sys, time; open(sys.argv[1], \'w\').write(str(os.getpid())); time.sleep(30)" {dl.shlex.quote(str(pid_file))}',
+    )
+
+    with pytest.raises(dl.Stop) as exc:
+        dl.checks_once(out_dir, "checks-0")
+    assert exc.value.code == dl.EXIT_SAFETY
+    assert victim.read_text() == "KEEP_TIMEOUT\n"
+
+    # Процесс проверок должен быть убит до возврата из checks_once
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+    # Замок llm-loop-checks.lock должен быть освобождён
+    checks_lock = dl.git_common_dir() / "llm-loop-checks.lock"
+    fd = dl._open_flock(checks_lock, shared=False, blocking=False, create=True)
+    assert fd is not None
+    dl.fcntl.flock(fd, dl.fcntl.LOCK_UN)
+    os.close(fd)
+
+    # При исключении из _write_lock_fd() замок llm-loop-checks.lock также освобождается (F3/F13)
+    def boom_write_lock(_fd, _payload):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dl, "_write_lock_fd", boom_write_lock)
+    with pytest.raises(RuntimeError, match="boom"):
+        dl.checks_once(out_dir, "checks-1")
+    fd2 = dl._open_flock(checks_lock, shared=False, blocking=False, create=True)
+    assert fd2 is not None
+    dl.fcntl.flock(fd2, dl.fcntl.LOCK_UN)
+    os.close(fd2)
+
+
+def test_executor_config_does_not_allow_skill_dir_covered_by_abs_protected(dl, repo, tmp_path, monkeypatch):
+    home = tmp_path / "home-skill-prot"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+
+    claude_parent = home / ".claude"
+    claude_skills = claude_parent / "skills"
+    opencode_skills = home / ".config" / "opencode" / "skills"
+
+    # ~/.claude в protected (предок ~/.claude/skills) не должен перекрываться allow для ~/.claude/skills/**
+    cfg = dl.executor_config([".env*", str(claude_parent)])["permission"]["external_directory"]
+    assert cfg[f"{claude_parent}/**"] == "deny"
+    assert f"{claude_skills}/**" not in cfg
+    # Другие skill-каталоги по-прежнему разрешены
+    assert cfg[f"{opencode_skills}/**"] == "allow"
+
+
+def test_validate_worktree_placement_symlink_loop_and_worktree_slug_symlink_git(dl, repo, tmp_path, monkeypatch):
+    # 1. Симлинк .git -> MAIN_ROOT/.git в worktree_slug() не должен маскировать linked worktree под MAIN_ROOT
+    wt_sym = tmp_path / "wt-symgit"
+    wt_sym.mkdir()
+    (wt_sym / ".git").symlink_to(repo / ".git")
+    slug = dl.worktree_slug(wt_sym)
+    assert slug is not None and slug.startswith("wt-symgit-")
+
+    # 2. Петля симлинков в PROTECTED при проверке размещения linked worktree -> код 64
+    loop_a = repo / "loop_a"
+    loop_b = repo / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    monkeypatch.setattr(dl, "PROTECTED", [*dl.PROTECTED, "loop_a"])
+
+    wt_normal = tmp_path / "wt-loop-check"
+    dl.git("worktree", "add", "--detach", str(wt_normal), "HEAD")
+    with pytest.raises(SystemExit) as exc:
+        dl._validate_worktree_placement(wt_normal)
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_acquire_run_locks_rejects_symlink_runs_parent_and_run_task_md_symlink(dl, repo, tmp_path, monkeypatch, capsys):
+    # 1. Симлинк RUNS -> wt_lock.parent не должен пропускаться дедупликацией при прямом вызове _acquire_run_locks()
+    wt_lock = dl._worktree_lock_path()
+    wt_lock.parent.mkdir(parents=True, exist_ok=True)
+    runs_sym = tmp_path / "runs-sym-to-wt"
+    runs_sym.symlink_to(wt_lock.parent)
+    monkeypatch.setattr(dl, "RUNS", runs_sym)
+    locks, err = dl._acquire_run_locks()
+    assert locks is None and err is not None and "SAFETY:" in err
+
+    # 2. Подмена task.md симлинком в run() возвращает EXIT_SAFETY (3), не traceback
+    real_runs = tmp_path / "runs-real"
+    monkeypatch.setattr(dl, "RUNS", real_runs)
+    victim = tmp_path / "victim-task.md"
+    victim.write_text("KEEP_TASK\n")
+
+    orig_write_run_locks = dl._write_run_locks
+
+    def plant_task_symlink(acquired, out_dir):
+        orig_write_run_locks(acquired, out_dir)
+        (out_dir / "task.md").symlink_to(victim)
+
+    monkeypatch.setattr(dl, "_write_run_locks", plant_task_symlink)
+    rc = dl.run(ns(task="hello task", rounds=0))
+    assert rc == dl.EXIT_SAFETY
+    assert victim.read_text() == "KEEP_TASK\n"
+    assert result_of(dl)["status"] == "SAFETY"
+
+
+def test_protected_state_unreadable_top_level_runs_dir_and_nofollow_journal_reads(dl, repo, tmp_path, monkeypatch):
+    # 1. Нечитаемый подкаталог верхнего RUNS/* в protected_state() -> Stop(EXIT_SAFETY)
+    if os.geteuid() != 0:
+        bad_run = dl.RUNS / "20260302-unreadable"
+        bad_run.mkdir(parents=True)
+        (bad_run / "result.json").write_text('{"status": "PASS"}')
+        bad_run.chmod(0o000)
+        try:
+            with pytest.raises(dl.Stop) as exc:
+                dl.protected_state()
+            assert exc.value.code == dl.EXIT_SAFETY
+        finally:
+            bad_run.chmod(0o755)
+            shutil.rmtree(bad_run)
+
+    # 2. latest_run(), ledger_rows(), leftovers() читают через _read_text_nofollow()
+    called = []
+    orig_read = dl._read_text_nofollow
+
+    def spy_read(path):
+        called.append(Path(path).name)
+        return orig_read(path)
+
+    monkeypatch.setattr(dl, "_read_text_nofollow", spy_read)
+    run_dir = dl.RUNS / "20260302-120000"
+    run_dir.mkdir(parents=True)
+    (run_dir / "result.json").write_text(json.dumps({
+        "task": "t", "status": "PASS", "ts": "2026-03-02T12:00:00",
+        "worktree": None, "leftover_findings": ["F1"], "responses": [], "commit": None,
+    }))
+    (run_dir / "review-1.md").write_text("**F1 (nit)**\nмелочь\n\nCOVERAGE: full\nNONBLOCKING: F1\nVERDICT: APPROVE")
+    (dl.RUNS / "ledger.jsonl").write_text(json.dumps({"ts": "2026-03-02T12:00:00", "task": "t", "status": "PASS"}) + "\n")
+
+    called.clear()
+    assert dl.latest_run() == run_dir
+    assert "result.json" in called
+
+    called.clear()
+    assert len(dl.ledger_rows()) == 1
+    assert "ledger.jsonl" in called
+
+    called.clear()
+    dl.leftovers(types.SimpleNamespace(runs=[str(run_dir)], since=None))
+    assert "result.json" in called and "review-1.md" in called
+
+    # 3. _read_text_nofollow() и _append_ledger() не зависают и отвергают FIFO (F3)
+    fifo_read = tmp_path / "read.fifo"
+    os.mkfifo(fifo_read)
+    with pytest.raises(OSError):
+        dl._read_text_nofollow(fifo_read)
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_fifo = dl.RUNS / "20260303-130000-fifo"
+    out_fifo.mkdir(parents=True)
+    ledger_fifo = dl.RUNS / "ledger.jsonl"
+    ledger_fifo.unlink(missing_ok=True)
+    os.mkfifo(ledger_fifo)
+    try:
+        assert dl.finish(out_fifo, "fifo ledger", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert json.loads((out_fifo / "result.json").read_text())["status"] == "SAFETY"
+        assert (out_fifo / "summary.md").read_text().startswith("SAFETY:")
+    finally:
+        ledger_fifo.unlink(missing_ok=True)
+
+
+# ---------- 2.1 Управляемые worktree, worktree_setup_cmd, in_worktree, worktree list/rm ----------
+
+def test_managed_worktree_parallel_two_slots_and_main_name(dl, repo, monkeypatch, capsys):
+    # Два управляемых слота (включая допустимое имя "main") сохраняют basename MAIN_ROOT.name,
+    # изолируют правки, добавляют метку слота в log() и строки worktree:/next: в summary.md.
+    seen_roots = []
+
+    def fake_exec(tag):
+        seen_roots.append((dl.ROOT.name, dl.managed_worktree_name()))
+        slot = dl.managed_worktree_name()
+        (dl.ROOT / "a.txt").write_text(f"edited-by-{slot}\n")
+
+    stub(dl, monkeypatch, fake_exec, lambda tag: APPROVE)
+
+    assert dl.run(ns(worktree="pkt-1", task="задача 1")) == dl.EXIT_PASS
+    err1 = capsys.readouterr().err
+
+    # Второй слот ("main") может работать параллельно при удерживаемых LOCK_SH (RUNS) + LOCK_EX (pkt-1)
+    runs_sh = dl._open_flock(dl.RUNS / "llm-loop.lock", shared=True, blocking=False, create=True)
+    pkt1_ex = dl._open_flock(dl.git_common_dir() / "llm-loop-locks" / "pkt-1.lock", shared=False, blocking=False, create=True)
+    try:
+        assert dl.run(ns(worktree="main", task="задача main")) == dl.EXIT_PASS
+        err2 = capsys.readouterr().err
+    finally:
+        dl._release_run_locks([(pkt1_ex, None, False), (runs_sh, None, False)])
+
+    wt1 = dl.worktrees_root() / "pkt-1" / repo.name
+    wt2 = dl.worktrees_root() / "main" / repo.name
+    assert wt1.is_dir() and (wt1 / ".git").is_file()
+    assert wt2.is_dir() and (wt2 / ".git").is_file()
+    assert dl.is_linked_worktree(wt1)
+    assert dl.is_linked_worktree(wt2)
+    assert not dl.is_linked_worktree(repo)
+    assert (wt1 / "a.txt").read_text() == "edited-by-pkt-1\n"
+    assert (wt2 / "a.txt").read_text() == "edited-by-main\n"
+    assert (repo / "a.txt").read_text() == "a\n"
+    assert seen_roots == [(repo.name, "pkt-1"), (repo.name, "main")]
+
+    # Метка слота в stderr-логах
+    assert " pkt-1]" in err1
+    assert " main]" in err2
+
+    # summary.md слота содержит worktree:, next: и cd <wt> && в команде открытия сессии
+    run1_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-1").iterdir() if d.is_dir())[-1]
+    summary1 = (run1_dir / "summary.md").read_text()
+    assert f"worktree: {wt1}" in summary1
+    assert 'next: llm-loop commit pkt-1 -m "..."' in summary1
+    assert f"cd {dl.shlex.quote(str(wt1))} && opencode -s ses_test" in summary1
+
+    # В MAIN_ROOT формат log() и summary.md остаётся без изменений
+    stub(dl, monkeypatch, lambda tag: (repo / "a.txt").write_text("main-edit\n"), lambda tag: APPROVE)
+    assert dl.run(ns(task="обычная задача")) == dl.EXIT_PASS
+    err_main = capsys.readouterr().err
+    assert re.search(r"\[llm-loop \d\d:\d\d:\d\d\] ", err_main)
+    main_run_dir = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1]
+    summary_main = (main_run_dir / "summary.md").read_text()
+    assert "worktree:" not in summary_main
+    assert "next:" not in summary_main
+    assert "(открыть: opencode -s ses_test)" in summary_main
+
+
+def test_managed_worktree_refusals_usage_infra_and_safety(dl, repo, tmp_path, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("x\n"), lambda tag: APPROVE)
+
+    # Группа А: код 64
+    for bad_name in ("../evil", "", "bad name", "-dash"):
+        with pytest.raises(SystemExit) as exc:
+            dl.run(ns(worktree=bad_name, task="t"))
+        assert exc.value.code == dl.EXIT_USAGE
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(worktree="pkt-1", cont="some-run", task="t"))
+    assert exc.value.code == dl.EXIT_USAGE
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(worktree="pkt-1", review_only=True, base="HEAD", task="t"))
+    assert exc.value.code == dl.EXIT_USAGE
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(worktree="pkt-1", skip_impl=True, base="HEAD", task="t"))
+    assert exc.value.code == dl.EXIT_USAGE
+    assert not (dl.worktrees_root() / "pkt-1").exists()
+
+    # Вызов --worktree из linked worktree -> код 64
+    manual_wt = tmp_path.parent / f"{tmp_path.name}-manual-wt"
+    dl.git("worktree", "add", "--detach", str(manual_wt), "HEAD")
+    with dl.in_worktree(manual_wt):
+        with pytest.raises(SystemExit) as exc:
+            dl.run(ns(worktree="pkt-1", task="t"))
+        assert exc.value.code == dl.EXIT_USAGE
+
+    # Группа Б: git < 2.40 -> EXIT_INFRA (2) до создания слота и out_dir
+    monkeypatch.setattr(dl, "_git_version_tuple", lambda: (2, 39))
+    assert dl.run(ns(worktree="pkt-oldgit", task="t")) == dl.EXIT_INFRA
+    assert "2.40" in capsys.readouterr().err
+    assert not (dl.worktrees_root() / "pkt-oldgit").exists()
+    assert not (dl.RUNS / "wt" / "pkt-oldgit").exists()
+    monkeypatch.setattr(dl, "_git_version_tuple", lambda: (2, 43))
+
+    # Группа В: EXIT_SAFETY (3)
+    # 1) --allow-dirty без --base
+    assert dl.run(ns(worktree="pkt-dirtyflag", allow_dirty=True, task="t")) == dl.EXIT_SAFETY
+    assert not (dl.worktrees_root() / "pkt-dirtyflag").exists()
+
+    # 2) грязный MAIN_ROOT
+    (repo / "stray.txt").write_text("dirty\n")
+    assert dl.run(ns(worktree="pkt-dirtymain", task="t")) == dl.EXIT_SAFETY
+    assert not (dl.worktrees_root() / "pkt-dirtymain").exists()
+    (repo / "stray.txt").unlink()
+
+    # 3) активный запуск в MAIN_ROOT (LOCK_EX на RUNS/llm-loop.lock)
+    runs_lock = dl.RUNS / "llm-loop.lock"
+    fd = dl._open_flock(runs_lock, shared=False, blocking=False, create=True)
+    try:
+        assert dl.run(ns(worktree="pkt-busy", task="t")) == dl.EXIT_SAFETY
+        assert not (dl.worktrees_root() / "pkt-busy").exists()
+        assert not (dl.RUNS / "wt" / "pkt-busy").exists()
+    finally:
+        dl.fcntl.flock(fd, dl.fcntl.LOCK_UN)
+        os.close(fd)
+
+    # 4) симлинк в slot_dir и симлинк в worktrees_root
+    wt_root = dl.worktrees_root()
+    wt_root.parent.mkdir(parents=True, exist_ok=True)
+    sym_target = tmp_path.parent / f"{tmp_path.name}-sym-target"
+    sym_target.mkdir()
+    wt_root.symlink_to(sym_target)
+    assert dl.run(ns(worktree="pkt-symroot", task="t")) == dl.EXIT_SAFETY
+    wt_root.unlink()
+
+    wt_root.mkdir(parents=True, exist_ok=True)
+    (wt_root / "pkt-sym").symlink_to(sym_target)
+    assert dl.run(ns(worktree="pkt-sym", task="t")) == dl.EXIT_SAFETY
+    (wt_root / "pkt-sym").unlink()
+
+    # 5) существующий слот без --allow-dirty/--skip-impl -> EXIT_SAFETY со статусом и 3 командами
+    assert dl.run(ns(worktree="pkt-exist", task="t")) == dl.EXIT_PASS
+    capsys.readouterr()
+    assert dl.run(ns(worktree="pkt-exist", task="t2")) == dl.EXIT_SAFETY
+    err = capsys.readouterr().err
+    assert "PASS" in err
+    assert "llm-loop commit pkt-exist" in err
+    assert "--allow-dirty --base HEAD" in err
+    assert "llm-loop worktree rm pkt-exist" in err
+
+    # 6) активный <wt-lock> при переиспользовании слота -> EXIT_SAFETY
+    exist_lock = dl.git_common_dir() / "llm-loop-locks" / "pkt-exist.lock"
+    wfd = dl._open_flock(exist_lock, shared=False, blocking=False, create=True)
+    try:
+        assert dl.run(ns(worktree="pkt-exist", task="t3", allow_dirty=True, base="HEAD")) == dl.EXIT_SAFETY
+    finally:
+        dl.fcntl.flock(wfd, dl.fcntl.LOCK_UN)
+        os.close(wfd)
+
+
+def test_managed_worktree_rollback_on_empty_check_cmd_and_broken_mcp_in_wt(dl, repo, monkeypatch):
+    # 1) Пустой CHECK_CMD откатывает новый слот и завершается с кодом 64 без out_dir
+    monkeypatch.setattr(dl, "CHECK_CMD", "")
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(worktree="pkt-nocheck", task="t"))
+    assert exc.value.code == dl.EXIT_USAGE
+    assert not (dl.worktrees_root() / "pkt-nocheck").exists()
+    assert not (dl.RUNS / "wt" / "pkt-nocheck").exists()
+
+    # 2) Битый MCP JSON внутри нового <wt> (через локальный .llm-loop.toml / opencode.json в wt) откатывает слот с кодом 64
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    (repo / "opencode.json").write_text("{broken json")
+    sh(repo, "git", "add", "-f", "opencode.json")
+    sh(repo, "git", "commit", "-qm", "broken opencode json")
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(worktree="pkt-badmcp", task="t"))
+    assert exc.value.code == dl.EXIT_USAGE
+    assert not (dl.worktrees_root() / "pkt-badmcp").exists()
+    assert not (dl.RUNS / "wt" / "pkt-badmcp").exists()
+
+
+def test_managed_worktree_reuse_skips_setup_cmd(dl, repo, tmp_path, monkeypatch):
+    marker = tmp_path / "setup-count.txt"
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", f'echo x >> {dl.shlex.quote(str(marker))}')
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"{tag}\n"), lambda tag: APPROVE)
+
+    assert dl.run(ns(worktree="pkt-reuse", task="t1")) == dl.EXIT_PASS
+    assert len(marker.read_text().splitlines()) == 1
+
+    # Переиспользование с --allow-dirty --base HEAD не запускает worktree_setup_cmd повторно
+    assert dl.run(ns(worktree="pkt-reuse", task="t2", allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    assert len(marker.read_text().splitlines()) == 1
+
+    # Переиспользование с --skip-impl --base HEAD тоже не запускает worktree_setup_cmd
+    assert dl.run(ns(worktree="pkt-reuse", task="t3", skip_impl=True, base="HEAD")) == dl.EXIT_PASS
+    assert len(marker.read_text().splitlines()) == 1
+
+
+def test_worktree_setup_env_and_cleanup_in_main_and_epic(dl, repo, tmp_path, monkeypatch):
+    # В MAIN_ROOT и epic_child_env() LLM_LOOP_WORKTREE очищается
+    monkeypatch.setenv("LLM_LOOP_WORKTREE", "leaked-slot")
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("ANTIGRAVITY_TOKEN", "secret")
+
+    main_env = dl.child_env()
+    assert "LLM_LOOP_WORKTREE" not in main_env
+    assert "CLAUDECODE" not in main_env
+    assert "ANTIGRAVITY_TOKEN" not in main_env
+
+    epic_env = dl.epic_child_env()
+    assert "LLM_LOOP_WORKTREE" not in epic_env
+
+    # В worktree_setup_cmd и дочерних процессах linked worktree заданы LLM_LOOP_WORKTREE и GIT_OPTIONAL_LOCKS=0
+    (repo / ".gitignore").write_text(GITIGNORE + ".env.test\n")
+    sh(repo, "git", "add", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "ignore env.test")
+    (repo / ".env.test").write_text("SECRET=1\n")
+
+    dump_file = tmp_path / "setup-env.json"
+    setup_cmd = (
+        f'{dl.shlex.quote(dl.sys.executable)} -c '
+        f'"import json, os; '
+        f'open({str(dump_file)!r}, \'w\').write(json.dumps({{\'cwd\': os.getcwd(), '
+        f'\'main\': os.environ.get(\'LLM_LOOP_MAIN_ROOT\'), '
+        f'\'wt\': os.environ.get(\'LLM_LOOP_WORKTREE\'), '
+        f'\'opt\': os.environ.get(\'GIT_OPTIONAL_LOCKS\'), '
+        f'\'cc\': os.environ.get(\'CLAUDECODE\'), '
+        f'\'ag\': os.environ.get(\'ANTIGRAVITY_TOKEN\')}}))" '
+        f'&& ln -s "$LLM_LOOP_MAIN_ROOT/.env.test" .env.test'
+    )
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", setup_cmd)
+
+    child_env_seen = {}
+
+    def fake_exec(tag):
+        child_env_seen.update(dl.child_env())
+        (dl.ROOT / "a.txt").write_text("ok\n")
+
+    stub(dl, monkeypatch, fake_exec, lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-env", task="t")) == dl.EXIT_PASS
+
+    wt = dl.worktrees_root() / "pkt-env" / repo.name
+    dumped = json.loads(dump_file.read_text())
+    assert Path(dumped["cwd"]).resolve() == wt.resolve()
+    assert Path(dumped["main"]).resolve() == repo.resolve()
+    assert dumped["wt"] == "pkt-env"
+    assert dumped["opt"] == "0"
+    assert dumped["cc"] is None and dumped["ag"] is None
+    assert (wt / ".env.test").is_symlink()
+
+    assert child_env_seen["GIT_OPTIONAL_LOCKS"] == "0"
+    assert child_env_seen["LLM_LOOP_WORKTREE"] == "pkt-env"
+
+
+def test_worktree_setup_failure_timeout_and_dirty_tree_rollback(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("x\n"), lambda tag: APPROVE)
+
+    # 1) rc != 0 -> вывод хвоста в stderr, откат слота, EXIT_INFRA (2), без out_dir
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", 'echo "setup-boom-line"; exit 7')
+    assert dl.run(ns(worktree="pkt-fail", task="t")) == dl.EXIT_INFRA
+    err = capsys.readouterr().err
+    assert "setup-boom-line" in err
+    assert not (dl.worktrees_root() / "pkt-fail").exists()
+    assert not (dl.RUNS / "wt" / "pkt-fail").exists()
+
+    # 2) грязный неигнорируемый файл -> вывод грязного пути в stderr, откат слота, EXIT_INFRA (2)
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", 'echo dirty > untracked-setup.txt')
+    assert dl.run(ns(worktree="pkt-dirty-setup", task="t")) == dl.EXIT_INFRA
+    err = capsys.readouterr().err
+    assert "untracked-setup.txt" in err
+    assert not (dl.worktrees_root() / "pkt-dirty-setup").exists()
+    assert not (dl.RUNS / "wt" / "pkt-dirty-setup").exists()
+
+    # 3) таймаут -> убийство процесса, откат слота, EXIT_INFRA (2)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "echo waiting; sleep 10")
+    assert dl.run(ns(worktree="pkt-timeout", task="t")) == dl.EXIT_INFRA
+    err = capsys.readouterr().err
+    assert "waiting" in err
+    assert not (dl.worktrees_root() / "pkt-timeout").exists()
+    assert not (dl.RUNS / "wt" / "pkt-timeout").exists()
+
+    # 4) сигнал SIGTERM во время worktree_setup_cmd -> откат слота, EXIT_INFRA (2), диагностика в stderr и восстановление SIGTERM
+    prev_sigterm = dl.signal.getsignal(dl.signal.SIGTERM)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 10)
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", f'echo sig-tail; kill -TERM {os.getpid()}; sleep 10')
+    assert dl.run(ns(worktree="pkt-sigterm", task="t")) == dl.EXIT_INFRA
+    err = capsys.readouterr().err
+    assert "SIGTERM" in err or "прерван" in err
+    assert dl.signal.getsignal(dl.signal.SIGTERM) == prev_sigterm
+    assert not (dl.worktrees_root() / "pkt-sigterm").exists()
+    assert not (dl.RUNS / "wt" / "pkt-sigterm").exists()
+
+
+def test_in_worktree_preserves_monkeypatch_and_reloads_distinct_config(dl, repo, tmp_path, monkeypatch, capsys):
+    wt = tmp_path.parent / f"{tmp_path.name}-wt-cfg"
+    dl.git("worktree", "add", "--detach", str(wt), "HEAD")
+
+    monkeypatch.setattr(dl, "CHECK_CMD", "custom-monkeypatched-cmd")
+    # Без собственного .llm-loop.toml в wt глобалы monkeypatch не затираются
+    with dl.in_worktree(wt):
+        assert dl.ROOT.resolve() == wt.resolve()
+        assert dl.CHECK_CMD == "custom-monkeypatched-cmd"
+    assert dl.ROOT.resolve() == repo.resolve()
+    assert dl.CHECK_CMD == "custom-monkeypatched-cmd"
+
+    # Ветка reload_cfg=False, discover_mcp=True: пересобирает MCP/профили без затирания CHECK_CMD
+    (wt / "opencode.json").write_text(json.dumps({"mcp": {"wt_only_srv": {"type": "local", "command": ["x"]}}}))
+    with dl.in_worktree(wt, discover_mcp=True):
+        assert dl.CHECK_CMD == "custom-monkeypatched-cmd"
+        assert "wt_only_srv" in dl.EXECUTOR_MCP
+        assert dl.REVIEWER_CONFIG["permission"].get("wt_only_srv_*") == "deny"
+    assert "wt_only_srv" not in dl.EXECUTOR_MCP
+
+    # Битый MCP JSON в <wt> при reload_cfg=False, discover_mcp=True -> код 64
+    (wt / "opencode.json").write_text("{broken json")
+    with pytest.raises(SystemExit) as exc:
+        with dl.in_worktree(wt, discover_mcp=True):
+            pass
+    assert exc.value.code == dl.EXIT_USAGE
+    (wt / "opencode.json").write_text("{}")
+
+    # F1: симлинк (в т.ч. битый) и нечитаемый <wt>/.llm-loop.toml -> fail-closed код 64
+    (wt / ".llm-loop.toml").symlink_to(tmp_path / "nonexistent-target.toml")
+    with pytest.raises(SystemExit) as exc:
+        with dl.in_worktree(wt):
+            pass
+    assert exc.value.code == dl.EXIT_USAGE
+    (wt / ".llm-loop.toml").unlink()
+
+    if os.geteuid() != 0:
+        unreadable_cfg = wt / ".llm-loop.toml"
+        unreadable_cfg.write_text('check_cmd = "x"\n')
+        unreadable_cfg.chmod(0o000)
+        try:
+            with pytest.raises(SystemExit) as exc:
+                with dl.in_worktree(wt):
+                    pass
+            assert exc.value.code == dl.EXIT_USAGE
+        finally:
+            unreadable_cfg.chmod(0o644)
+            unreadable_cfg.unlink()
+
+    # F9: is_linked_worktree() не пишет в stderr при отказе по размещению
+    bad_wt = repo / ".claude" / "worktrees" / "nested"
+    bad_wt.parent.mkdir(parents=True, exist_ok=True)
+    dl.git("worktree", "add", "--detach", str(bad_wt), "HEAD")
+    capsys.readouterr()
+    assert not dl.is_linked_worktree(bad_wt)
+    assert capsys.readouterr().err == ""
+
+    # При отличающемся <wt>/.llm-loop.toml конфиг перечитывается и откатывается при выходе
+    (wt / ".llm-loop.toml").write_text('check_cmd = "wt-local-check"\n')
+    with dl.in_worktree(wt):
+        assert dl.CHECK_CMD == "wt-local-check"
+    assert dl.CHECK_CMD == "custom-monkeypatched-cmd"
+    assert dl.ROOT.resolve() == repo.resolve()
+
+
+def test_managed_worktree_cli_list_and_rm(dl, repo, tmp_path, monkeypatch, capsys):
+    # Пустой список
+    assert dl.worktree_cmd(types.SimpleNamespace(wt_cmd="list")) == 0
+    assert "управляемых worktree нет" in capsys.readouterr().out
+
+    # Создаём два слота: pkt-pass (PASS) и pkt-kill (имитация SIGKILL со state.json и брошенным lock-файлом)
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("changed\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-pass", task="pass task")) == dl.EXIT_PASS
+    assert dl.run(ns(worktree="pkt-kill", task="kill task")) == dl.EXIT_PASS
+    capsys.readouterr()
+
+    # Имитируем SIGKILL в pkt-kill: удаляем result.json, оставляем state.json и lock-файл без удерживаемого flock
+    kill_run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-kill").iterdir() if d.is_dir())[-1]
+    (kill_run_dir / "result.json").unlink()
+    (kill_run_dir / "state.json").write_text(json.dumps({
+        "status": "RUNNING", "run_dir": str(kill_run_dir), "head": dl.git("rev-parse", "HEAD").strip(),
+    }))
+    kill_lock = dl.git_common_dir() / "llm-loop-locks" / "pkt-kill.lock"
+    kill_lock.parent.mkdir(parents=True, exist_ok=True)
+    kill_lock.write_text(json.dumps({"pid": 999999}))
+
+    # Держим LOCK_EX на pkt-pass, чтобы он отобразился ACTIVE
+    pass_lock = dl.git_common_dir() / "llm-loop-locks" / "pkt-pass.lock"
+    fd = dl._open_flock(pass_lock, shared=False, blocking=False, create=True)
+    dl._write_lock_fd(fd, (json.dumps({"pid": 42424}) + "\n").encode())
+    try:
+        assert dl.worktree_cmd(types.SimpleNamespace(wt_cmd=None)) == 0
+        out = capsys.readouterr().out
+        assert "pkt-pass" in out and "ACTIVE (PID 42424)" in out
+        assert "pkt-kill" in out and "IDLE" in out and "SIGKILL" in out
+        assert "llm-loop run --continue pkt-kill" in out
+
+        # rm активного слота -> EXIT_SAFETY (3)
+        assert dl.worktree_cmd(types.SimpleNamespace(wt_cmd="rm", target="pkt-pass")) == dl.EXIT_SAFETY
+        assert (dl.worktrees_root() / "pkt-pass").exists()
+    finally:
+        dl.fcntl.flock(fd, dl.fcntl.LOCK_UN)
+        os.close(fd)
+
+    # list на IDLE pkt-pass показывает команду commit
+    assert dl.worktree_cmd(types.SimpleNamespace(wt_cmd="list")) == 0
+    out = capsys.readouterr().out
+    assert "pkt-pass" in out and "IDLE" in out and 'llm-loop commit pkt-pass -m "..."' in out
+
+    # rm при cwd внутри слота -> EXIT_SAFETY (3)
+    wt_pass = dl.worktrees_root() / "pkt-pass" / repo.name
+    monkeypatch.chdir(wt_pass)
+    assert dl.worktree_cmd(types.SimpleNamespace(wt_cmd="rm", target="pkt-pass")) == dl.EXIT_SAFETY
+    monkeypatch.chdir(repo)
+
+    # rm по ID запуска для незакоммиченного PASS выводит путь к diff-0.patch и удаляет слот
+    pass_run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-pass").iterdir() if d.is_dir())[-1]
+    assert (pass_run_dir / "diff-0.patch").is_file()
+    assert dl.worktree_cmd(types.SimpleNamespace(wt_cmd="rm", target=pass_run_dir.name)) == 0
+    out = capsys.readouterr().out
+    assert "diff-0.patch" in out
+    assert not (dl.worktrees_root() / "pkt-pass").exists()
+
+    # rm по имени для pkt-kill через CLI main()
+    monkeypatch.setattr(dl.sys, "argv", ["llm-loop", "worktree", "rm", "pkt-kill"])
+    with pytest.raises(SystemExit) as exc:
+        dl.main()
+    assert exc.value.code == 0
+    assert not (dl.worktrees_root() / "pkt-kill").exists()
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+
+    # rm на несуществующем имени -> код 64
+    with pytest.raises(SystemExit) as exc:
+        dl.worktree_cmd(types.SimpleNamespace(wt_cmd="rm", target="no-such-slot"))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # rm на ручном worktree (по ID запуска) -> код 64, ручной worktree не удаляется
+    manual_wt = tmp_path.parent / f"{tmp_path.name}-manual-wt-rm"
+    dl.git("worktree", "add", "--detach", str(manual_wt), "HEAD")
+    with dl.in_worktree(manual_wt):
+        assert dl.run(ns(task="manual task")) == dl.EXIT_PASS
+    manual_slug = dl.worktree_slug(manual_wt)
+    manual_run_dir = sorted(d for d in (dl.RUNS / "wt" / manual_slug).iterdir() if d.is_dir())[-1]
+    with pytest.raises(SystemExit) as exc:
+        dl.worktree_cmd(types.SimpleNamespace(wt_cmd="rm", target=manual_run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+    assert manual_wt.is_dir()
+
+    # F2: worktree_rm() отказывает с EXIT_SAFETY (не удаляя посторонний файл/симлинк в slot_dir и не возвращая 0)
+    assert dl.run(ns(worktree="pkt-extra", task="extra")) == dl.EXIT_PASS
+    extra_slot = dl.worktrees_root() / "pkt-extra"
+    extra_file = extra_slot / "keep.txt"
+    extra_file.write_text("do not delete\n")
+    assert dl.worktree_cmd(types.SimpleNamespace(wt_cmd="rm", target="pkt-extra")) == dl.EXIT_SAFETY
+    assert extra_file.read_text() == "do not delete\n"
+    assert extra_slot.exists()
+    extra_file.unlink()
+    assert dl.worktree_cmd(types.SimpleNamespace(wt_cmd="rm", target="pkt-extra")) == 0
+    assert not extra_slot.exists()
+
+
+def test_state_json_and_result_json_record_worktree_and_worktree_name(dl, repo, tmp_path, monkeypatch):
+    # 1. MAIN_ROOT -> worktree=None, worktree_name=None
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    dl.RUN.update(head="h0", base_tree="t0", args={"scope": [], "unlock": [], "base": None, "rounds": 2})
+    main_dir = dl.RUNS / "wt-meta-main"
+    main_dir.mkdir(parents=True)
+    dl.write_state(main_dir)
+    st_main = json.loads((main_dir / "state.json").read_text())
+    assert "worktree" in st_main and st_main["worktree"] is None
+    assert "worktree_name" in st_main and st_main["worktree_name"] is None
+    _, prev_main = dl.read_result(str(main_dir), allow_state=True)
+    assert "worktree" in prev_main and prev_main["worktree"] is None
+    assert prev_main["worktree_name"] is None
+    dl.finish(main_dir, "t", dl.EXIT_PASS, "ok")
+    res_main = json.loads((main_dir / "result.json").read_text())
+    assert res_main["worktree"] is None and res_main["worktree_name"] is None
+
+    # 2. Управляемый слот -> worktree=<wt>, worktree_name=<name>
+    wt_slot = dl.worktrees_root() / "pkt-meta" / repo.name
+    wt_slot.parent.mkdir(parents=True, exist_ok=True)
+    dl.git("worktree", "add", "--detach", str(wt_slot), "HEAD")
+    with dl.in_worktree(wt_slot):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        dl.RUN.update(head="h0", base_tree="t0", args={"scope": [], "unlock": [], "base": None, "rounds": 2})
+        slot_dir = dl.RUNS / "wt" / "pkt-meta" / "20260101-000001-pkt-meta"
+        slot_dir.mkdir(parents=True)
+        dl.write_state(slot_dir)
+        st_slot = json.loads((slot_dir / "state.json").read_text())
+        assert st_slot["worktree"] == str(wt_slot.resolve())
+        assert st_slot["worktree_name"] == "pkt-meta"
+        _, prev_slot = dl.read_result(str(slot_dir), allow_state=True)
+        assert prev_slot["worktree"] == str(wt_slot.resolve())
+        assert prev_slot["worktree_name"] == "pkt-meta"
+        dl.finish(slot_dir, "t", dl.EXIT_PASS, "ok")
+        res_slot = json.loads((slot_dir / "result.json").read_text())
+        assert res_slot["worktree"] == str(wt_slot.resolve())
+        assert res_slot["worktree_name"] == "pkt-meta"
+
+    # 3. Ручной linked worktree -> worktree=<wt>, worktree_name=None
+    manual_wt = tmp_path.parent / f"{tmp_path.name}-manual-meta"
+    dl.git("worktree", "add", "--detach", str(manual_wt), "HEAD")
+    with dl.in_worktree(manual_wt):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        dl.RUN.update(head="h0", base_tree="t0", args={"scope": [], "unlock": [], "base": None, "rounds": 2})
+        man_slug = dl.worktree_slug(manual_wt)
+        man_dir = dl.RUNS / "wt" / man_slug / f"20260101-000002-{man_slug}"
+        man_dir.mkdir(parents=True)
+        dl.write_state(man_dir)
+        st_man = json.loads((man_dir / "state.json").read_text())
+        assert st_man["worktree"] == str(manual_wt.resolve())
+        assert st_man["worktree_name"] is None
+        _, prev_man = dl.read_result(str(man_dir), allow_state=True)
+        assert prev_man["worktree"] == str(manual_wt.resolve())
+        assert prev_man["worktree_name"] is None
+        dl.finish(man_dir, "t", dl.EXIT_PASS, "ok")
+        res_man = json.loads((man_dir / "result.json").read_text())
+        assert res_man["worktree"] == str(manual_wt.resolve())
+        assert res_man["worktree_name"] is None
+
+    # 4. Симлинки и невалидные типы worktree/worktree_name -> код 64
+    bad_dir = dl.RUNS / "wt-meta-bad"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "state.json").write_text(json.dumps({
+        "status": "RUNNING", "run_dir": str(bad_dir), "worktree": 123, "worktree_name": None,
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.read_result(str(bad_dir), allow_state=True)
+    assert exc.value.code == dl.EXIT_USAGE
+
+    (bad_dir / "state.json").write_text(json.dumps({
+        "status": "RUNNING", "run_dir": str(bad_dir), "worktree": None, "worktree_name": ["bad"],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.read_result(str(bad_dir), allow_state=True)
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # Симлинк result.json не откатывается на state.json -> код 64
+    (bad_dir / "state.json").write_text(json.dumps({
+        "status": "RUNNING", "run_dir": str(bad_dir), "worktree": None, "worktree_name": None,
+    }))
+    target_json = tmp_path / "real.json"
+    target_json.write_text(json.dumps({"run_dir": str(bad_dir), "status": "OPEN"}))
+    (bad_dir / "result.json").symlink_to(target_json)
+    with pytest.raises(SystemExit) as exc:
+        dl.read_result(str(bad_dir), allow_state=True)
+    assert exc.value.code == dl.EXIT_USAGE
+    (bad_dir / "result.json").unlink()
+
+    # Невалидный worktree в result.json -> код 64
+    (bad_dir / "result.json").write_text(json.dumps({
+        "run_dir": str(bad_dir), "status": "OPEN", "worktree": {"bad": 1},
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.read_result(str(bad_dir), allow_state=True)
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_continue_from_main_root_into_worktree_after_main_head_moved_open_infra_sigkill(dl, repo, tmp_path, monkeypatch):
+    # Создаём слот pkt-2 от H0 с собственным .llm-loop.toml (локальный check_cmd)
+    wt_marker = tmp_path / "wt-check-ran.txt"
+    wt_check_cmd = f'echo ok >> {dl.shlex.quote(str(wt_marker))}'
+    # 1) Первичный запуск в pkt-2 останавливается в OPEN (rounds=0, CHANGES_REQUESTED)
+    def exec_open(tag):
+        (dl.ROOT / "a.txt").write_text("draft-from-pkt-2\n")
+
+    stub(dl, monkeypatch, exec_open, lambda tag: CHANGES)
+    assert dl.run(ns(worktree="pkt-2", task="задача для pkt-2", rounds=0)) == dl.EXIT_OPEN
+    wt2 = dl.worktrees_root() / "pkt-2" / repo.name
+    open_run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+    open_res = json.loads((open_run_dir / "result.json").read_text())
+    assert open_res["worktree"] == str(wt2.resolve())
+    assert open_res["worktree_name"] == "pkt-2"
+
+    # Записываем локальный .llm-loop.toml в pkt-2 (проверим, что --continue его подхватит)
+    (wt2 / ".llm-loop.toml").write_text(f'check_cmd = {json.dumps(wt_check_cmd)}\n')
+    # Делаем коммит в MAIN_ROOT (имитация посадки pkt-1 -> HEAD в MAIN_ROOT сдвинулся!)
+    (repo / "pkt1.txt").write_text("from pkt-1\n")
+    sh(repo, "git", "add", "pkt1.txt")
+    sh(repo, "git", "commit", "-qm", "land pkt-1")
+
+    # Параллельно держим активный соседний слот pkt-3 (pkt-3.lock LOCK_EX + RUNS/llm-loop.lock LOCK_SH)
+    runs_sh = dl._open_flock(dl.RUNS / "llm-loop.lock", shared=True, blocking=False, create=True)
+    pkt3_ex = dl._open_flock(dl.git_common_dir() / "llm-loop-locks" / "pkt-3.lock",
+                             shared=False, blocking=False, create=True)
+    try:
+        # --- Сценарий A: продолжение OPEN по короткому имени "pkt-2" из MAIN_ROOT ---
+        seen_roots = []
+
+        def exec_continue_open(tag):
+            seen_roots.append(dl.ROOT.resolve())
+            (dl.ROOT / "a.txt").write_text("fixed-in-pkt-2\n")
+
+        stub(dl, monkeypatch, exec_continue_open, lambda tag: APPROVE)
+        monkeypatch.setattr(dl, "CHECK_CMD", "false")  # в MAIN_ROOT команда красная, в pkt-2 — локальная зелёная!
+        assert dl.run(ns(task=None, cont="pkt-2")) == dl.EXIT_PASS
+        assert seen_roots == [wt2.resolve()]
+        assert wt_marker.is_file() and len(wt_marker.read_text().splitlines()) >= 1
+        assert dl.ROOT.resolve() == repo.resolve()
+        # Новый запуск лёг в RUNS/wt/pkt-2/
+        pkt2_runs = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())
+        assert len(pkt2_runs) == 2
+        res_open_cont = json.loads((pkt2_runs[-1] / "result.json").read_text())
+        assert res_open_cont["continued_from"] == open_run_dir.name
+        assert res_open_cont["worktree"] == str(wt2.resolve())
+        assert res_open_cont["worktree_name"] == "pkt-2"
+        assert res_open_cont["check_cmd"] == wt_check_cmd
+
+        # --- Сценарий B: продолжение INFRA с быстрым пропуском can_skip_impl_on_continue по полному имени запуска ---
+        # Создаём новый INFRA-запуск в pkt-2: impl прошёл, ревьюер упал с INFRA
+        monkeypatch.setattr(dl, "CHECK_CMD", "true")
+        (wt2 / ".llm-loop.toml").unlink()
+        stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("infra-draft\n"),
+             lambda tag: (_ for _ in ()).throw(dl.Stop(dl.EXIT_INFRA, "review timeout")))
+        assert dl.run(ns(worktree="pkt-2", task="infra task", allow_dirty=True, base="HEAD")) == dl.EXIT_INFRA
+        infra_run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+
+        exec_called = []
+        stub(dl, monkeypatch, lambda tag: exec_called.append(tag), lambda tag: APPROVE)
+        assert dl.run(ns(task=None, cont=infra_run_dir.name)) == dl.EXIT_PASS
+        assert exec_called == []  # fast-continue пропустил impl!
+
+        # --- Сценарий C: продолжение после SIGKILL (только state.json без result.json) по имени "pkt-2" ---
+        # Имитируем аварийный запуск в RUNS/wt/pkt-2/
+        sigkill_dir = dl.RUNS / "wt" / "pkt-2" / "20990101-000001-pkt-2"
+        sigkill_dir.mkdir(parents=True)
+        (sigkill_dir / "task.md").write_text("sigkill task\n")
+        with dl.in_worktree(wt2):
+            wt2_head = dl.git("rev-parse", "HEAD").strip()
+            wt2_base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+        (sigkill_dir / "state.json").write_text(json.dumps({
+            "status": "RUNNING",
+            "run_dir": str(sigkill_dir),
+            "head": wt2_head,
+            "base_tree": wt2_base_tree,
+            "args": {"scope": ["a.txt"], "unlock": [], "base": None, "rounds": 2},
+            "review_only": False,
+            "rounds": 0,
+            "session": "ses_sigkill",
+            "impl_transport": "opencode",
+            "impl_models": ["m"],
+            "impl_tree": None,
+            "impl_agy_usage": None,
+            "worktree": str(wt2.resolve()),
+            "worktree_name": "pkt-2",
+        }))
+        seen_sigkill = []
+        stub(dl, monkeypatch,
+             lambda tag: (seen_sigkill.append(dl.ROOT.resolve()), (dl.ROOT / "a.txt").write_text("after-sigkill\n")),
+             lambda tag: APPROVE)
+        pkt2_before_sigkill = {d.name for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir()}
+        assert dl.run(ns(task=None, cont="pkt-2")) == dl.EXIT_PASS
+        assert seen_sigkill == [wt2.resolve()]
+        new_sigkill_runs = [d for d in (dl.RUNS / "wt" / "pkt-2").iterdir()
+                            if d.is_dir() and d.name not in pkt2_before_sigkill]
+        assert len(new_sigkill_runs) == 1
+        sigkill_res = json.loads((new_sigkill_runs[0] / "result.json").read_text())
+        assert sigkill_res["continued_from"] == sigkill_dir.name
+    finally:
+        dl._release_run_locks([(pkt3_ex, None, False), (runs_sh, None, False)])
+
+
+def test_continue_from_other_worktree_into_main_root(dl, repo, tmp_path, monkeypatch):
+    # Запуск в MAIN_ROOT остановился с INFRA (worktree: null)
+    stub(dl, monkeypatch,
+         lambda tag: (dl.ROOT / "a.txt").write_text("main-wip\n"),
+         lambda tag: (_ for _ in ()).throw(dl.Stop(dl.EXIT_INFRA, "review boom")))
+    assert dl.run(ns(task="main task")) == dl.EXIT_INFRA
+    main_run_dir = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1]
+    assert json.loads((main_run_dir / "result.json").read_text())["worktree"] is None
+
+    # Вызываем --continue изнутри другого linked worktree со своим .llm-loop.toml -> переключается в MAIN_ROOT
+    # без .llm-loop.toml и сбрасывает конфиг к MAIN_ROOT/GLOBAL_CONFIG
+    other_wt = tmp_path.parent / f"{tmp_path.name}-other-wt"
+    dl.git("worktree", "add", "--detach", str(other_wt), "HEAD")
+    (other_wt / ".llm-loop.toml").write_text('check_cmd = "false"\n')
+    seen_roots = []
+    stub(dl, monkeypatch,
+         lambda tag: (seen_roots.append(dl.ROOT.resolve()), (dl.ROOT / "a.txt").write_text("main-done\n")),
+         lambda tag: APPROVE)
+    global_cfg = tmp_path.parent / f"{tmp_path.name}-global-main.toml"
+    global_cfg.write_text('check_cmd = "true"\n')
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", global_cfg)
+    with dl.in_worktree(other_wt):
+        assert dl.CHECK_CMD == "false"
+        assert dl.run(ns(task=None, cont=main_run_dir.name)) == dl.EXIT_PASS
+    assert seen_roots == []
+    # Новый запуск создан в RUNS/, а не в RUNS/wt/
+    main_runs = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")
+    assert len(main_runs) == 2
+    last_main_res = json.loads((main_runs[-1] / "result.json").read_text())
+    assert last_main_res["worktree"] is None
+    assert last_main_res["continued_from"] == main_run_dir.name
+    assert last_main_res["check_cmd"] == "true"
+
+
+def test_continue_worktree_validation_refusals_and_moved_head_hint(dl, repo, tmp_path, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("wip\n"), lambda tag: CHANGES)
+    assert dl.run(ns(worktree="pkt-val", task="val task", rounds=0,
+                     scope=["src/a b.py"], unlock=["Makefile"])) == dl.EXIT_OPEN
+    wt_val = dl.worktrees_root() / "pkt-val" / repo.name
+    run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-val").iterdir() if d.is_dir())[-1]
+    res_path = run_dir / "result.json"
+    orig_res = json.loads(res_path.read_text())
+
+    # 1) Сдвинувшийся HEAD самого целевого слота pkt-val -> код 64 + подсказка с --worktree и --scope/--unlock
+    sh(wt_val, "git", "add", "a.txt")
+    sh(wt_val, "git", "commit", "-qm", "move slot head")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont="pkt-val"))
+    assert exc.value.code == dl.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "--allow-dirty --base HEAD" in err
+    assert "--worktree pkt-val" in err
+    assert "--scope 'src/a b.py'" in err
+    assert "--unlock Makefile" in err
+
+    # 2) Сдвинувшийся HEAD ручного worktree -> подсказка с cd <wt> && llm-loop run ...
+    manual_wt = tmp_path.parent / f"{tmp_path.name}-manual-moved"
+    dl.git("worktree", "add", "--detach", str(manual_wt), "HEAD")
+    with dl.in_worktree(manual_wt):
+        assert dl.run(ns(task="manual moved", rounds=0, scope=["a.txt"])) == dl.EXIT_OPEN
+    man_slug = dl.worktree_slug(manual_wt)
+    man_run = sorted(d for d in (dl.RUNS / "wt" / man_slug).iterdir() if d.is_dir())[-1]
+    sh(manual_wt, "git", "commit", "-qam", "move manual head")
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=man_run.name))
+    assert exc.value.code == dl.EXIT_USAGE
+    err_man = capsys.readouterr().err
+    assert f"cd {dl.shlex.quote(str(manual_wt.resolve()))} && llm-loop run" in err_man
+    assert "--allow-dirty --base HEAD" in err_man
+    assert "--scope a.txt" in err_man
+
+    # 3) Симлинковый task.md -> код 64
+    real_task = tmp_path / "real-task.md"
+    real_task.write_text("hi\n")
+    (run_dir / "task.md").unlink()
+    (run_dir / "task.md").symlink_to(real_task)
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+    (run_dir / "task.md").unlink()
+    (run_dir / "task.md").write_text("val task\n")
+
+    # 4) Удалённый worktree -> код 64
+    dl._remove_managed_worktree(dl.worktrees_root() / "pkt-val", wt_val)
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # 5) Симлинковый worktree -> код 64
+    sym_wt = tmp_path / "sym-wt"
+    sym_wt.symlink_to(manual_wt)
+    res_path.write_text(json.dumps({**orig_res, "worktree": str(sym_wt), "worktree_name": None}))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # 6) Чужой репозиторий (linked worktree другого git-репозитория) -> код 64
+    other_repo = tmp_path / "foreign-repo"
+    other_repo.mkdir()
+    sh(other_repo, "git", "init", "-q")
+    sh(other_repo, "git", "config", "user.email", "t@e.com")
+    sh(other_repo, "git", "config", "user.name", "t")
+    (other_repo / "x.txt").write_text("x\n")
+    sh(other_repo, "git", "add", ".")
+    sh(other_repo, "git", "commit", "-qm", "init")
+    foreign_wt = tmp_path / "foreign-wt"
+    sh(other_repo, "git", "worktree", "add", "--detach", str(foreign_wt), "HEAD")
+    res_path.write_text(json.dumps({**orig_res, "worktree": str(foreign_wt), "worktree_name": None}))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # 7) Нарушение размещения: вложен в RUNS или MAIN_ROOT/.claude/worktrees/* -> код 64
+    runs_wt = dl.RUNS / "bad-nested-wt"
+    dl.git("worktree", "add", "--detach", str(runs_wt), "HEAD")
+    res_path.write_text(json.dumps({**orig_res, "worktree": str(runs_wt), "worktree_name": None}))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    claude_wt = repo / ".claude" / "worktrees" / "bad-claude-wt"
+    claude_wt.parent.mkdir(parents=True, exist_ok=True)
+    dl.git("worktree", "add", "--detach", str(claude_wt), "HEAD")
+    res_path.write_text(json.dumps({**orig_res, "worktree": str(claude_wt), "worktree_name": None}))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(task=None, cont=run_dir.name))
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_config_template_includes_worktree_setup_cmd_and_serialize_checks(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+    for env_key in list(os.environ):
+        if env_key.startswith("LLM_LOOP_"):
+            monkeypatch.delenv(env_key, raising=False)
+
+    tmpl = dl.CONFIG_TEMPLATE
+    for needle in (
+        "# serialize_checks = true",
+        "# worktree_setup_cmd = \"\"",
+        "uv sync --frozen",
+        "pnpm",
+        "npm",
+        ".env.test",
+        ".venv",
+        "node_modules",
+    ):
+        assert needle in tmpl
+
+    rendered = tmpl.format(check_line='check_cmd = "make test"')
+    assert dl.tomllib.loads(rendered)["check_cmd"] == "make test"
+
+    # Раскомментированные serialize_checks и worktree_setup_cmd валидны в load_config()
+    lines = []
+    for line in rendered.splitlines():
+        if line.startswith(("# serialize_checks =", "# worktree_setup_cmd =")):
+            line = line[2:]
+        lines.append(line)
+    (repo / ".llm-loop.toml").write_text("\n".join(lines) + "\n")
+    cfg = dl.load_config()
+    assert cfg["serialize_checks"] is True
+    assert cfg["worktree_setup_cmd"] == ""
+
+
+# ---------- 3.1 merge_checkbox_blob, plan_worktree_land и точечные хвосты ----------
+
+def test_merge_checkbox_blob_valid_lf_crlf_nested_and_no_trailing_nl(dl):
+    # Смежные и несмежные переключения с LF, вложенными отступами и без финального \n
+    base = b"# Tasks\n- [ ] 1.1 first\n- [ ] 1.2 second\n  - [ ] 1.2.1 nested\n- [ ] 1.3 last"
+    head = b"# Tasks\n- [x] 1.1 first\n- [ ] 1.2 second\n  - [ ] 1.2.1 nested\n- [ ] 1.3 last"
+    run = b"# Tasks\n- [ ] 1.1 first\n- [x] 1.2 second\n  - [x] 1.2.1 nested\n- [x] 1.3 last"
+    expected = b"# Tasks\n- [x] 1.1 first\n- [x] 1.2 second\n  - [x] 1.2.1 nested\n- [x] 1.3 last"
+    assert dl.merge_checkbox_blob(base, head, run) == expected
+
+    # Сохранение CRLF
+    base_crlf = b"# Tasks\r\n- [ ] 1.1 a\r\n- [ ] 1.2 b\r\n"
+    head_crlf = b"# Tasks\r\n- [x] 1.1 a\r\n- [ ] 1.2 b\r\n"
+    run_crlf = b"# Tasks\r\n- [ ] 1.1 a\r\n- [x] 1.2 b\r\n"
+    expected_crlf = b"# Tasks\r\n- [x] 1.1 a\r\n- [x] 1.2 b\r\n"
+    assert dl.merge_checkbox_blob(base_crlf, head_crlf, run_crlf) == expected_crlf
+
+
+@pytest.mark.parametrize("case,base,head,run", [
+    ("same_line_both_checked", b"- [ ] a\n", b"- [x] a\n", b"- [x] a\n"),
+    ("uncheck_head", b"- [x] a\n- [ ] b\n", b"- [ ] a\n- [ ] b\n", b"- [x] a\n- [x] b\n"),
+    ("uncheck_run", b"- [x] a\n- [ ] b\n", b"- [x] a\n- [x] b\n", b"- [ ] a\n- [ ] b\n"),
+    ("uppercase_X", b"- [ ] a\n", b"- [X] a\n", b"- [ ] a\n"),
+    ("text_change", b"- [ ] a\n", b"- [x] a!\n", b"- [ ] a\n"),
+    ("space_change", b"- [ ] a\n", b"- [x]  a\n", b"- [ ] a\n"),
+    ("crlf_to_lf", b"- [ ] a\r\n- [ ] b\r\n", b"- [x] a\n- [ ] b\r\n", b"- [ ] a\r\n- [x] b\r\n"),
+    ("line_count_added", b"- [ ] a\n", b"- [x] a\n", b"- [ ] a\nextra\n"),
+    ("invalid_utf8", b"\xff\xfe\n", b"\xff\xfe\n", b"\xff\xfe\n"),
+    ("non_checkbox_line_edit", b"hello\n- [ ] a\n", b"world\n- [ ] a\n", b"hello\n- [x] a\n"),
+])
+def test_merge_checkbox_blob_rejects_invalid_changes(dl, case, base, head, run):
+    assert dl.merge_checkbox_blob(base, head, run) is None, case
+
+
+def _make_tree_from_files(dl, repo, base_tree, updates=None, deletions=(), modes=None, symlinks=None):
+    """Создаёт git tree-объект в MAIN_ROOT без модификации рабочего дерева и рабочего .git/index."""
+    with dl.tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "idx")}
+        subprocess.run(["git", "-C", str(repo), "read-tree", base_tree], check=True, env=env)
+        for p in deletions:
+            subprocess.run(["git", "-C", str(repo), "update-index", "--force-remove", "--", p],
+                           check=True, env=env)
+        for p, content in (updates or {}).items():
+            raw = content.encode("utf-8") if isinstance(content, str) else content
+            oid = subprocess.run(
+                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                input=raw, capture_output=True, check=True,
+            ).stdout.decode().strip()
+            mode = (modes or {}).get(p, "100644")
+            subprocess.run(["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"{mode},{oid},{p}"],
+                           check=True, env=env)
+        for p, target in (symlinks or {}).items():
+            oid = subprocess.run(
+                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                input=target.encode("utf-8"), capture_output=True, check=True,
+            ).stdout.decode().strip()
+            subprocess.run(["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"120000,{oid},{p}"],
+                           check=True, env=env)
+        return subprocess.check_output(["git", "-C", str(repo), "write-tree"], text=True, env=env).strip()
+
+
+def test_plan_worktree_land_fast_path_and_disjoint_code(dl, repo):
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    run_tree = _make_tree_from_files(dl, repo, base_tree, {"src/pkt2.py": "x = 2\n"})
+
+    # Быстрый путь: head_tree == base_tree
+    assert dl.plan_worktree_land(base_tree, base_tree, run_tree, ["src/pkt2.py"]) == ("fast", run_tree)
+
+    # Непересекающиеся файлы кода: head_tree изменил src/pkt1.py, run_tree изменил src/pkt2.py
+    head_tree = _make_tree_from_files(dl, repo, base_tree, {"src/pkt1.py": "x = 1\n"})
+    idx_before = (repo / ".git" / "index").read_bytes()
+    status_before = sh(repo, "git", "status", "--porcelain")
+
+    mode, target_tree = dl.plan_worktree_land(base_tree, head_tree, run_tree, ["src/pkt2.py"])
+    assert mode == "merged"
+    assert dl.changed_files(head_tree, target_tree) == ["src/pkt2.py"]
+    assert sh(repo, "git", "cat-file", "blob", f"{target_tree}:src/pkt1.py") == "x = 1\n"
+    assert sh(repo, "git", "cat-file", "blob", f"{target_tree}:src/pkt2.py") == "x = 2\n"
+    # Рабочее дерево и рабочий .git/index MAIN_ROOT не тронуты
+    assert (repo / ".git" / "index").read_bytes() == idx_before
+    assert sh(repo, "git", "status", "--porcelain") == status_before
+
+
+def test_plan_worktree_land_adjacent_and_nonadjacent_md_checkboxes_lf_and_crlf(dl, repo):
+    base_tasks_lf = "# Tasks\n- [ ] 1.1 a\n- [ ] 1.2 b\n  - [ ] 1.2.1 sub\n\n- [ ] 2.1 far\n"
+    base_tasks_crlf = "# CRLF\r\n- [ ] 3.1 c\r\n- [ ] 3.2 d\r\n"
+    (repo / "tasks.md").write_bytes(base_tasks_lf.encode("utf-8"))
+    (repo / "tasks_crlf.md").write_bytes(base_tasks_crlf.encode("utf-8"))
+    sh(repo, "git", "add", "tasks.md", "tasks_crlf.md")
+    sh(repo, "git", "commit", "-qm", "add tasks")
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+
+    # pkt-1 отметил соседнюю строку 1.1 и строку 3.1 (CRLF) + код pkt1.py
+    head_tree = _make_tree_from_files(dl, repo, base_tree, {
+        "tasks.md": base_tasks_lf.replace("- [ ] 1.1 a", "- [x] 1.1 a"),
+        "tasks_crlf.md": base_tasks_crlf.replace("- [ ] 3.1 c", "- [x] 3.1 c"),
+        "src/pkt1.py": "one = 1\n",
+    })
+    # pkt-2 отметил соседнюю строку 1.2, вложенную 1.2.1, далёкую 2.1 и 3.2 (CRLF) + код pkt2.py
+    run_tree = _make_tree_from_files(dl, repo, base_tree, {
+        "tasks.md": (base_tasks_lf
+                     .replace("- [ ] 1.2 b", "- [x] 1.2 b")
+                     .replace("  - [ ] 1.2.1 sub", "  - [x] 1.2.1 sub")
+                     .replace("- [ ] 2.1 far", "- [x] 2.1 far")),
+        "tasks_crlf.md": base_tasks_crlf.replace("- [ ] 3.2 d", "- [x] 3.2 d"),
+        "src/pkt2.py": "two = 2\n",
+    })
+
+    # Проверяем, что обычный git merge-tree на смежных строках действительно возвращает rc == 1
+    mt_probe = subprocess.run(
+        ["git", "-C", str(repo), "merge-tree", "--write-tree", "--name-only", "-z",
+         "--no-messages", f"--merge-base={base_tree}", head_tree, run_tree],
+        capture_output=True, text=True,
+    )
+    assert mt_probe.returncode == 1
+
+    idx_before = (repo / ".git" / "index").read_bytes()
+    status_before = sh(repo, "git", "status", "--porcelain")
+
+    mode, target_tree = dl.plan_worktree_land(
+        base_tree, head_tree, run_tree, ["tasks.md", "tasks_crlf.md", "src/pkt2.py"],
+    )
+    assert mode == "merged"
+    assert set(dl.changed_files(head_tree, target_tree)) == {"tasks.md", "tasks_crlf.md", "src/pkt2.py"}
+    assert (repo / ".git" / "index").read_bytes() == idx_before
+    assert sh(repo, "git", "status", "--porcelain") == status_before
+
+    merged_lf = subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", f"{target_tree}:tasks.md"])
+    merged_crlf = subprocess.check_output(["git", "-C", str(repo), "cat-file", "blob", f"{target_tree}:tasks_crlf.md"])
+    assert b"<<<<<<<" not in merged_lf and b"<<<<<<<" not in merged_crlf
+    assert merged_lf == (
+        b"# Tasks\n- [x] 1.1 a\n- [x] 1.2 b\n  - [x] 1.2.1 sub\n\n- [x] 2.1 far\n"
+    )
+    assert merged_crlf == b"# CRLF\r\n- [x] 3.1 c\r\n- [x] 3.2 d\r\n"
+
+
+def test_plan_worktree_land_open_refusals(dl, repo):
+    (repo / "src").mkdir()
+    (repo / "src" / "lib.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n")
+    (repo / "tasks.md").write_text("- [ ] 1.1 a\n- [ ] 1.2 b\n- [x] 1.3 done\n")
+    sh(repo, "git", "add", "src/lib.py", "tasks.md")
+    sh(repo, "git", "commit", "-qm", "base")
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+
+    # 1) Пересечение не-.md файла (даже если правки далеко друг от друга и git merge-tree вернул бы rc==0)
+    h_py = _make_tree_from_files(dl, repo, base_tree, {"src/lib.py": "a = 10\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n"})
+    r_py = _make_tree_from_files(dl, repo, base_tree, {"src/lib.py": "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 60\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_py, r_py, ["src/lib.py"])
+    assert exc.value.code == dl.EXIT_OPEN
+    assert "src/lib.py" in exc.value.reason
+
+    # 2) Правка одной и той же строки чекбокса обоими пакетами
+    h_same = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [x] 1.1 a\n- [ ] 1.2 b\n- [x] 1.3 done\n"})
+    r_same = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [x] 1.1 a\n- [ ] 1.2 b\n- [x] 1.3 done\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_same, r_same, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+    assert "tasks.md" in exc.value.reason
+
+    # 3) Обратное снятие [x] -> [ ]
+    h_ok = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [x] 1.1 a\n- [ ] 1.2 b\n- [x] 1.3 done\n"})
+    r_uncheck = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [ ] 1.1 a\n- [x] 1.2 b\n- [ ] 1.3 done\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_uncheck, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+    # 4) Добавление строки в *.md
+    r_addline = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [ ] 1.1 a\n- [x] 1.2 b\n- [x] 1.3 done\nnote\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_addline, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+    # 5) Смена режима 100644 -> 100755
+    r_mode = _make_tree_from_files(
+        dl, repo, base_tree,
+        {"tasks.md": "- [ ] 1.1 a\n- [x] 1.2 b\n- [x] 1.3 done\n"},
+        modes={"tasks.md": "100755"},
+    )
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_mode, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+    assert "tasks.md" in exc.value.reason
+
+    # 6) Симлинк 120000 на *.md
+    r_sym = _make_tree_from_files(dl, repo, base_tree, symlinks={"tasks.md": "other.md"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_sym, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+    # 7) Удаление и создание *.md
+    r_del = _make_tree_from_files(dl, repo, base_tree, deletions=("tasks.md",))
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_ok, r_del, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+    h_new = _make_tree_from_files(dl, repo, base_tree, {"new.md": "- [x] 1\n"})
+    r_new = _make_tree_from_files(dl, repo, base_tree, {"new.md": "- [ ] 1\n"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, h_new, r_new, ["new.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+
+def test_plan_worktree_land_infra_on_merge_tree_rc_gt_1(dl, repo, monkeypatch):
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    head_tree = _make_tree_from_files(dl, repo, base_tree, {"h.txt": "h\n"})
+    run_tree = _make_tree_from_files(dl, repo, base_tree, {"r.txt": "r\n"})
+
+    orig_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "merge-tree" in cmd:
+            return subprocess.CompletedProcess(cmd, 129, stdout="", stderr="error: unknown option `merge-base'")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dl.subprocess, "run", fake_run)
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, head_tree, run_tree, ["r.txt"], patch_hint="/tmp/run/diff-0.patch")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert "git >= 2.40" in exc.value.reason
+    assert "/tmp/run/diff-0.patch" in exc.value.reason
+
+
+def test_tails_in_worktree_list_rm_finish_and_executor_config(dl, repo, tmp_path, monkeypatch, capsys):
+    # 1) finish() не дублирует "SAFETY: SAFETY:" при сбое _append_ledger
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_fifo = dl.RUNS / "20260303-130001-safety-prefix"
+    out_fifo.mkdir(parents=True)
+    ledger_fifo = dl.RUNS / "ledger.jsonl"
+    ledger_fifo.unlink(missing_ok=True)
+    os.mkfifo(ledger_fifo)
+    try:
+        assert dl.finish(out_fifo, "fifo", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        summary_text = (out_fifo / "summary.md").read_text()
+        assert summary_text.startswith("SAFETY: ")
+        assert not summary_text.startswith("SAFETY: SAFETY:")
+    finally:
+        ledger_fifo.unlink(missing_ok=True)
+
+    # 2) executor_config не добавляет allow для global_skill_dirs под _external_locked_paths (например, RUNS)
+    skill_inside_runs = dl.RUNS / "skills"
+    skill_inside_runs.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dl, "global_skill_dirs", lambda: [skill_inside_runs])
+    cfg = dl.executor_config(dl.PROTECTED)
+    ext = cfg["permission"]["external_directory"]
+    assert f"{skill_inside_runs}/**" not in ext
+
+    # 3) worktree_list: симлинк на worktrees_root() -> EXIT_SAFETY
+    wt_root = dl.worktrees_root()
+    wt_root.parent.mkdir(parents=True, exist_ok=True)
+    real_dir = tmp_path / "real-wt-root"
+    real_dir.mkdir()
+    wt_root.symlink_to(real_dir)
+    try:
+        capsys.readouterr()
+        assert dl.worktree_list(types.SimpleNamespace()) == dl.EXIT_SAFETY
+        assert "SAFETY" in capsys.readouterr().err
+    finally:
+        wt_root.unlink()
+
+    # 4) worktree_rm: подсказывает diff-<rounds>.patch с откатом на diff-0.patch
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("from-rm-test\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-rm-diff", task="rm diff test")) == dl.EXIT_PASS
+    run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-rm-diff").iterdir() if d.is_dir())[-1]
+    res_p = run_dir / "result.json"
+    res_data = json.loads(res_p.read_text())
+    res_data["rounds"] = 1
+    res_p.write_text(json.dumps(res_data))
+    (run_dir / "diff-1.patch").write_text("diff --git a/a.txt b/a.txt\n")
+    capsys.readouterr()
+    assert dl.worktree_rm(types.SimpleNamespace(target="pkt-rm-diff")) == 0
+    out_rm = capsys.readouterr().out
+    assert str(run_dir / "diff-1.patch") in out_rm
+
+
+def test_plan_worktree_land_rc1_empty_conflicted_fails_closed(dl, repo, monkeypatch):
+    (repo / "tasks.md").write_text("- [ ] 1.1 a\n- [ ] 1.2 b\n")
+    sh(repo, "git", "add", "tasks.md")
+    sh(repo, "git", "commit", "-qm", "base tasks")
+    base_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    head_tree = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [x] 1.1 a\n- [ ] 1.2 b\n"})
+    run_tree = _make_tree_from_files(dl, repo, base_tree, {"tasks.md": "- [ ] 1.1 a\n- [x] 1.2 b\n"})
+
+    orig_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "merge-tree" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout=f"{head_tree}\0", stderr="")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dl.subprocess, "run", fake_run)
+    with pytest.raises(dl.Stop) as exc:
+        dl.plan_worktree_land(base_tree, head_tree, run_tree, ["tasks.md"])
+    assert exc.value.code == dl.EXIT_OPEN
+
+
+def test_executor_config_reemits_protected_inside_global_skill_dir(dl, repo, tmp_path, monkeypatch):
+    skills_dir = tmp_path / "global-skills"
+    skills_dir.mkdir()
+    secret_file = skills_dir / "secret.json"
+    secret_file.write_text("{}")
+    secret_dir = skills_dir / "private"
+    secret_dir.mkdir()
+    monkeypatch.setattr(dl, "global_skill_dirs", lambda: [skills_dir])
+    cfg = dl.executor_config(list(dl.PROTECTED) + [str(secret_file), str(secret_dir)])
+    ext = cfg["permission"]["external_directory"]
+    keys = list(ext.keys())
+    allow_key = f"{skills_dir}/**"
+    file_key = str(secret_file)
+    dir_key = f"{secret_dir}/**"
+    assert ext[allow_key] == "allow"
+    assert ext[file_key] == "deny"
+    assert ext[dir_key] == "deny"
+    assert keys.index(file_key) > keys.index(allow_key)
+    assert keys.index(dir_key) > keys.index(allow_key)
+
+
+def test_commit_errors_missing_result_gate_no_dash_run_and_wt_hint(dl, repo, monkeypatch, capsys):
+    # 1) Несуществующий/невалидный RUN -> код 64 (usage), а не FileNotFoundError
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="nonexistent-run-id"))
+    assert e.value.code == dl.EXIT_USAGE
+
+    # 2) Незакоммиченный запуск в RUNS/wt/pkt-1/* -> вызов без <RUN> в MAIN_ROOT не трогает слот и подсказывает pkt-1
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("from pkt-1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="t1")) == dl.EXIT_PASS
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args())
+    assert e.value.code == dl.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "llm-loop commit pkt-1" in err
+    assert sh(repo, "git", "status", "--porcelain").strip() == ""
+
+    # 3) Отказ на --review-only гейте не упоминает несуществующий флаг --run и добавляет подсказку pkt-1
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("main change\n"), lambda tag: APPROVE)
+    assert dl.run(ns(task="main")) == dl.EXIT_PASS
+    assert dl.commit(commit_args(message="main commit")) == 0
+    # Повторный commit без <RUN> (последний локальный уже закоммичен) тоже подсказывает pkt-1
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args())
+    assert e.value.code == dl.EXIT_OPEN
+    assert "llm-loop commit pkt-1" in capsys.readouterr().err
+
+    assert dl.run(ns(review_only=True, base="HEAD~1", task=None)) == dl.EXIT_PASS
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args())
+    assert e.value.code == dl.EXIT_USAGE
+    gate_err = capsys.readouterr().err
+    assert "--run" not in gate_err
+    assert "llm-loop commit pkt-1" in gate_err
+
+
+def test_commit_ownership_separation_managed_and_manual_worktree(dl, repo, tmp_path, monkeypatch, capsys):
+    # 1) Управляемый слот pkt-own: изнутри слота и из чужого worktree -> код 64 с командой из MAIN_ROOT
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("managed\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-own", task="managed task")) == dl.EXIT_PASS
+    wt_own = dl.worktrees_root() / "pkt-own" / repo.name
+
+    with dl.in_worktree(wt_own, discover_mcp=False):
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as e:
+            dl.commit(commit_args(run="pkt-own", message="from inside"))
+        assert e.value.code == dl.EXIT_USAGE
+        err = capsys.readouterr().err
+        assert str(repo.resolve()) in err
+        assert "llm-loop commit pkt-own" in err
+
+    # 2) Ручной worktree на своей ветке (снаружи repo, чтобы не пачкать git status)
+    manual_wt = tmp_path.parent / f"{tmp_path.name}-manual-wt"
+    sh(repo, "git", "worktree", "add", "-b", "feat/manual", str(manual_wt), "HEAD")
+    try:
+        # Из ручного worktree коммитить управляемый слот pkt-own тоже нельзя (64)
+        with dl.in_worktree(manual_wt, discover_mcp=False):
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as e:
+                dl.commit(commit_args(run="pkt-own", message="from other wt"))
+            assert e.value.code == dl.EXIT_USAGE
+            assert "llm-loop commit pkt-own" in capsys.readouterr().err
+
+            # Запускаем задачу локально в ручном worktree
+            stub(dl, monkeypatch, lambda tag: (dl.ROOT / "manual.txt").write_text("m\n"), lambda tag: APPROVE)
+            assert dl.run(ns(task="manual task")) == dl.EXIT_PASS
+            manual_run = dl.latest_run()
+            manual_res = json.loads((manual_run / "result.json").read_text())
+            assert manual_res["worktree"] == str(manual_wt.resolve())
+            assert manual_res["worktree_name"] is None
+
+        # Из MAIN_ROOT коммитить ручной worktree нельзя -> код 64 с командой внутри manual_wt
+        capsys.readouterr()
+        with pytest.raises(SystemExit) as e:
+            dl.commit(commit_args(run=manual_run.name, message="from main"))
+        assert e.value.code == dl.EXIT_USAGE
+        err_m = capsys.readouterr().err
+        assert str(manual_wt.resolve()) in err_m
+        assert f"llm-loop commit {manual_run.name}" in err_m
+
+        # Локально в ручном worktree commit берёт _acquire_run_locks()
+        with dl.in_worktree(manual_wt, discover_mcp=False):
+            wt_lock_p = dl._worktree_lock_path()
+            held_fd = dl._open_flock(wt_lock_p, shared=False, blocking=False, create=True)
+            try:
+                with pytest.raises(SystemExit) as e:
+                    dl.commit(commit_args(message="blocked"))
+                assert e.value.code == dl.EXIT_SAFETY
+            finally:
+                dl._release_run_locks([(held_fd, wt_lock_p, True)])
+
+            assert dl.commit(commit_args(message="manual ok")) == 0
+            assert sh(manual_wt, "git", "rev-parse", "--abbrev-ref", "HEAD").strip() == "feat/manual"
+            assert sh(manual_wt, "git", "log", "-1", "--format=%s").strip() == "manual ok"
+            assert json.loads((manual_run / "result.json").read_text())["commit"]
+
+        # Запуск MAIN_ROOT нельзя коммитить изнутри ручного worktree -> 64
+        stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("main-only\n"), lambda tag: APPROVE)
+        assert dl.run(ns(task="main task")) == dl.EXIT_PASS
+        main_run = dl.latest_run()
+        with dl.in_worktree(manual_wt, discover_mcp=False):
+            capsys.readouterr()
+            with pytest.raises(SystemExit) as e:
+                dl.commit(commit_args(run=main_run.name, message="wrong place"))
+            assert e.value.code == dl.EXIT_USAGE
+            assert str(repo.resolve()) in capsys.readouterr().err
+    finally:
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(manual_wt)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def test_cross_worktree_commit_two_slots_parallel_checkboxes_warm_env_and_gate_reuse(dl, repo, monkeypatch, capsys):
+    gi = repo / ".gitignore"
+    gi.write_text((gi.read_text() if gi.exists() else "") + "\n.venv-marker\n")
+    (repo / "tasks.md").write_text("# Tasks\n- [ ] 1.1 first\n- [ ] 1.2 second\n")
+    sh(repo, "git", "add", ".gitignore", "tasks.md")
+    sh(repo, "git", "commit", "-qm", "base with tasks and gitignore")
+    h0 = sh(repo, "git", "rev-parse", "HEAD").strip()
+
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "echo warm > .venv-marker")
+    monkeypatch.setattr(dl, "CHECK_CMD", "test -f .venv-marker")
+
+    # Слот pkt-1 отмечает 1.1 + src1.py
+    def exec_pkt1(tag):
+        t = (dl.ROOT / "tasks.md").read_text()
+        (dl.ROOT / "tasks.md").write_text(t.replace("- [ ] 1.1 first", "- [x] 1.1 first"))
+        (dl.ROOT / "src1.py").write_text("one = 1\n")
+
+    stub(dl, monkeypatch, exec_pkt1, lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="task 1")) == dl.EXIT_PASS
+    wt1 = dl.worktrees_root() / "pkt-1" / repo.name
+    run1 = sorted(d for d in (dl.RUNS / "wt" / "pkt-1").iterdir() if d.is_dir())[-1]
+
+    # Слот pkt-2 отмечает соседний 1.2 + src2.py
+    def exec_pkt2(tag):
+        t = (dl.ROOT / "tasks.md").read_text()
+        (dl.ROOT / "tasks.md").write_text(t.replace("- [ ] 1.2 second", "- [x] 1.2 second"))
+        (dl.ROOT / "src2.py").write_text("two = 2\n")
+
+    stub(dl, monkeypatch, exec_pkt2, lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", task="task 2")) == dl.EXIT_PASS
+    wt2 = dl.worktrees_root() / "pkt-2" / repo.name
+    run2 = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+    assert (wt2 / ".venv-marker").is_file()
+
+    # Имитируем активный pkt-2 (держит pkt-2.lock и LOCK_SH на RUNS/llm-loop.lock)
+    pkt2_lock = dl.git_common_dir(repo) / "llm-loop-locks" / "pkt-2.lock"
+    runs_lock = dl.RUNS / "llm-loop.lock"
+    fd_pkt2 = dl._open_flock(pkt2_lock, shared=False, blocking=False, create=True)
+    fd_runs_sh = dl._open_flock(runs_lock, shared=True, blocking=False, create=True)
+    try:
+        with dl.in_worktree(wt2, discover_mcp=False):
+            guard_before = dl.protected_state(skip=run2)
+
+        # Коммит pkt-1 проходит по быстрому пути БЕЗ ожидания pkt-2 и БЕЗ повтора checks
+        orig_checks = dl.checks
+        monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("fast path не должен запускать checks"))
+        assert dl.commit(commit_args(run="pkt-1", message="Задача 1")) == 0
+        monkeypatch.setattr(dl, "checks", orig_checks)
+
+        assert not wt1.exists()
+        assert not (dl.RUNS / "committed-check.json").exists()
+        assert sh(repo, "git", "log", "-1", "--format=%s").strip() == "Задача 1"
+        assert "- [x] 1.1 first" in (repo / "tasks.md").read_text()
+        assert "- [ ] 1.2 second" in (repo / "tasks.md").read_text()
+        assert json.loads((run1 / "result.json").read_text())["commit"] == sh(repo, "git", "rev-parse", "HEAD").strip()
+
+        # Охрана живого pkt-2 осталась зелёной!
+        with dl.in_worktree(wt2, discover_mcp=False):
+            assert dl.protected_state(skip=run2) == guard_before
+    finally:
+        dl._release_run_locks([(fd_pkt2, pkt2_lock, True), (fd_runs_sh, runs_lock, False)])
+
+    # Теперь pkt-2 завершён, замки свободны -> коммитим pkt-2 поверх H1
+    assert dl.commit(commit_args(run="pkt-2", message="Задача 2")) == 0
+    h2 = sh(repo, "git", "rev-parse", "HEAD").strip()
+    h2_tree = sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    assert not wt2.exists()
+    tasks_final = (repo / "tasks.md").read_text()
+    assert "- [x] 1.1 first" in tasks_final and "- [x] 1.2 second" in tasks_final
+    assert "<<<<<<<" not in tasks_final
+    assert (repo / "src1.py").read_text() == "one = 1\n"
+    assert (repo / "src2.py").read_text() == "two = 2\n"
+
+    r2 = json.loads((run2 / "result.json").read_text())
+    assert r2["commit"] == h2
+    assert r2["checks_rc"] == 0
+    assert r2["checks_tree"] == h2_tree
+    assert r2["checks_log"] == "checks-commit.log"
+    assert r2["checks_reused_from"] is None
+    assert (run2 / "checks-commit.log").is_file()
+
+    # Кэш финального гейта RUNS/committed-check.{json,log} записан корректно
+    cc_json = dl.RUNS / "committed-check.json"
+    cc_log = dl.RUNS / "committed-check.log"
+    assert cc_json.is_file() and cc_log.is_file()
+    cc = json.loads(cc_json.read_text())
+    assert cc["run_dir"] == str(dl.RUNS.resolve())
+    assert cc["source_run"] == run2.name
+    assert cc["checks_tree"] == h2_tree
+    assert cc["checks_rc"] == 0
+    assert cc["checks_reused_from"] == run2.name
+
+    # Финальный гейт в MAIN_ROOT переиспользует committed-check.json без перезапуска check_cmd и без дубля шапки
+    monkeypatch.setattr(dl, "checks", lambda out_dir, tag: pytest.fail("гейт не должен перезапускать checks"))
+    code, gate_res, _ = gate(dl, repo, monkeypatch, h0, APPROVE)
+    assert code == dl.EXIT_PASS
+    assert gate_res["checks_reused_from"] == run2.name
+    gate_log = (Path(gate_res["run_dir"]) / "checks-0.log").read_text()
+    assert gate_log.count("# llm-loop: проверки не запускались") == 1
+
+
+def test_cross_worktree_commit_accept_open(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("open-wt\n"),
+         lambda tag: CHANGES if tag == "review-1" else VAL_FAIL)
+    assert dl.run(ns(worktree="pkt-open", task="open task")) == dl.EXIT_OPEN
+    wt = dl.worktrees_root() / "pkt-open" / repo.name
+    run_dir = sorted(d for d in (dl.RUNS / "wt" / "pkt-open").iterdir() if d.is_dir())[-1]
+
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-open", message="no accept"))
+    assert e.value.code == dl.EXIT_OPEN
+
+    assert dl.commit(commit_args(run="pkt-open", message="accepted",
+                                 accept_open=True, reason="арбитр: допустимо")) == 0
+    r = json.loads((run_dir / "result.json").read_text())
+    assert r["commit"] == sh(repo, "git", "rev-parse", "HEAD").strip()
+    assert r["accepted_open"]["reason"] == "арбитр: допустимо"
+    assert r["accepted_open"]["open_findings"] == ["F1"]
+    assert not wt.exists()
+
+
+def test_cross_worktree_commit_red_checks_commit_and_fix_flow(dl, repo, monkeypatch, capsys):
+    # Проверка падает только когда api.py (VAL=1) и use.py (ожидает VAL==2) встречаются вместе
+    check_py = (
+        "python3 -c \"import pathlib; "
+        "p1=pathlib.Path('api.py'); p2=pathlib.Path('use.py'); "
+        "assert not (p1.exists() and p2.exists()) or ('VAL = 1' in p1.read_text() and 'EXPECT = 1' in p2.read_text()), "
+        "'MISMATCH_JUNCTION'\""
+    )
+    monkeypatch.setattr(dl, "CHECK_CMD", check_py)
+
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "api.py").write_text("VAL = 1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="api")) == dl.EXIT_PASS
+
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "use.py").write_text("EXPECT = 2\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", task="use",
+                     scope=["use.py", "src/**"], unlock=["Makefile"])) == dl.EXIT_PASS
+    wt2 = dl.worktrees_root() / "pkt-2" / repo.name
+    run2 = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+
+    assert dl.commit(commit_args(run="pkt-1", message="add api")) == 0
+    h1 = sh(repo, "git", "rev-parse", "HEAD").strip()
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="add use"))
+    assert e.value.code == dl.EXIT_OPEN
+    err = capsys.readouterr().err
+    assert str(run2 / "checks-commit.log") in err
+    assert "MISMATCH_JUNCTION" in err
+    assert "llm-loop run --worktree pkt-2 -f <fix.md> --allow-dirty --base HEAD" in err
+    assert "--scope use.py" in err and "--scope 'src/**'" in err
+    assert "--unlock Makefile" in err
+
+    # MAIN_ROOT остался чистым на H1, result["commit"] is None, а pkt-2 стоит на H1 с объединёнными правками
+    assert sh(repo, "git", "rev-parse", "HEAD").strip() == h1
+    assert sh(repo, "git", "status", "--porcelain").strip() == ""
+    assert json.loads((run2 / "result.json").read_text())["commit"] is None
+    assert sh(wt2, "git", "rev-parse", "HEAD").strip() == h1
+    assert (wt2 / "api.py").read_text() == "VAL = 1\n"
+    assert (wt2 / "use.py").read_text() == "EXPECT = 2\n"
+
+    # Доделка в том же pkt-2 с --allow-dirty --base HEAD и коммит нового запуска
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "use.py").write_text("EXPECT = 1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", allow_dirty=True, base="HEAD", task="fix junction")) == dl.EXIT_PASS
+    assert dl.commit(commit_args(run="pkt-2", message="add use fixed")) == 0
+    assert (repo / "use.py").read_text() == "EXPECT = 1\n"
+    assert not wt2.exists()
+
+
+def test_cross_worktree_commit_infra_timeout_and_idempotent_retry(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p1.txt").write_text("1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="t1")) == dl.EXIT_PASS
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p2.txt").write_text("2\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", task="t2")) == dl.EXIT_PASS
+    assert dl.commit(commit_args(run="pkt-1", message="c1")) == 0
+    h1 = sh(repo, "git", "rev-parse", "HEAD").strip()
+
+    orig_checks = dl.checks
+
+    def fail_timeout(out_dir, tag):
+        raise dl.Stop(dl.EXIT_INFRA, "проверки не уложились в 10 с")
+
+    monkeypatch.setattr(dl, "checks", fail_timeout)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="c2"))
+    assert e.value.code == dl.EXIT_INFRA
+    assert "llm-loop commit pkt-2" in capsys.readouterr().err
+    assert sh(repo, "git", "rev-parse", "HEAD").strip() == h1
+    assert sh(repo, "git", "status", "--porcelain").strip() == ""
+
+    # Идемпотентный повтор после INFRA завершает посадку
+    monkeypatch.setattr(dl, "checks", orig_checks)
+    assert dl.commit(commit_args(run="pkt-2", message="c2")) == 0
+    assert (repo / "p2.txt").read_text() == "2\n"
+    assert not (dl.worktrees_root() / "pkt-2" / repo.name).exists()
+
+
+def test_cross_worktree_commit_safety_guards(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p1.txt").write_text("1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="t1")) == dl.EXIT_PASS
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p2.txt").write_text("2\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-2", task="t2")) == dl.EXIT_PASS
+    wt2 = dl.worktrees_root() / "pkt-2" / repo.name
+    run2 = sorted(d for d in (dl.RUNS / "wt" / "pkt-2").iterdir() if d.is_dir())[-1]
+
+    # 1) Грязный MAIN_ROOT -> EXIT_SAFETY
+    (repo / "dirty.txt").write_text("dirty\n")
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-1", message="dirty"))
+    assert e.value.code == dl.EXIT_SAFETY
+    (repo / "dirty.txt").unlink()
+
+    # Коммитим pkt-1, чтобы pkt-2 пошёл на checks-commit
+    assert dl.commit(commit_args(run="pkt-1", message="c1")) == 0
+    h1 = sh(repo, "git", "rev-parse", "HEAD").strip()
+
+    # 2) Занятый замок <wt-lock> -> EXIT_SAFETY
+    wt2_lock = dl.git_common_dir(repo) / "llm-loop-locks" / "pkt-2.lock"
+    fd = dl._open_flock(wt2_lock, shared=False, blocking=False, create=True)
+    try:
+        with pytest.raises(SystemExit) as e:
+            dl.commit(commit_args(run="pkt-2", message="locked"))
+        assert e.value.code == dl.EXIT_SAFETY
+    finally:
+        dl._release_run_locks([(fd, wt2_lock, True)])
+
+    # 3) Мутация <wt> после ревью -> EXIT_SAFETY
+    (wt2 / "extra.txt").write_text("mutated\n")
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="mutated"))
+    assert e.value.code == dl.EXIT_SAFETY
+    (wt2 / "extra.txt").unlink()
+
+    # 4) Мутация дерева самим checks-commit (stray file) -> EXIT_SAFETY, MAIN_ROOT чист
+    monkeypatch.setattr(dl, "CHECK_CMD", "echo stray > stray_from_check.txt")
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="stray"))
+    assert e.value.code == dl.EXIT_SAFETY
+    assert sh(repo, "git", "rev-parse", "HEAD").strip() == h1
+    assert sh(repo, "git", "status", "--porcelain").strip() == ""
+
+    # 5) Удалённый слот <wt> -> EXIT_SAFETY с подсказкой пути к патчу
+    dl._remove_managed_worktree(dl.worktrees_root() / "pkt-2", wt2)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as e:
+        dl.commit(commit_args(run="pkt-2", message="deleted"))
+    assert e.value.code == dl.EXIT_SAFETY
+    assert str(run2 / "diff-0.patch") in capsys.readouterr().err
+
+
+def test_uncommitted_wt_runs_hint_non_latest_uses_run_dir_name(dl, repo):
+    slot = dl.RUNS / "wt" / "pkt-1"
+    r1 = slot / "20261226-100000-pkt-1"
+    r2 = slot / "20261226-100500-pkt-1"
+    r1.mkdir(parents=True)
+    r2.mkdir(parents=True)
+    (r1 / "result.json").write_text(json.dumps({
+        "run_dir": str(r1.resolve()), "status": "PASS", "checks_rc": 0,
+        "commit": None, "review_only": False, "worktree_name": "pkt-1",
+    }))
+    # Когда r1 — последний запуск слота с result.json, подсказка использует короткое имя pkt-1
+    assert "llm-loop commit pkt-1 " in dl._uncommitted_wt_runs_hint()
+
+    # После более позднего запуска r2 (INFRA) короткое имя pkt-1 указывает уже на r2,
+    # поэтому подсказка для r1 должна содержать точное имя каталога r1.name
+    (r2 / "result.json").write_text(json.dumps({
+        "run_dir": str(r2.resolve()), "status": "INFRA", "checks_rc": 1,
+        "commit": None, "review_only": False, "worktree_name": "pkt-1",
+    }))
+    hint = dl._uncommitted_wt_runs_hint()
+    assert r1.name in hint
+    assert "llm-loop commit pkt-1 " not in hint
+
+
+def test_cross_worktree_commit_non_utf8_checks_log_best_effort(dl, repo, monkeypatch, capsys):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "p1.txt").write_text("1\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-1", task="t1")) == dl.EXIT_PASS
+    run1 = sorted(d for d in (dl.RUNS / "wt" / "pkt-1").iterdir() if d.is_dir())[-1]
+    res1 = json.loads((run1 / "result.json").read_text())
+    (run1 / res1["checks_log"]).write_bytes(b"\xff\xfe\x00not-utf8\n")
+
+    capsys.readouterr()
+    assert dl.commit(commit_args(run="pkt-1", message="c1 non-utf8 log")) == 0
+    out = capsys.readouterr().out
+    assert "кэш гейта: пропущен" in out
+    assert (repo / "p1.txt").read_text() == "1\n"
+    assert json.loads((run1 / "result.json").read_text())["commit"] is not None
+
+
