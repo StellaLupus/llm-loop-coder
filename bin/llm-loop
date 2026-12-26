@@ -111,6 +111,8 @@ DEFAULTS = {
     # Не гонять проверки повторно, если ровно это дерево уже прошло ту же команду проверок в прошлом запуске
     # (гейт, --skip-impl, --continue или повторный прогон). false — проверки всегда запускаются заново.
     "reuse_green_checks": True,
+    # Сериализация check_cmd между параллельными worktree одного репозитория через <git-common-dir>/llm-loop-checks.lock.
+    "serialize_checks": True,
     # llm-loop epic: порог автосжатия контекста сессии оркестратора (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k–1M;
     # пусто — не задавать) и её модель (пусто — модель claude по умолчанию).
     "epic_compact_window": "300k",
@@ -643,10 +645,66 @@ def epic_child_env(**extra):
     return env
 
 
+WORKTREE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def repo_slug():
+    return f"{MAIN_ROOT.name}-{hashlib.sha1(str(MAIN_ROOT).encode()).hexdigest()[:8]}"
+
+
+def worktrees_root():
+    return state_home() / "worktrees" / repo_slug()
+
+
+def git_common_dir(root=None):
+    cwd = ROOT if root is None else Path(root)
+    try:
+        out = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                      cwd=cwd, text=True, stderr=subprocess.DEVNULL).strip()
+        if out:
+            return Path(out).resolve()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pass
+    try:
+        rel = subprocess.check_output(["git", "rev-parse", "--git-common-dir"],
+                                      cwd=cwd, text=True, stderr=subprocess.DEVNULL).strip()
+        if rel:
+            p = Path(rel)
+            return (p if p.is_absolute() else (cwd / p)).resolve()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pass
+    return (MAIN_ROOT / ".git").resolve()
+
+
+def managed_worktree_name(root=None):
+    r = Path(ROOT if root is None else root)
+    rr = r.resolve()
+    if rr == MAIN_ROOT.resolve():
+        return None
+    try:
+        rel = rr.relative_to(worktrees_root().resolve())
+    except ValueError:
+        return None
+    if len(rel.parts) == 2 and rel.parts[1] == MAIN_ROOT.name and WORKTREE_NAME_RE.fullmatch(rel.parts[0]):
+        return rel.parts[0]
+    return None
+
+
+def worktree_slug(root=None):
+    r = Path(ROOT if root is None else root)
+    rr = r.resolve()
+    if rr == MAIN_ROOT.resolve() or (rr / ".git").is_dir():
+        return None
+    name = managed_worktree_name(rr)
+    if name is not None:
+        return name
+    return f"{rr.name}-{hashlib.sha1(str(rr).encode()).hexdigest()[:8]}"
+
+
 MAIN_ROOT = main_repo_root()
 # Журнал вне проекта: артефакты не попадают в снимки дерева и diff, исполнитель не листает чужие ревью,
 # а worktree одного репозитория делят ledger (stats, --after и повтор зелёных проверок видят все запуски).
-RUNS = state_home() / f"{MAIN_ROOT.name}-{hashlib.sha1(str(MAIN_ROOT).encode()).hexdigest()[:8]}"
+RUNS = state_home() / repo_slug()
 LEGACY_RUNS = MAIN_ROOT / ".llm-loop"
 # Настройки лежат вне git, поэтому в worktree их нет: берём из основного репозитория.
 CONFIG_FILE = ROOT / ".llm-loop.toml"
@@ -1030,7 +1088,7 @@ def apply_config(cfg, discover_mcp=True):
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
-    global REUSE_GREEN_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
+    global REUSE_GREEN_CHECKS, SERIALIZE_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
     global FORBIDDEN, FORBIDDEN_IGNORE, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
     global REVIEW_MODELS, GATE_REVIEW_MODELS, REVIEW_TIMEOUT, EPIC_TRANSPORT
     global AGY_SANDBOX, CLAUDE_SANDBOX, IMPL_BUDGET_USD, EXECUTOR_MCP_ALLOW
@@ -1044,6 +1102,7 @@ def apply_config(cfg, discover_mcp=True):
     TURN_TIMEOUT, REVIEW_TIMEOUT, CHECK_TIMEOUT = cfg["turn_timeout"], cfg["review_timeout"], cfg["check_timeout"]
     CLAUDE_TIMEOUT = REVIEW_TIMEOUT  # обратная совместимость для внешних вызовов и старых тестов
     CHECK_FIX_TURNS, REUSE_GREEN_CHECKS = cfg["check_fix_turns"], cfg["reuse_green_checks"]
+    SERIALIZE_CHECKS = cfg["serialize_checks"]
     CHECK_TIMEOUT_RETRIES = cfg["check_timeout_retries"]
     SHARED_SERVICE, IMPL_RULES = cfg["shared_service"], list(cfg["impl_rules"])
     EPIC_COMPACT_WINDOW, EPIC_MODEL = cfg["epic_compact_window"], cfg["epic_model"]
@@ -3799,31 +3858,62 @@ class CheckTimeout(Exception):
 
 
 def checks_once(out_dir, tag):
-    log(f"проверки: {CHECK_CMD}")
-    before, start = host_load(), time.monotonic()
-    with timed("checks"), open(out_dir / f"{tag}.log", "w") as f:
-        # Своя группа процессов: по таймауту убиваем и потомков sh (cargo, make), а не только саму оболочку.
-        proc = subprocess.Popen(CHECK_CMD, shell=True, cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL, stdout=f,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+    checks_lock_fd = None
+    if SERIALIZE_CHECKS and fcntl is not None:
+        checks_lock_path = git_common_dir() / "llm-loop-checks.lock"
         try:
-            rc = proc.wait(timeout=CHECK_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            write(out_dir, f"{tag}.timeout.txt", process_snapshot())  # до kill: нужны живые процессы
-            kill_group(proc)
-            proc.wait()
-            raise CheckTimeout()
-        except BaseException:
-            kill_group(proc)
-            proc.wait()
-            raise
-        finally:
-            # Нагрузка нужна и по таймауту/прерыванию: это как раз случай, когда важно знать, тормозила ли машина.
-            load = {"tag": tag, **load_during(before, host_load(), time.monotonic() - start)}
-            RUN["checks_load"].append(load)
-            stall = load.get("memory_stall_s", 0) + load.get("io_stall_s", 0)
-            if stall > 0.2 * load["s"]:
-                log(f"проверки шли {load['s']:.0f} с, из них машина ждала память/диск {stall:.0f} с "
-                    f"(swap {load.get('swap_used_mb', ['?'])[-1]} МБ, load {load.get('load1', ['?'])[-1]})")
+            checks_lock_fd = _open_flock(checks_lock_path, shared=False, blocking=False, create=True)
+        except BlockingIOError:
+            desc = _format_lock_holder(_read_lock_meta(checks_lock_path))
+            holder = f" ({desc})" if desc else ""
+            log(f"проверки: ожидание очереди на {checks_lock_path}{holder}")
+            wait_start = time.monotonic()
+            checks_lock_fd = _open_flock(checks_lock_path, shared=False, blocking=True, create=True)
+            waited = time.monotonic() - wait_start
+            RUN["timings"]["checks_wait"] = round(RUN["timings"].get("checks_wait", 0.0) + waited, 1)
+        _write_lock_fd(checks_lock_fd, (json.dumps({
+            "pid": os.getpid(),
+            "worktree": str(ROOT.resolve()),
+            "run_dir": str(out_dir),
+            "tag": tag,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }, ensure_ascii=False) + "\n").encode("utf-8"))
+    try:
+        log(f"проверки: {CHECK_CMD}")
+        before, start = host_load(), time.monotonic()
+        with timed("checks"), open(out_dir / f"{tag}.log", "w") as f:
+            # Своя группа процессов: по таймауту убиваем и потомков sh (cargo, make), а не только саму оболочку.
+            proc = subprocess.Popen(CHECK_CMD, shell=True, cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL, stdout=f,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                rc = proc.wait(timeout=CHECK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                write(out_dir, f"{tag}.timeout.txt", process_snapshot())  # до kill: нужны живые процессы
+                kill_group(proc)
+                proc.wait()
+                raise CheckTimeout()
+            except BaseException:
+                kill_group(proc)
+                proc.wait()
+                raise
+            finally:
+                # Нагрузка нужна и по таймауту/прерыванию: это как раз случай, когда важно знать, тормозила ли машина.
+                load = {"tag": tag, **load_during(before, host_load(), time.monotonic() - start)}
+                RUN["checks_load"].append(load)
+                stall = load.get("memory_stall_s", 0) + load.get("io_stall_s", 0)
+                if stall > 0.2 * load["s"]:
+                    log(f"проверки шли {load['s']:.0f} с, из них машина ждала память/диск {stall:.0f} с "
+                        f"(swap {load.get('swap_used_mb', ['?'])[-1]} МБ, load {load.get('load1', ['?'])[-1]})")
+    finally:
+        if checks_lock_fd is not None:
+            try:
+                fcntl.flock(checks_lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(checks_lock_fd)
+            except OSError:
+                pass
     RUN["checks_rc"] = rc
     tail = "\n".join((out_dir / f"{tag}.log").read_text().splitlines()[-80:])
     return rc, tail
@@ -4028,6 +4118,46 @@ def _current_impl_agy_usage():
     return None
 
 
+def atomic_write_json(path, data):
+    """Атомарно записывает JSON через O_CREAT | O_EXCL | O_NOFOLLOW временный файл и os.replace.
+    Отказывает с Stop(EXIT_SAFETY), если целевой путь или его родительский каталог — симлинк."""
+    path = Path(path)
+    if path.parent.is_symlink():
+        raise Stop(EXIT_SAFETY, f"SAFETY: каталог назначения {path.parent} — симлинк")
+    if path.is_symlink():
+        raise Stop(EXIT_SAFETY, f"SAFETY: отказ перезаписывать симлинк {path}")
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    fd = None
+    created = False
+    try:
+        fd = os.open(str(tmp), flags, 0o600)
+        created = True
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.close(fd)
+        fd = None
+        if path.is_symlink():
+            raise Stop(EXIT_SAFETY, f"SAFETY: отказ перезаписывать симлинк {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if created:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def write_state(out_dir):
     """Атомарно сохраняет чекпоинт state.json для --continue после SIGKILL."""
     state = {
@@ -4044,20 +4174,28 @@ def write_state(out_dir):
         "impl_tree": RUN.get("impl_tree"),
         "impl_agy_usage": _current_impl_agy_usage(),
     }
-    tmp = out_dir / f".state.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
-        os.replace(tmp, out_dir / "state.json")
+        atomic_write_json(out_dir / "state.json", state)
     except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        pass
 
 
 def write(out_dir, name, text):
     (out_dir / name).write_text(text)
     return text
+
+
+def _check_wt_journal_dirs(slug):
+    """Fail-closed проверка отсутствия симлинков на RUNS, RUNS/wt и RUNS/wt/<slug>."""
+    if RUNS.is_symlink():
+        raise Stop(EXIT_SAFETY, f"SAFETY: каталог журнала {RUNS} — симлинк")
+    if slug is not None:
+        wt_root = RUNS / "wt"
+        if wt_root.is_symlink():
+            raise Stop(EXIT_SAFETY, f"SAFETY: каталог поджурналов {wt_root} — симлинк")
+        slot_dir = wt_root / slug
+        if slot_dir.is_symlink():
+            raise Stop(EXIT_SAFETY, f"SAFETY: каталог поджурнала {slot_dir} — симлинк")
 
 
 def finish(out_dir, task, code, reason):
@@ -4089,6 +4227,7 @@ def finish(out_dir, task, code, reason):
          "git_diff_calls": rcov.get("git_diff_calls")}
         if isinstance(rcov, dict) else None
     )
+    slug = worktree_slug()
     result = {
         "status": status, "exit_code": code, "reason": reason,
         "task": task.strip().splitlines()[0][:120] if task.strip() else "",
@@ -4118,10 +4257,15 @@ def finish(out_dir, task, code, reason):
         "impl_agy_usage": impl_agy_usage,
         "safety_step": RUN.get("safety_step"), "safety_role": RUN.get("safety_role"),
         "short_circuit": RUN.get("short_circuit"),
-        "worktree": str(ROOT) if ROOT != MAIN_ROOT else None,
+        "worktree": str(ROOT.resolve()) if slug is not None else None,
         "commit": None, "accepted_open": None, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
-    write(out_dir, "result.json", json.dumps(result, ensure_ascii=False, indent=2))
+    try:
+        _check_wt_journal_dirs(slug)
+        atomic_write_json(out_dir / "result.json", result)
+    except Stop as e:
+        print(e.reason, file=sys.stderr, flush=True)
+        return e.code
     (out_dir / "state.json").unlink(missing_ok=True)
     sess = result["session"]
     impl_transport = result.get("impl_transport")
@@ -4138,49 +4282,156 @@ def finish(out_dir, task, code, reason):
         summary_lines.append(f"ревьюер: {result['reviewer']}")
     summary = "\n".join(summary_lines) + "\n"
     write(out_dir, "summary.md", summary)
-    RUNS.mkdir(parents=True, exist_ok=True)
-    with open(RUNS / "ledger.jsonl", "a") as f:
-        f.write(json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
-                                                     "executor_cost_usd", "review_cost_usd",
-                                                     "opencode_cost_usd", "tokens", "executor_tokens",
-                                                     "review_tokens",
-                                                     "session", "impl_transport", "reviewer", "review_transport",
-                                                     "run_dir", "review_only",
-                                                     "timings", "executor",
-                                                     "check_fixes", "retries", "diff_bytes",
-                                                     "raw_diff_bytes", "collapsed_files", "short_circuit",
-                                                     "read_coverage",
-                                                     "checks_reused_from", "checks_load", "impl_models",
-                                                     "check_timeouts", "worktree")},
-                           ensure_ascii=False) + "\n")
+    ledger_path = (RUNS / "wt" / slug / "ledger.jsonl") if slug is not None else (RUNS / "ledger.jsonl")
+    ledger_line = (json.dumps({k: result[k] for k in ("ts", "task", "status", "reason", "rounds", "cost_usd",
+                                                        "executor_cost_usd", "review_cost_usd",
+                                                        "opencode_cost_usd", "tokens", "executor_tokens",
+                                                        "review_tokens",
+                                                        "session", "impl_transport", "reviewer", "review_transport",
+                                                        "run_dir", "review_only",
+                                                        "timings", "executor",
+                                                        "check_fixes", "retries", "diff_bytes",
+                                                        "raw_diff_bytes", "collapsed_files", "short_circuit",
+                                                        "read_coverage",
+                                                        "checks_reused_from", "checks_load", "impl_models",
+                                                        "check_timeouts", "worktree")},
+                              ensure_ascii=False) + "\n").encode("utf-8")
+    ledger_flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                    | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    lfd = None
+    try:
+        _check_wt_journal_dirs(slug)
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        lfd = os.open(str(ledger_path), ledger_flags, 0o600)
+        if fcntl is not None:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+        view = memoryview(ledger_line)
+        while view:
+            written = os.write(lfd, view)
+            view = view[written:]
+    except Stop as e:
+        print(e.reason, file=sys.stderr, flush=True)
+        return e.code
+    except OSError as e:
+        err_msg = f"SAFETY: не удалось безопасно записать {ledger_path} ({e.strerror or e})"
+        result["status"] = "SAFETY"
+        result["exit_code"] = EXIT_SAFETY
+        result["reason"] = err_msg
+        try:
+            _check_wt_journal_dirs(slug)
+            atomic_write_json(out_dir / "result.json", result)
+        except (Stop, OSError):
+            pass
+        print(err_msg, file=sys.stderr, flush=True)
+        return EXIT_SAFETY
+    finally:
+        if lfd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
     print(summary)
     return code
 
 
-def _worktree_lock_path():
-    try:
-        return Path(git("rev-parse", "--path-format=absolute", "--git-path", "llm-loop.lock").strip())
-    except subprocess.CalledProcessError:
+def _open_flock(path, *, shared=False, blocking=False, create=True):
+    """Открывает файл с O_NOFOLLOW | O_CLOEXEC и захватывает fcntl.flock (LOCK_SH/LOCK_EX, blocking/LOCK_NB).
+    При BlockingIOError закрывает fd и пробрасывает BlockingIOError; при прочих OSError (в т.ч. ELOOP)
+    поднимает Stop(EXIT_SAFETY, ...). При fcntl is None возвращает None."""
+    if fcntl is None:
+        return None
+    path = Path(path)
+    if path.parent.is_symlink():
+        raise Stop(EXIT_SAFETY, f"SAFETY: каталог замка {path.parent} — симлинк")
+    if create:
         try:
-            rel = git("rev-parse", "--git-path", "llm-loop.lock").strip()
-            if rel:
-                p = Path(rel)
-                return p if p.is_absolute() else (ROOT / p).resolve()
-        except subprocess.CalledProcessError:
-            pass
-        return ROOT / ".git" / "llm-loop.lock"
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise Stop(EXIT_SAFETY, f"SAFETY: не удалось создать каталог замка {path.parent} ({e.strerror or e})")
+    base_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    if shared:
+        flags = os.O_RDONLY | (os.O_CREAT if create else 0) | base_flags
+    else:
+        flags = os.O_RDWR | (os.O_CREAT if create else 0) | base_flags
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError as e:
+        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно открыть файл замка {path} ({e.strerror or e})")
+    lock_op = (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | (0 if blocking else fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fd, lock_op)
+    except BlockingIOError:
+        os.close(fd)
+        raise
+    except OSError as e:
+        os.close(fd)
+        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось захватить замок {path} ({e.strerror or e})")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _worktree_lock_path():
+    slug = worktree_slug()
+    if slug is None:
+        return git_common_dir() / "llm-loop.lock"
+    return git_common_dir() / "llm-loop-locks" / f"{slug}.lock"
 
 
 def _read_lock_meta(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        data = json.loads(Path(path).read_text())
+        fd = os.open(str(path), flags)
+    except OSError:
+        return {}
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            data = json.loads(f.read())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
+def _probe_active_wt_locks():
+    """Опрашивает <git-common-dir>/llm-loop-locks/*.lock пробным LOCK_SH | LOCK_NB (O_RDONLY | O_NOFOLLOW)
+    и возвращает список (path, meta) для реально активных слотов."""
+    if fcntl is None:
+        return []
+    locks_dir = git_common_dir() / "llm-loop-locks"
+    if not locks_dir.is_dir() or locks_dir.is_symlink():
+        return []
+    active = []
+    for p in sorted(locks_dir.glob("*.lock"), key=lambda x: x.name):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            fd = _open_flock(p, shared=True, blocking=False, create=False)
+        except BlockingIOError:
+            active.append((p, _read_lock_meta(p)))
+            continue
+        except (Stop, OSError):
+            continue
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    return active
+
+
 def _release_run_locks(acquired):
-    for fd, _ in reversed(acquired):
+    for entry in reversed(acquired):
+        fd = entry[0]
         try:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -4201,61 +4452,80 @@ def _write_lock_fd(fd, payload):
         pass
 
 
+def _format_lock_holder(meta):
+    who = []
+    if meta.get("pid"):
+        who.append(f"PID {meta['pid']}")
+    if meta.get("tag"):
+        who.append(f"tag={meta['tag']}")
+    if meta.get("worktree"):
+        who.append(f"worktree={meta['worktree']}")
+    if meta.get("run_dir"):
+        who.append(f"run_dir={meta['run_dir']}")
+    if meta.get("started"):
+        who.append(f"started={meta['started']}")
+    return ", ".join(who)
+
+
 def _acquire_run_locks():
-    """Захватывает неблокирующие fcntl.flock(LOCK_EX | LOCK_NB) на <git-dir>/llm-loop.lock и RUNS/llm-loop.lock.
+    """Захватывает симметричную пару неблокирующих fcntl.flock:
+    - в MAIN_ROOT: LOCK_EX на <git-common-dir>/llm-loop.lock и LOCK_EX на RUNS/llm-loop.lock;
+    - в linked worktree: LOCK_EX на <git-common-dir>/llm-loop-locks/<wt-slug>.lock и LOCK_SH (O_RDONLY) на RUNS/llm-loop.lock.
     При конфликте или симлинке (O_NOFOLLOW) освобождает уже взятый замок и возвращает (None, сообщение для stderr)."""
     if fcntl is None:
         return [], None
+    is_linked = worktree_slug() is not None
     wt_lock = _worktree_lock_path()
     runs_lock = RUNS / "llm-loop.lock"
-    targets = [("worktree", wt_lock)]
-    if runs_lock.resolve() != wt_lock.resolve():
-        targets.append(("runs", runs_lock))
+    targets = [("worktree", wt_lock, False)]
+    if runs_lock.is_symlink() or runs_lock.resolve() != wt_lock.resolve():
+        targets.append(("runs", runs_lock, is_linked))
     acquired = []
-    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    init_payload = (json.dumps({"pid": os.getpid(), "started": time.strftime("%Y-%m-%dT%H:%M:%S")},
-                               ensure_ascii=False) + "\n").encode("utf-8")
-    for kind, path in targets:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    init_meta = {"pid": os.getpid(), "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if is_linked:
+        init_meta["worktree"] = str(ROOT.resolve())
+    init_payload = (json.dumps(init_meta, ensure_ascii=False) + "\n").encode("utf-8")
+    for kind, path, shared in targets:
         try:
-            fd = os.open(str(path), open_flags, 0o600)
-        except OSError as e:
+            fd = _open_flock(path, shared=shared, blocking=False, create=True)
+        except Stop as e:
             _release_run_locks(acquired)
-            return None, f"SAFETY: не удалось безопасно открыть файл замка {path} ({e.strerror or e})"
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return None, e.reason
         except BlockingIOError:
-            os.close(fd)
             _release_run_locks(acquired)
-            meta = _read_lock_meta(path)
-            who = []
-            if meta.get("pid"):
-                who.append(f"PID {meta['pid']}")
-            if meta.get("run_dir"):
-                who.append(f"run_dir={meta['run_dir']}")
-            if meta.get("started"):
-                who.append(f"started={meta['started']}")
-            holder = f" ({', '.join(who)})" if who else ""
+            holders = []
+            if kind == "runs" and not is_linked:
+                for lp, meta in _probe_active_wt_locks():
+                    desc = _format_lock_holder(meta)
+                    holders.append(f"{lp.stem}: {desc}" if desc else lp.stem)
+            if not holders:
+                desc = _format_lock_holder(_read_lock_meta(path))
+                if desc:
+                    holders.append(desc)
+            holder = f" ({'; '.join(holders)})" if holders else ""
             scope_msg = f"общий журнал RUNS ({path})" if kind == "runs" else f"worktree ({path})"
-            hint = (" Для параллельных запусков в разных git worktree задайте отдельный LLM_LOOP_HOME."
-                    if kind == "runs" else
-                    " Для параллельной работы используйте отдельный git worktree и раздельный LLM_LOOP_HOME.")
+            hint = (" Для параллельной работы используйте `llm-loop run --worktree <name>` "
+                    "или отдельный git worktree с раздельным LLM_LOOP_HOME.")
             return None, f"SAFETY: активен другой запуск llm-loop — занят {scope_msg}{holder}.{hint}"
         except Exception:
-            os.close(fd)
             _release_run_locks(acquired)
             raise
-        _write_lock_fd(fd, init_payload)
-        acquired.append((fd, path))
+        if not shared:
+            _write_lock_fd(fd, init_payload)
+        acquired.append((fd, path, not shared))
     return acquired, None
 
 
 def _write_run_locks(acquired, out_dir):
-    payload = (json.dumps({"pid": os.getpid(), "run_dir": str(out_dir),
-                           "started": time.strftime("%Y-%m-%dT%H:%M:%S")},
-                          ensure_ascii=False) + "\n").encode("utf-8")
-    for fd, _ in acquired:
-        _write_lock_fd(fd, payload)
+    meta = {"pid": os.getpid(), "run_dir": str(out_dir), "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if worktree_slug() is not None:
+        meta["worktree"] = str(ROOT.resolve())
+    payload = (json.dumps(meta, ensure_ascii=False) + "\n").encode("utf-8")
+    for entry in acquired:
+        fd = entry[0]
+        writable = entry[2] if len(entry) > 2 else True
+        if writable:
+            _write_lock_fd(fd, payload)
 
 
 def run(args):
@@ -4298,14 +4568,24 @@ def run(args):
     old = {}
     try:
         stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
-        out_dir = RUNS / stamp
+        slug = worktree_slug()
+        try:
+            _check_wt_journal_dirs(slug)
+        except Stop as e:
+            print(e.reason, file=sys.stderr, flush=True)
+            return e.code
+        if slug is None:
+            base_dir, prefix = RUNS, stamp
+        else:
+            base_dir, prefix = RUNS / "wt" / slug, f"{stamp}-{slug}"
+        out_dir = base_dir / prefix
         while True:  # быстрые повторы в одну секунду не должны падать на занятом имени
             try:
                 out_dir.mkdir(parents=True)
                 break
             except FileExistsError:
                 n += 1
-                out_dir = RUNS / f"{stamp}-{n}"
+                out_dir = base_dir / f"{prefix}-{n}"
         _write_run_locks(locks, out_dir)
         write(out_dir, "task.md", task)
         RUN.clear()
@@ -4329,20 +4609,105 @@ def run(args):
         _release_run_locks(locks)
 
 
-def run_path(run):
-    """Каталог запуска по аргументу: путь, имя запуска из журнала или (до `llm-loop migrate`) путь из .llm-loop/."""
+def _has_run_marker(d, allow_state=False):
+    res = d / "result.json"
+    if res.is_file() and not res.is_symlink():
+        return True
+    if allow_state:
+        st = d / "state.json"
+        if st.is_file() and not st.is_symlink():
+            return True
+    return False
+
+
+def iter_run_dirs(base=None, *, require_result=False, allow_state=False):
+    """Обходит каталоги запусков RUNS/* и RUNS/wt/*/* без перехода по симлинкам в хронологическом порядке
+    по ключу (d.name, str(d))."""
+    b = RUNS if base is None else Path(base)
+    if not b.is_dir() or b.is_symlink():
+        return []
+    dirs = []
+    for d in b.iterdir():
+        if d.name == "wt" or d.is_symlink() or not d.is_dir():
+            continue
+        if not require_result or _has_run_marker(d, allow_state=allow_state):
+            dirs.append(d)
+    wt_root = b / "wt"
+    if wt_root.is_dir() and not wt_root.is_symlink():
+        for slot in wt_root.iterdir():
+            if slot.is_symlink() or not slot.is_dir():
+                continue
+            for d in slot.iterdir():
+                if d.is_symlink() or not d.is_dir():
+                    continue
+                if not require_result or _has_run_marker(d, allow_state=allow_state):
+                    dirs.append(d)
+    return sorted(dirs, key=lambda d: (d.name, str(d)))
+
+
+def resolve_run_dir(run, base=None, allow_state=False):
+    """Разрешает аргумент запуска: путь, legacy-префикс .llm-loop/<имя>, точное имя каталога в RUNS/*
+    или RUNS/wt/*/* (неоднозначность -> 64), либо короткое имя слота <name> в его последний запуск."""
+    b = RUNS if base is None else Path(base)
     p = Path(run)
-    if not p.exists() and p.parts[:-1] in ((), (".llm-loop",)):
-        for base in (RUNS, LEGACY_RUNS):
-            if (base / p.name).is_dir():
-                return (base / p.name).resolve()
+    if p.parts[:-1] not in ((), (".llm-loop",)):
+        return p.resolve()
+    if p.exists():
+        if p.parts[:-1] == (".llm-loop",):
+            return p.resolve()
+        if p.is_dir() and not p.is_symlink() and _has_run_marker(p, allow_state=allow_state):
+            return p.resolve()
+    name = p.name
+    if name and name not in (".", "..", "wt"):
+        matches, seen = [], set()
+
+        def add_match(cand):
+            if cand.is_dir() and not cand.is_symlink():
+                res = cand.resolve()
+                if res not in seen:
+                    seen.add(res)
+                    matches.append(res)
+
+        if b.is_dir() and not b.is_symlink():
+            add_match(b / name)
+            wt_root = b / "wt"
+            if wt_root.is_dir() and not wt_root.is_symlink():
+                for slot in sorted(wt_root.iterdir(), key=lambda x: x.name):
+                    if slot.is_symlink() or not slot.is_dir():
+                        continue
+                    add_match(slot / name)
+        if base is None and LEGACY_RUNS != b and LEGACY_RUNS.is_dir() and not LEGACY_RUNS.is_symlink():
+            add_match(LEGACY_RUNS / name)
+        if len(matches) > 1:
+            usage(f"неоднозначное имя запуска {run!r}: найдено в нескольких поджурналах "
+                  f"({', '.join(str(m) for m in matches)}); укажите полный путь")
+        if len(matches) == 1:
+            return matches[0]
+    raw = str(run)
+    if "/" not in raw and "\\" not in raw and p.parts[:-1] == () and raw not in ("", ".", ".."):
+        wt_root = b / "wt"
+        slot_journal = wt_root / raw
+        if (wt_root.is_dir() and not wt_root.is_symlink()
+                and slot_journal.is_dir() and not slot_journal.is_symlink()):
+            slot_runs = [
+                d for d in slot_journal.iterdir()
+                if not d.is_symlink() and d.is_dir() and _has_run_marker(d, allow_state=allow_state)
+            ]
+            if slot_runs:
+                slot_runs.sort(key=lambda d: (d.name, str(d)))
+                return slot_runs[-1].resolve()
     return p.resolve()
+
+
+def run_path(run):
+    """Каталог запуска по аргументу: путь, имя запуска из журнала, имя слота или путь из .llm-loop/."""
+    return resolve_run_dir(run)
 
 
 def read_result(run, allow_state=False):
     """result.json запуска по пути к его каталогу (для --continue и --after); нет или чужой — ошибка вызова.
     При allow_state=True (только --continue) и FileNotFoundError на result.json пробует state.json (SIGKILL)."""
-    out_dir = run_path(run)
+    out_dir = resolve_run_dir(run, allow_state=allow_state)
     try:
         raw = (out_dir / "result.json").read_text()
     except FileNotFoundError:
@@ -4767,10 +5132,32 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
 
 
 def latest_run():
-    runs = sorted(p for p in RUNS.glob("*/result.json"))
-    if not runs:
+    cur_root = ROOT.resolve()
+    slug = worktree_slug()
+    is_main = (slug is None)
+    runs_resolved = RUNS.resolve()
+    own_slot_dir = (RUNS / "wt" / slug).resolve() if slug is not None else None
+    matched = []
+    for d in iter_run_dirs(require_result=True):
+        try:
+            r = json.loads((d / "result.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(r, dict):
+            continue
+        w = r.get("worktree")
+        if is_main:
+            if w is None and d.parent.resolve() == runs_resolved:
+                matched.append(d)
+        else:
+            if isinstance(w, str) and w:
+                if Path(w).resolve() == cur_root:
+                    matched.append(d)
+            elif own_slot_dir is not None and d.parent.resolve() == own_slot_dir:
+                matched.append(d)
+    if not matched:
         die(EXIT_USAGE, "нет запусков с result.json")
-    return runs[-1].parent
+    return matched[-1]
 
 
 def commit(args):
@@ -4824,9 +5211,27 @@ def commit(args):
 
 
 def ledger_rows(since=None):
-    ledger = RUNS / "ledger.jsonl"
-    rows = [json.loads(line) for line in ledger.read_text().splitlines() if line.strip()] if ledger.exists() else []
-    return [r for r in rows if not since or r.get("ts", "") >= since]
+    ledgers = []
+    top = RUNS / "ledger.jsonl"
+    if top.is_file() and not top.is_symlink():
+        ledgers.append(top)
+    wt_root = RUNS / "wt"
+    if wt_root.is_dir() and not wt_root.is_symlink():
+        for slot in sorted(wt_root.iterdir(), key=lambda x: x.name):
+            if slot.is_symlink() or not slot.is_dir():
+                continue
+            lf = slot / "ledger.jsonl"
+            if lf.is_file() and not lf.is_symlink():
+                ledgers.append(lf)
+    rows = []
+    for lf in ledgers:
+        for line in lf.read_text().splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+    if since:
+        rows = [r for r in rows if r.get("ts", "") >= since]
+    rows.sort(key=lambda r: r.get("ts", ""))
+    return rows
 
 
 def home(args):
@@ -4944,11 +5349,12 @@ def stats(args):
     else:
         print(f"время шагов, мин (запусков с данными: {len(timed_rows)}):")
         names = {"total": "всего", "impl": "ход исполнителя", "fix": "исправление проверок", "checks": "проверки",
+                 "checks_wait": "ожидание очереди проверок",
                  "review": "ревью", "respond": "ответ на ревью", "validate": "валидация"}
         for kind, name in names.items():
             vals = [r["timings"][kind] / 60 for r in timed_rows if kind in r["timings"]]
             if vals:
-                print(f"  {name:22} запусков {len(vals):3}  медиана {statistics.median(vals):5.1f}  "
+                print(f"  {name:26} запусков {len(vals):3}  медиана {statistics.median(vals):5.1f}  "
                       f"сумма {sum(vals) / 60:5.1f} ч")
         ex = [r.get("executor") or {} for r in timed_rows]
         print(f"внутри ходов исполнителя: shell {sum(e.get('shell_s', 0) for e in ex) / 3600:.1f} ч, "
@@ -5035,7 +5441,7 @@ def finding_text(text, fid):
 def leftovers(args):
     """Находки, пережившие PASS (не мешали вердикту, отклонены, приняты арбитром), — с текстом и ответом
     исполнителя: оркестратору не нужно перечитывать ревью каждого запуска и вести их список руками."""
-    dirs = [run_path(r) for r in args.runs] or sorted(p.parent for p in RUNS.glob("*/result.json"))
+    dirs = [resolve_run_dir(r) for r in args.runs] if args.runs else iter_run_dirs(require_result=True)
     shown = 0
     for out_dir in dirs:
         try:

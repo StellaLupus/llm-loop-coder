@@ -8033,3 +8033,420 @@ def test_compute_read_coverage_merges_agy_recovery_logs(dl, repo, tmp_path, monk
     assert dl.RUN["review_sides"][0]["read_coverage"]["ratio"] == 1.0
     assert dl.RUN["verdicts"][0]["read_coverage"]["ratio"] == 1.0
     assert not any("предупреждение:" in m for m in logged)
+
+
+# ---------- параллельные worktree: поджурнал RUNS/wt, RW-замки, serialize_checks ----------
+
+def test_run_lock_parallel_linked_worktrees_and_main_conflict(dl, repo, tmp_path, monkeypatch, capsys):
+    wt1 = tmp_path / "wt-par-1"
+    wt2 = tmp_path / "wt-par-2"
+    dl.git("worktree", "add", "--detach", str(wt1), "HEAD")
+    dl.git("worktree", "add", "--detach", str(wt2), "HEAD")
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+
+    # 1. Активный MAIN_ROOT блокирует linked worktree и НЕ создаёт RUNS/wt
+    main_locks, err = dl._acquire_run_locks()
+    assert err is None and len(main_locks) == 2
+    main_run_dir = dl.RUNS / "20260101-000001"
+    dl._write_run_locks(main_locks, main_run_dir)
+    try:
+        monkeypatch.setattr(dl, "ROOT", wt1)
+        rc = dl.run(ns(task="blocked by main", rounds=1))
+        err_out = capsys.readouterr().err
+        assert rc == dl.EXIT_SAFETY
+        assert f"PID {os.getpid()}" in err_out
+        assert str(main_run_dir) in err_out
+        assert "--worktree" in err_out and "LLM_LOOP_HOME" in err_out
+        assert not (dl.RUNS / "wt").exists()
+    finally:
+        monkeypatch.setattr(dl, "ROOT", repo)
+        dl._release_run_locks(main_locks)
+
+    # 2. Два разных linked worktree работают параллельно на общем RUNS (LOCK_SH на RUNS/llm-loop.lock)
+    runs_lock_before = (dl.RUNS / "llm-loop.lock").read_text()
+    monkeypatch.setattr(dl, "ROOT", wt1)
+    wt1_lock_path = dl._worktree_lock_path()
+    assert wt1_lock_path.parent.name == "llm-loop-locks"
+    locks1, err1 = dl._acquire_run_locks()
+    assert err1 is None and len(locks1) == 2
+    assert locks1[0][2] is True and locks1[1][2] is False
+    wt1_run_dir = dl.RUNS / "wt" / dl.worktree_slug(wt1) / "20260101-000002-wt1"
+    dl._write_run_locks(locks1, wt1_run_dir)
+    # linked worktree (LOCK_SH, O_RDONLY) не перезаписывает RUNS/llm-loop.lock
+    assert (dl.RUNS / "llm-loop.lock").read_text() == runs_lock_before
+    try:
+        # Повторный запуск в том же wt1 блокируется без создания RUNS/wt
+        locks1_dup, err1_dup = dl._acquire_run_locks()
+        assert locks1_dup is None and err1_dup is not None
+        assert f"PID {os.getpid()}" in err1_dup and str(wt1_run_dir) in err1_dup
+        assert "--worktree" in err1_dup and "LLM_LOOP_HOME" in err1_dup
+        assert not (dl.RUNS / "wt").exists()
+
+        # Второй linked worktree wt2 успешно берёт LOCK_SH на RUNS/llm-loop.lock + свой <slug>.lock
+        monkeypatch.setattr(dl, "ROOT", wt2)
+        wt2_lock_path = dl._worktree_lock_path()
+        assert wt2_lock_path != wt1_lock_path and wt2_lock_path.parent == wt1_lock_path.parent
+        locks2, err2 = dl._acquire_run_locks()
+        assert err2 is None and len(locks2) == 2
+        try:
+            # MAIN_ROOT блокируется активными слотами и опрашивает *.lock для диагностики PID/run_dir
+            monkeypatch.setattr(dl, "ROOT", repo)
+            locks_main_busy, err_main_busy = dl._acquire_run_locks()
+            assert locks_main_busy is None and err_main_busy is not None
+            assert f"PID {os.getpid()}" in err_main_busy
+            assert str(wt1_run_dir) in err_main_busy
+            assert "--worktree" in err_main_busy and "LLM_LOOP_HOME" in err_main_busy
+        finally:
+            dl._release_run_locks(locks2)
+    finally:
+        monkeypatch.setattr(dl, "ROOT", repo)
+        dl._release_run_locks(locks1)
+
+
+def test_run_lock_and_atomic_write_json_reject_symlinks(dl, repo, tmp_path, monkeypatch, capsys):
+    victim = tmp_path / "victim.json"
+    victim.write_text("KEEP_ME\n")
+
+    # _open_flock отклоняет симлинк с Stop(EXIT_SAFETY) без перезаписи цели, _read_lock_meta не идёт по симлинку
+    link_lock = tmp_path / "bad.lock"
+    link_lock.symlink_to(victim)
+    with pytest.raises(dl.Stop) as exc_lock:
+        dl._open_flock(link_lock, shared=False, blocking=False)
+    assert exc_lock.value.code == dl.EXIT_SAFETY
+    assert victim.read_text() == "KEEP_ME\n"
+    assert dl._read_lock_meta(link_lock) == {}
+
+    # RUNS/llm-loop.lock как симлинк на wt_lock не должен пропускаться дедупликацией
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    wt_lock = dl._worktree_lock_path()
+    wt_lock.parent.mkdir(parents=True, exist_ok=True)
+    wt_lock.touch()
+    runs_lock = dl.RUNS / "llm-loop.lock"
+    runs_lock.unlink(missing_ok=True)
+    runs_lock.symlink_to(wt_lock)
+    try:
+        locks_sym, err_sym = dl._acquire_run_locks()
+        assert locks_sym is None and err_sym is not None and "SAFETY:" in err_sym
+    finally:
+        runs_lock.unlink(missing_ok=True)
+
+    # atomic_write_json пишет корректно и отклоняет симлинк без перезаписи цели
+    normal_json = tmp_path / "ok.json"
+    dl.atomic_write_json(normal_json, {"a": 1})
+    assert json.loads(normal_json.read_text()) == {"a": 1}
+
+    link_json = tmp_path / "link.json"
+    link_json.symlink_to(victim)
+    with pytest.raises(dl.Stop) as exc_json:
+        dl.atomic_write_json(link_json, {"a": 2})
+    assert exc_json.value.code == dl.EXIT_SAFETY
+    assert victim.read_text() == "KEEP_ME\n"
+
+    # finish() при симлинке на result.json или ledger.jsonl возвращает EXIT_SAFETY (3) без traceback
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    out_res_sym = dl.RUNS / "sym-res"
+    out_res_sym.mkdir(parents=True, exist_ok=True)
+    (out_res_sym / "result.json").symlink_to(victim)
+    assert dl.finish(out_res_sym, "t", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+    assert "SAFETY:" in capsys.readouterr().err
+    assert victim.read_text() == "KEEP_ME\n"
+
+    out_led_sym = dl.RUNS / "sym-led"
+    out_led_sym.mkdir(parents=True, exist_ok=True)
+    ledger_link = dl.RUNS / "ledger.jsonl"
+    ledger_link.unlink(missing_ok=True)
+    ledger_link.symlink_to(victim)
+    try:
+        assert dl.finish(out_led_sym, "t", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert victim.read_text() == "KEEP_ME\n"
+        assert json.loads((out_led_sym / "result.json").read_text())["status"] == "SAFETY"
+    finally:
+        ledger_link.unlink(missing_ok=True)
+
+    # run() и finish() в linked worktree отклоняют симлинк на RUNS/wt и RUNS/wt/<slug> с EXIT_SAFETY без мутации цели
+    wt_sym = tmp_path / "wt-sym-check"
+    dl.git("worktree", "add", "--detach", str(wt_sym), "HEAD")
+    wt_sym_slug = dl.worktree_slug(wt_sym)
+    outside_dir = tmp_path / "outside-wt"
+    outside_dir.mkdir()
+    monkeypatch.setattr(dl, "ROOT", wt_sym)
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    wt_root_link = dl.RUNS / "wt"
+    wt_root_link.symlink_to(outside_dir)
+    try:
+        assert dl.run(ns(task="wt symlink", rounds=1)) == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert list(outside_dir.iterdir()) == []
+        # Прямой вызов finish() при симлинке RUNS/wt не пишет result.json/summary.md и не удаляет state.json в цели
+        ext_run = outside_dir / wt_sym_slug / "20260101-000000-sym"
+        ext_run.mkdir(parents=True)
+        (ext_run / "state.json").write_text('{"keep": true}')
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        assert dl.finish(wt_root_link / wt_sym_slug / "20260101-000000-sym", "t", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert not (ext_run / "result.json").exists() and not (ext_run / "summary.md").exists()
+        assert (ext_run / "state.json").read_text() == '{"keep": true}'
+        shutil.rmtree(outside_dir / wt_sym_slug)
+    finally:
+        wt_root_link.unlink(missing_ok=True)
+
+    wt_root_link.mkdir(parents=True, exist_ok=True)
+    slot_link = wt_root_link / wt_sym_slug
+    slot_link.symlink_to(outside_dir)
+    try:
+        assert dl.run(ns(task="slot symlink", rounds=1)) == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert list(outside_dir.iterdir()) == []
+        # Прямой вызов finish() при симлинке RUNS/wt/<slug> не пишет result.json/summary.md и не удаляет state.json в цели
+        ext_slot_run = outside_dir / "20260101-000001-sym"
+        ext_slot_run.mkdir()
+        (ext_slot_run / "state.json").write_text('{"keep": true}')
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        assert dl.finish(slot_link / "20260101-000001-sym", "t", dl.EXIT_PASS, "ok") == dl.EXIT_SAFETY
+        assert "SAFETY:" in capsys.readouterr().err
+        assert not (ext_slot_run / "result.json").exists() and not (ext_slot_run / "summary.md").exists()
+        assert (ext_slot_run / "state.json").read_text() == '{"keep": true}'
+    finally:
+        slot_link.unlink(missing_ok=True)
+        monkeypatch.setattr(dl, "ROOT", repo)
+
+    # checks_once отклоняет симлинк на <git-common-dir>/llm-loop-checks.lock с EXIT_SAFETY
+    checks_lock = dl.git_common_dir() / "llm-loop-checks.lock"
+    checks_lock.unlink(missing_ok=True)
+    checks_lock.symlink_to(victim)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "SERIALIZE_CHECKS", True)
+    out_dir = dl.RUNS / "sym-checks"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with pytest.raises(dl.Stop) as exc_chk:
+            dl.checks_once(out_dir, "checks-0")
+        assert exc_chk.value.code == dl.EXIT_SAFETY
+        assert victim.read_text() == "KEEP_ME\n"
+    finally:
+        checks_lock.unlink(missing_ok=True)
+
+
+def test_wt_ledger_run_path_latest_run_and_leftovers(dl, repo, tmp_path, monkeypatch, capsys):
+    # Создаём управляемый слот pkt-1 и запускаем в MAIN_ROOT + в pkt-1
+    managed_wt = dl.worktrees_root() / "pkt-1" / repo.name
+    managed_wt.parent.mkdir(parents=True, exist_ok=True)
+    dl.git("worktree", "add", "--detach", str(managed_wt), "HEAD")
+    assert dl.managed_worktree_name(managed_wt) == "pkt-1"
+    assert dl.worktree_slug(managed_wt) == "pkt-1"
+    assert dl.worktree_slug(repo) is None
+
+    # 1. Запуск в MAIN_ROOT
+    stub(dl, monkeypatch, edit_a(repo, "main-edit\n"), lambda tag: APPROVE)
+    assert dl.run(ns(task="main task", rounds=1)) == dl.EXIT_PASS
+    main_latest = dl.latest_run()
+    assert main_latest.parent == dl.RUNS
+
+    # 2. Запуск в управляемом worktree pkt-1
+    monkeypatch.setattr(dl, "ROOT", managed_wt)
+    # home() всегда печатает общий RUNS
+    capsys.readouterr()
+    dl.home(None)
+    assert capsys.readouterr().out.strip() == str(dl.RUNS)
+
+    review_with_leftover = (
+        "**F2 (nit) — a.txt: стиль**\nпоправить стиль\n\n"
+        "COVERAGE: full\nNONBLOCKING: F2\nVERDICT: APPROVE"
+    )
+    stub(dl, monkeypatch, edit_a(managed_wt, "wt-edit\n"), lambda tag: review_with_leftover)
+    assert dl.run(ns(task="wt task", rounds=1)) == dl.EXIT_PASS
+
+    wt_slot_dir = dl.RUNS / "wt" / "pkt-1"
+    assert (wt_slot_dir / "ledger.jsonl").is_file()
+    wt_runs = [d for d in wt_slot_dir.iterdir() if d.is_dir()]
+    assert len(wt_runs) == 1 and wt_runs[0].name.endswith("-pkt-1")
+
+    # latest_run() фильтрует по ROOT
+    assert dl.latest_run() == wt_runs[0]
+    monkeypatch.setattr(dl, "ROOT", repo)
+    assert dl.latest_run() == main_latest
+
+    # resolve_run_dir / run_path: точное имя, короткое имя слота без коллизии с ./pkt-1 в репо
+    (repo / "pkt-1").mkdir()
+    assert dl.run_path(wt_runs[0].name) == wt_runs[0].resolve()
+    assert dl.run_path("pkt-1") == wt_runs[0].resolve()
+
+    # Если локальная папка ./pkt-1 содержит result.json — приоритет у неё; state.json учитывается только при allow_state=True
+    (repo / "pkt-1" / "result.json").write_text(json.dumps({"status": "PASS"}))
+    assert dl.run_path("pkt-1") == (repo / "pkt-1").resolve()
+    (repo / "pkt-1" / "result.json").unlink()
+    (repo / "pkt-1" / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+    assert dl.resolve_run_dir("pkt-1", allow_state=False) == wt_runs[0].resolve()
+    assert dl.resolve_run_dir("pkt-1", allow_state=True) == (repo / "pkt-1").resolve()
+    (repo / "pkt-1" / "state.json").unlink()
+    assert dl.run_path("pkt-1") == wt_runs[0].resolve()
+
+    # Слот с одним state.json разрешается только при allow_state=True
+    state_only_run = dl.RUNS / "wt" / "pkt-state" / "20260203-000000-pkt-state"
+    state_only_run.mkdir(parents=True)
+    (state_only_run / "state.json").write_text(json.dumps({"status": "RUNNING"}))
+    assert dl.resolve_run_dir("pkt-state", allow_state=False) == (repo / "pkt-state").resolve()
+    assert dl.resolve_run_dir("pkt-state", allow_state=True) == state_only_run.resolve()
+
+    # Неоднозначное имя в двух поджурналах -> EXIT_USAGE (64)
+    dup_name = "20260202-120000"
+    (dl.RUNS / dup_name).mkdir(parents=True)
+    (dl.RUNS / "wt" / "pkt-1" / dup_name).mkdir(parents=True)
+    with pytest.raises(SystemExit) as exc_amb:
+        dl.run_path(dup_name)
+    assert exc_amb.value.code == dl.EXIT_USAGE
+
+    # Симлинки в RUNS/wt игнорируются в iter_run_dirs и leftovers
+    outside = tmp_path / "outside-run"
+    outside.mkdir()
+    (outside / "result.json").write_text(json.dumps({
+        "task": "evil", "status": "PASS", "ts": "2099-01-01T00:00:00",
+        "leftover_findings": ["F9"], "responses": [], "commit": None,
+    }))
+    (dl.RUNS / "wt" / "evil-slot").symlink_to(outside.parent)
+    (wt_slot_dir / "20990101-000000-sym").symlink_to(outside)
+    all_dirs = dl.iter_run_dirs(require_result=True)
+    assert outside not in [d.resolve() for d in all_dirs]
+    # Симлинковый каталог слота RUNS/wt/evil-slot не разрешается по короткому имени слота
+    assert dl.resolve_run_dir("evil-slot") == (repo / "evil-slot").resolve()
+
+    # leftovers по короткому имени слота и без аргументов
+    dl.leftovers(types.SimpleNamespace(runs=["pkt-1"], since=None))
+    out_slot = capsys.readouterr().out
+    assert "поправить стиль" in out_slot
+    dl.leftovers(types.SimpleNamespace(runs=[], since=None))
+    out_all = capsys.readouterr().out
+    assert "поправить стиль" in out_all and "evil" not in out_all
+
+
+def test_wt_ledger_aggregates_in_spent_and_stats_ignoring_symlinks(dl, repo, tmp_path, capsys):
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    (dl.RUNS / "ledger.jsonl").write_text(json.dumps({
+        "ts": "2026-03-01T10:00:00", "task": "main", "status": "PASS", "reason": "ok",
+        "cost_usd": 0.2, "timings": {"total": 60.0, "checks": 10.0},
+    }) + "\n")
+    wt1 = dl.RUNS / "wt" / "pkt-1"
+    wt2 = dl.RUNS / "wt" / "pkt-2"
+    wt1.mkdir(parents=True)
+    wt2.mkdir(parents=True)
+    (wt1 / "ledger.jsonl").write_text(json.dumps({
+        "ts": "2026-03-01T09:00:00", "task": "wt1", "status": "PASS", "reason": "ok",
+        "cost_usd": 0.3, "timings": {"total": 120.0, "checks": 20.0},
+    }) + "\n")
+    (wt2 / "ledger.jsonl").write_text(json.dumps({
+        "ts": "2026-03-01T11:00:00", "task": "wt2", "status": "PASS", "reason": "ok",
+        "cost_usd": 0.5, "timings": {"total": 180.0, "checks": 30.0, "checks_wait": 12.0},
+    }) + "\n")
+
+    # Симлинк на чужой ledger.jsonl должен игнорироваться
+    evil_ledger = tmp_path / "evil.jsonl"
+    evil_ledger.write_text(json.dumps({
+        "ts": "2026-03-01T12:00:00", "task": "evil", "status": "SAFETY", "reason": "bad",
+        "cost_usd": 99.0,
+    }) + "\n")
+    wt_evil = dl.RUNS / "wt" / "evil"
+    wt_evil.mkdir(parents=True)
+    (wt_evil / "ledger.jsonl").symlink_to(evil_ledger)
+
+    rows = dl.ledger_rows()
+    assert [r["task"] for r in rows] == ["wt1", "main", "wt2"]
+
+    dl.spent(types.SimpleNamespace(since=None))
+    spent_out = capsys.readouterr().out
+    assert "запусков: 3" in spent_out and "$1.00" in spent_out
+
+    dl.stats(types.SimpleNamespace(since=None))
+    stats_out = capsys.readouterr().out
+    assert "запусков: 3 (PASS 3)" in stats_out
+    assert "ожидание очереди проверок" in stats_out
+    assert "evil" not in stats_out
+
+
+def test_serialize_checks_queues_and_records_wait_without_eating_timeout(dl, repo, tmp_path, monkeypatch):
+    # Проверка конфига и env LLM_LOOP_SERIALIZE_CHECKS
+    assert dl.DEFAULTS["serialize_checks"] is True
+    monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", "0")
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.SERIALIZE_CHECKS is False
+    monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", "1")
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.SERIALIZE_CHECKS is True
+
+    # 1. Свободный замок: checks_wait не записывается, метаданные владельца пишутся
+    out1 = dl.RUNS / "chk-1"
+    out1.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+    rc, _ = dl.checks_once(out1, "checks-0")
+    assert rc == 0
+    assert "checks_wait" not in dl.RUN["timings"]
+    meta = json.loads((dl.git_common_dir() / "llm-loop-checks.lock").read_text())
+    assert meta["pid"] == os.getpid()
+    assert meta["run_dir"] == str(out1)
+    assert meta["tag"] == "checks-0"
+    assert meta["worktree"] == str(repo.resolve())
+
+    # 2. Занятый замок: ожидание не съедает CHECK_TIMEOUT и не искажает checks_load, checks_wait пишется
+    checks_lock = dl.git_common_dir() / "llm-loop-checks.lock"
+    holder = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, json, os, sys, time\n"
+            "p = sys.argv[1]\n"
+            "fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "os.ftruncate(fd, 0)\n"
+            "os.write(fd, json.dumps({'pid': os.getpid(), 'worktree': '/wt/a', 'run_dir': '/runs/a', 'tag': 'checks-0'}).encode())\n"
+            "print('HELD', flush=True)\n"
+            "time.sleep(0.5)\n"
+            "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "os.close(fd)\n"
+        ), str(checks_lock)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert holder.stdout.readline().strip() == "HELD"
+    try:
+        out2 = dl.RUNS / "chk-2"
+        out2.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        monkeypatch.setattr(dl, "CHECK_TIMEOUT", 0.4)
+        monkeypatch.setattr(dl, "CHECK_CMD", f"{dl.sys.executable} -c 'import time; time.sleep(0.15)'")
+        logged = []
+        monkeypatch.setattr(dl, "log", logged.append)
+        rc2, _ = dl.checks_once(out2, "checks-1")
+        assert rc2 == 0
+        assert any("ожидание очереди" in m and "tag=checks-0" in m and "/wt/a" in m and "/runs/a" in m for m in logged)
+        assert "checks_wait" in dl.RUN["timings"]
+        assert dl.RUN["timings"]["checks_wait"] >= 0.3
+        # Длительность самих проверок в checks_load не включает время ожидания замка (~0.5с)
+        assert dl.RUN["checks_load"][-1]["s"] < 0.4
+    finally:
+        holder.wait(timeout=5)
+
+    # 3. serialize_checks = False: проверки не ждут замок
+    holder2 = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "print('HELD2', flush=True)\n"
+            "time.sleep(2.0)\n"
+        ), str(checks_lock)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert holder2.stdout.readline().strip() == "HELD2"
+    try:
+        out3 = dl.RUNS / "chk-3"
+        out3.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        monkeypatch.setattr(dl, "SERIALIZE_CHECKS", False)
+        monkeypatch.setattr(dl, "CHECK_CMD", "true")
+        t0 = time.monotonic()
+        rc3, _ = dl.checks_once(out3, "checks-2")
+        elapsed = time.monotonic() - t0
+        assert rc3 == 0 and elapsed < 0.8
+        assert "checks_wait" not in dl.RUN["timings"]
+    finally:
+        holder2.kill()
+        holder2.wait(timeout=5)
+
