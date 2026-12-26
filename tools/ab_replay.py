@@ -72,50 +72,158 @@ def journal_of(repo, env):
     return Path(sh("llm-loop", "home", cwd=repo, env=env).stdout.strip())
 
 
+def iter_journal_run_dirs(journal):
+    """Обходит не-симлинковые каталоги запусков RUNS/* и RUNS/wt/*/* с обычным result.json."""
+    j = Path(journal)
+    if not j.is_dir() or j.is_symlink():
+        return []
+    dirs = []
+    for d in j.iterdir():
+        if d.name == "wt" or d.is_symlink() or not d.is_dir():
+            continue
+        res = d / "result.json"
+        if res.is_file() and not res.is_symlink():
+            dirs.append(d)
+    wt_root = j / "wt"
+    if wt_root.is_dir() and not wt_root.is_symlink():
+        for slot in wt_root.iterdir():
+            if slot.is_symlink() or not slot.is_dir():
+                continue
+            for d in slot.iterdir():
+                if d.is_symlink() or not d.is_dir():
+                    continue
+                res = d / "result.json"
+                if res.is_file() and not res.is_symlink():
+                    dirs.append(d)
+    return sorted(dirs, key=lambda d: (d.name, str(d)))
+
+
+def resolve_journal_run(journal, name):
+    """Разрешает имя запуска, путь или короткое имя слота <name> в RUNS/* или RUNS/wt/*/* без симлинков."""
+    raw = name.strip()
+    j = Path(journal)
+    if not raw:
+        sys.exit(f"пустое имя запуска в {journal}")
+    p = Path(raw)
+    if p.is_absolute() or "/" in raw or "\\" in raw:
+        cand = p if (p.is_absolute() or p.exists() or p.is_symlink()) else (j / p)
+        if cand != p:
+            cur = j
+            for part in p.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    sys.exit(f"запуск {raw!r} содержит симлинк")
+        res = cand / "result.json"
+        if cand.is_symlink() or not cand.is_dir() or res.is_symlink() or not res.is_file():
+            sys.exit(f"запуск {raw!r} не найден в {journal}")
+        return cand
+    matches = [d for d in iter_journal_run_dirs(j) if d.name == raw]
+    if len(matches) > 1:
+        sys.exit(f"неоднозначное имя запуска {raw!r}: {', '.join(str(m) for m in matches)}")
+    if len(matches) == 1:
+        return matches[0]
+    if raw not in (".", "..", "wt"):
+        wt_root = j / "wt"
+        slot_dir = wt_root / raw
+        if (wt_root.is_dir() and not wt_root.is_symlink()
+                and slot_dir.is_dir() and not slot_dir.is_symlink()):
+            slot_runs = [
+                d for d in slot_dir.iterdir()
+                if not d.is_symlink() and d.is_dir()
+                and (d / "result.json").is_file() and not (d / "result.json").is_symlink()
+            ]
+            if slot_runs:
+                slot_runs.sort(key=lambda d: (d.name, str(d)))
+                return slot_runs[-1]
+    sys.exit(f"запуск {raw!r} не найден в {journal}")
+
+
 def load_items(repo, journal, first, last):
     by = {}
-    for f in journal.glob("*/result.json"):
+    by_parent_name = {}
+    for run_dir in iter_journal_run_dirs(journal):
         try:
-            r = json.loads(f.read_text())
-        except ValueError:
+            r = json.loads((run_dir / "result.json").read_text())
+        except (OSError, ValueError):
             continue
+        by_parent_name[(run_dir.parent.resolve(), run_dir.name)] = (run_dir, r)
         if r.get("commit") and not r.get("review_only"):
-            by[r["commit"][:8]] = (f.parent, r)
+            by[r["commit"][:8]] = (run_dir, r)
     items = []
     for c in sh("git", "rev-list", "--reverse", f"{first}..{last}", cwd=repo).stdout.split():
         if c[:8] not in by:
             log(f"коммит {c[:8]} без запуска в журнале — пропускаю")
             continue
-        run_dir, r = by[c[:8]]
-        items.append({"commit": c, "parent": sh("git", "rev-parse", f"{c}^", cwd=repo).stdout.strip(),
-                      "run_dir": run_dir, "orig": r, "title": sh("git", "log", "-1", "--format=%s", c, cwd=repo).stdout.strip()[:90]})
+        last_dir, last_r = by[c[:8]]
+        orig_dir, orig_r = last_dir, last_r
+        visited = {orig_dir.resolve()}
+        while orig_r.get("continued_from"):
+            prev_name = Path(str(orig_r["continued_from"])).name
+            prev = by_parent_name.get((orig_dir.parent.resolve(), prev_name))
+            if not prev or prev[0].resolve() in visited:
+                break
+            orig_dir, orig_r = prev
+            visited.add(orig_dir.resolve())
+        commit_parent = sh("git", "rev-parse", f"{c}^", cwd=repo).stdout.strip()
+        base = orig_r.get("head")
+        if (isinstance(base, str) and base
+                and sh("git", "rev-parse", "--verify", base, cwd=repo, check=False).returncode == 0):
+            parent = base
+        else:
+            parent = commit_parent
+        item = {
+            "commit": c, "parent": parent, "commit_parent": commit_parent,
+            "run_dir": orig_dir, "orig": orig_r, "last": last_r,
+            "title": sh("git", "log", "-1", "--format=%s", c, cwd=repo).stdout.strip()[:90],
+        }
+        if last_dir != orig_dir:
+            item["chain_end"] = last_dir.name
+        items.append(item)
     return items
 
 
 def load_runs(repo, journal, names):
-    """Пункты по именам первых запусков. Если запуск остановился (OPEN/INFRA/SAFETY) и его продолжили через
-    --continue, итоговый коммит — у запуска цепочки; метрики «исходного» берём у первого запуска (там проблемы)."""
-    results = {}
-    for f in journal.glob("*/result.json"):
+    """Пункты по именам первых запусков или коротким именам слотов. Если запуск остановился (OPEN/INFRA/SAFETY)
+    и его продолжили через --continue, итоговый коммит — у запуска цепочки; метрики «исходного» берём у выбранного."""
+    all_runs = []
+    for d in iter_journal_run_dirs(journal):
         try:
-            results[f.parent.name] = (f.parent, json.loads(f.read_text()))
-        except ValueError:
+            all_runs.append((d.name, d, json.loads((d / "result.json").read_text())))
+        except (OSError, ValueError):
             pass
     items = []
-    for name in names:
-        run_dir, r = results[name]
-        cur, last = name, r
+    for raw in names:
+        name = raw.strip()
+        run_dir = resolve_journal_run(journal, name)
+        r = json.loads((run_dir / "result.json").read_text())
+        cur_name, cur_dir, last = run_dir.name, run_dir, r
+        visited = {run_dir.resolve()}
+        cur_parent = run_dir.parent.resolve()
         while not last.get("commit"):  # идём вперёд по --continue до коммита
-            nxt = [(n, x) for n, (d, x) in sorted(results.items()) if x.get("continued_from") == cur]
+            nxt = [(n, d, x) for n, d, x in all_runs
+                   if x.get("continued_from") == cur_name and d.resolve() not in visited]
+            same_sub = [t for t in nxt if t[1].parent.resolve() == cur_parent]
+            if same_sub:
+                nxt = same_sub
             if not nxt:
                 sys.exit(f"{name}: нет коммита в цепочке")
-            cur, last = nxt[-1]
-        commit, base = last["commit"], r["head"]
-        parent = sh("git", "rev-parse", f"{commit}^", cwd=repo).stdout.strip()
-        if parent != base:
-            log(f"{name}: родитель коммита {parent[:8]} не совпадает с head запуска {base[:8]} — беру head запуска")
-        items.append({"commit": commit, "parent": base, "run_dir": run_dir, "orig": r, "chain_end": cur,
-                      "title": sh("git", "log", "-1", "--format=%s", commit, cwd=repo).stdout.strip()[:90]})
+            cur_name, cur_dir, last = nxt[-1]
+            visited.add(cur_dir.resolve())
+        commit = last["commit"]
+        commit_parent = sh("git", "rev-parse", f"{commit}^", cwd=repo).stdout.strip()
+        base = r.get("head")
+        if (isinstance(base, str) and base
+                and sh("git", "rev-parse", "--verify", base, cwd=repo, check=False).returncode == 0):
+            parent = base
+        else:
+            parent = commit_parent
+        if parent != commit_parent:
+            log(f"{name}: родитель коммита {commit_parent[:8]} не совпадает с head запуска {parent[:8]} — беру head запуска")
+        items.append({
+            "commit": commit, "parent": parent, "commit_parent": commit_parent,
+            "run_dir": run_dir, "orig": r, "last": last, "chain_end": cur_name,
+            "title": sh("git", "log", "-1", "--format=%s", commit, cwd=repo).stdout.strip()[:90],
+        })
     return items
 
 
@@ -230,7 +338,16 @@ def replay_item(i, item, args, wt, env, out):
     sh("git", "add", "-A", cwd=wt)
     new_patch = sh("git", "diff", "--cached", "--no-color", "-D", item["parent"], cwd=wt).stdout
     sh("git", "reset", "-q", cwd=wt)
-    orig_patch = sh("git", "diff", "--no-color", "-D", item["parent"], item["commit"], cwd=wt).stdout
+    last = item.get("last") or item["orig"]
+    base_tree, tree = last.get("base_tree"), last.get("tree")
+    if (isinstance(base_tree, str) and base_tree
+            and isinstance(tree, str) and tree
+            and sh("git", "cat-file", "-e", f"{base_tree}^{{tree}}", cwd=wt, check=False).returncode == 0
+            and sh("git", "cat-file", "-e", f"{tree}^{{tree}}", cwd=wt, check=False).returncode == 0):
+        orig_patch = sh("git", "diff", "--no-color", "-D", base_tree, tree, cwd=wt).stdout
+    else:
+        commit_parent = item.get("commit_parent") or f"{item['commit']}^"
+        orig_patch = sh("git", "diff", "--no-color", "-D", commit_parent, item["commit"], cwd=wt).stdout
     (out / f"new-{i:02d}.patch").write_text(new_patch)
     (out / f"orig-{i:02d}.patch").write_text(orig_patch)
     row = {"i": i, "commit": item["commit"][:8], "title": item["title"], "wall_s": round(wall),

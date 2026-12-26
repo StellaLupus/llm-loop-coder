@@ -387,33 +387,47 @@ def resolve_task(task, verify_diff0=False):
     if not (repo / ".git").exists():
         raise RuntimeError(f"{task['id']}: репозиторий не найден: {repo}")
     jdir = journal_of(repo)
-    run_dir = jdir / task["run"]
+    dl = load_dl()
+    try:
+        run_dir = dl.resolve_run_dir(task["run"], base=jdir)
+    except SystemExit as e:
+        raise RuntimeError(f"{task['id']}: неоднозначное имя запуска {task['run']!r} ({e})") from None
     res_file = run_dir / "result.json"
-    if not res_file.exists():
+    if res_file.is_symlink() or not res_file.is_file():
         raise RuntimeError(f"{task['id']}: запуск не найден: {res_file}")
     orig = json.loads(res_file.read_text())
-    cur_name, last = task["run"], orig
+    cur_name, last = run_dir.name, orig
     if not last.get("commit"):
-        all_res = {}
-        for f in jdir.glob("*/result.json"):
+        all_runs = []
+        for d in dl.iter_run_dirs(base=jdir, require_result=True):
+            rp = d / "result.json"
+            if d.is_symlink() or rp.is_symlink() or not rp.is_file():
+                continue
             try:
-                all_res[f.parent.name] = json.loads(f.read_text())
-            except ValueError:
+                all_runs.append((d.name, d, json.loads(rp.read_text())))
+            except (OSError, ValueError):
                 pass
-        visited = {cur_name}
+        visited = {run_dir.resolve()}
+        cur_parent = run_dir.parent.resolve()
         while not last.get("commit"):
-            nxt = [(n, x) for n, x in sorted(all_res.items())
-                   if x.get("continued_from") == cur_name and n not in visited]
+            nxt = [(n, d, x) for n, d, x in all_runs
+                   if x.get("continued_from") == cur_name and d.resolve() not in visited]
+            same_sub = [t for t in nxt if t[1].parent.resolve() == cur_parent]
+            if same_sub:
+                nxt = same_sub
             if not nxt:
                 raise RuntimeError(f"{task['id']}: у запуска {task['run']} нет коммита в цепочке")
-            cur_name, last = nxt[-1]
-            visited.add(cur_name)
+            cur_name, cur_dir, last = nxt[-1]
+            visited.add(cur_dir.resolve())
     commit = last["commit"]
     p_chk = sh("git", "rev-parse", "--verify", f"{commit}^", cwd=repo, check=False)
     if p_chk.returncode != 0:
         raise RuntimeError(f"{task['id']}: родитель коммита {commit[:8]} не найден в git")
-    parent = orig.get("head") or p_chk.stdout.strip()
-    if sh("git", "rev-parse", "--verify", parent, cwd=repo, check=False).returncode != 0:
+    orig_head = orig.get("head")
+    if (isinstance(orig_head, str) and orig_head
+            and sh("git", "rev-parse", "--verify", orig_head, cwd=repo, check=False).returncode == 0):
+        parent = orig_head
+    else:
         parent = p_chk.stdout.strip()
     task_file = run_dir / "task.md"
     if not task_file.exists():
