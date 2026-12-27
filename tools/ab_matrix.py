@@ -134,12 +134,18 @@ def worktree_path(worktree_root, repo_path):
     return Path(worktree_root) / h / p.name
 
 
+_DL_MOD = None
+
+
 def load_dl():
-    """Загружает bin/llm-loop как модуль ради общих промптов, парсеров и read-only настроек."""
-    loader = importlib.machinery.SourceFileLoader("llm_loop_ab_mod", str(TOOL))
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(mod)
-    return mod
+    """Загружает bin/llm-loop как модуль с кэшированием ради общих промптов, парсеров и read-only настроек."""
+    global _DL_MOD
+    if _DL_MOD is None:
+        loader = importlib.machinery.SourceFileLoader("llm_loop_ab_mod", str(TOOL))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        _DL_MOD = mod
+    return _DL_MOD
 
 
 def parse_model_spec(spec):
@@ -381,39 +387,102 @@ def check_diff0_applies(repo, parent, diff0_path):
         return chk.returncode == 0, chk.stderr.strip()[:200]
 
 
+def iter_journal_run_dirs(journal):
+    """Обходит не-симлинковые каталоги запусков jdir/* и jdir/wt/*/* с обычным result.json."""
+    j = Path(journal)
+    if not j.is_dir() or j.is_symlink():
+        return []
+    dirs = []
+    for d in j.iterdir():
+        if d.name == "wt" or d.is_symlink() or not d.is_dir():
+            continue
+        res = d / "result.json"
+        if res.is_file() and not res.is_symlink():
+            dirs.append(d)
+    wt_root = j / "wt"
+    if wt_root.is_dir() and not wt_root.is_symlink():
+        for slot in wt_root.iterdir():
+            if slot.is_symlink() or not slot.is_dir():
+                continue
+            for d in slot.iterdir():
+                if d.is_symlink() or not d.is_dir():
+                    continue
+                res = d / "result.json"
+                if res.is_file() and not res.is_symlink():
+                    dirs.append(d)
+    return sorted(dirs, key=lambda d: (d.name, str(d)))
+
+
+def resolve_journal_run_dir(journal, run_name, task_id):
+    """Разрешает имя запуска или короткое имя слота <name> строго внутри jdir без load_dl() и без проверки cwd."""
+    raw = str(run_name).strip()
+    j = Path(journal)
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw:
+        raise RuntimeError(f"{task_id}: запуск не найден: {j / raw / 'result.json'}")
+    runs = iter_journal_run_dirs(j)
+    matches = [d for d in runs if d.name == raw]
+    if len(matches) > 1:
+        raise RuntimeError(f"{task_id}: неоднозначное имя запуска {raw!r}: {', '.join(str(m) for m in matches)}")
+    if len(matches) == 1:
+        return matches[0].resolve()
+    wt_root = j / "wt"
+    slot_dir = wt_root / raw
+    if (not j.is_symlink() and wt_root.is_dir() and not wt_root.is_symlink()
+            and slot_dir.is_dir() and not slot_dir.is_symlink()):
+        slot_runs = [d for d in runs if d.parent == slot_dir]
+        if slot_runs:
+            slot_runs.sort(key=lambda d: (d.name, str(d)))
+            return slot_runs[-1].resolve()
+    raise RuntimeError(f"{task_id}: запуск не найден: {j / raw / 'result.json'}")
+
+
 def resolve_task(task, verify_diff0=False):
     """Загружает метаданные исходного запуска из журнала репозитория и проверяет git-коммиты."""
     repo = task["repo_path"]
     if not (repo / ".git").exists():
         raise RuntimeError(f"{task['id']}: репозиторий не найден: {repo}")
     jdir = journal_of(repo)
-    run_dir = jdir / task["run"]
+    run_dir = resolve_journal_run_dir(jdir, task["run"], task["id"])
     res_file = run_dir / "result.json"
-    if not res_file.exists():
+    if res_file.is_symlink() or not res_file.is_file():
         raise RuntimeError(f"{task['id']}: запуск не найден: {res_file}")
     orig = json.loads(res_file.read_text())
-    cur_name, last = task["run"], orig
+    if not isinstance(orig, dict):
+        raise RuntimeError(f"{task['id']}: некорректный result.json: {res_file}")
+    cur_name, last = run_dir.name, orig
     if not last.get("commit"):
-        all_res = {}
-        for f in jdir.glob("*/result.json"):
+        all_runs = []
+        for d in iter_journal_run_dirs(jdir):
+            rp = d / "result.json"
             try:
-                all_res[f.parent.name] = json.loads(f.read_text())
-            except ValueError:
+                data = json.loads(rp.read_text())
+                if isinstance(data, dict):
+                    all_runs.append((d.name, d, data))
+            except (OSError, ValueError):
                 pass
-        visited = {cur_name}
+        visited = {run_dir.resolve()}
+        cur_parent = run_dir.parent.resolve()
         while not last.get("commit"):
-            nxt = [(n, x) for n, x in sorted(all_res.items())
-                   if x.get("continued_from") == cur_name and n not in visited]
+            nxt = [
+                (n, d, x) for n, d, x in all_runs
+                if isinstance(x, dict)
+                and x.get("continued_from") == cur_name
+                and d.parent.resolve() == cur_parent
+                and d.resolve() not in visited
+            ]
             if not nxt:
                 raise RuntimeError(f"{task['id']}: у запуска {task['run']} нет коммита в цепочке")
-            cur_name, last = nxt[-1]
-            visited.add(cur_name)
+            cur_name, cur_dir, last = nxt[-1]
+            visited.add(cur_dir.resolve())
     commit = last["commit"]
     p_chk = sh("git", "rev-parse", "--verify", f"{commit}^", cwd=repo, check=False)
     if p_chk.returncode != 0:
         raise RuntimeError(f"{task['id']}: родитель коммита {commit[:8]} не найден в git")
-    parent = orig.get("head") or p_chk.stdout.strip()
-    if sh("git", "rev-parse", "--verify", parent, cwd=repo, check=False).returncode != 0:
+    orig_head = orig.get("head")
+    if (isinstance(orig_head, str) and orig_head
+            and sh("git", "rev-parse", "--verify", f"{orig_head}^{{commit}}", cwd=repo, check=False).returncode == 0):
+        parent = orig_head
+    else:
         parent = p_chk.stdout.strip()
     task_file = run_dir / "task.md"
     if not task_file.exists():
@@ -893,6 +962,11 @@ def run_impl_cell(task, cand, suite, wt, repo_cfg, cell_dir, out_dir):
     return meta
 
 
+def read_base_review_rules(repo, base, max_chars=8192):
+    """Читает REVIEW.md из базового коммита/дерева репозитория через bin/llm-loop."""
+    return load_dl().base_review_rules(base, max_chars=max_chars, root=repo)
+
+
 def run_review_cell(dl, task, cand, suite, wt, cell_dir):
     """Один прогон ревьюера на точном дереве parent + diff-0.patch без шага исправления."""
     cell_dir.mkdir(parents=True, exist_ok=True)
@@ -914,9 +988,11 @@ def run_review_cell(dl, task, cand, suite, wt, cell_dir):
     oargs = task["orig"].get("args") or {}
     dl.RUN["out_of_scope"] = task["orig"].get("out_of_scope") or []
     scope = dl.outside_note(type("A", (), {"scope": oargs.get("scope") or []})()) + dl.TASK_SCOPE
+    review_rules = read_base_review_rules(wt, task["parent"])
     prompt = dl.REVIEW_PROMPT.format(
         task=task["task_text"], report=report_text, diff=str(diff_copy),
-        scope=scope, stat=stat, review_skill=dl.REVIEW_SKILL, respond_skill=dl.RESPOND_SKILL,
+        scope=scope, stat=stat, review_rules=review_rules,
+        review_skill=dl.REVIEW_SKILL, respond_skill=dl.RESPOND_SKILL,
     )
     (cell_dir / "prompt.md").write_text(prompt)
     timeout_s = int(suite["review"].get("timeout_s", 2400))
