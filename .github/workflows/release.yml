@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install test runner
+        run: python3 -m pip install --quiet pytest
+      - name: Verify tag matches VERSION
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          m = re.search(r'^VERSION\s*=\s*"([^"]+)"', Path("bin/llm-loop").read_text(encoding="utf-8"), re.M)
+          assert m, "VERSION not found in bin/llm-loop"
+          expected = f"v{m.group(1)}"
+          if tag != expected:
+              sys.exit(f"Tag {tag!r} does not match bin/llm-loop VERSION ({expected!r})")
+          print(f"Verified tag {tag} == VERSION {m.group(1)}")
+          PY
+      - name: Run repository checks
+        run: bash scripts/check.sh
+      - name: Build release archive and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          python3 - <<'PY'
+          import hashlib, os, tarfile
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          prefix = f"llm-loop-coder-{tag}"
+          archive = Path("dist") / f"{prefix}.tar.gz"
+          files = [
+              Path("bin/llm-loop"),
+              Path("install.sh"),
+              Path("README.md"),
+              *sorted(p for p in Path("skills").rglob("*") if p.is_file()),
+          ]
+          with tarfile.open(archive, "w:gz") as tf:
+              for src in files:
+                  info = tf.gettarinfo(str(src), arcname=f"{prefix}/{src.as_posix()}")
+                  info.uid = info.gid = 0
+                  info.uname = info.gname = ""
+                  with src.open("rb") as fh:
+                      tf.addfile(info, fh)
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          (Path("dist") / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+          (Path("dist") / "install.sh").write_bytes(Path("install.sh").read_bytes())
+          print(f"Built {archive} ({digest})")
+          PY
+      - name: Smoke-test release archive installer
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, shutil, subprocess, tempfile
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp = Path(tmp)
+              home = tmp / "home"
+              home.mkdir()
+              fake_bin = tmp / "fake"
+              fake_bin.mkdir()
+              (fake_bin / "claude").symlink_to(shutil.which("true"))
+              env = {**os.environ, "HOME": str(home), "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+              subprocess.run(["tar", "xzf", f"dist/llm-loop-coder-{tag}.tar.gz", "-C", str(tmp)], check=True)
+              subprocess.run(["/bin/sh", str(tmp / f"llm-loop-coder-{tag}" / "install.sh")], env=env, check=True)
+              shutil.rmtree(tmp / f"llm-loop-coder-{tag}")
+              out = subprocess.check_output(
+                  [str(home / ".local" / "bin" / "llm-loop"), "--version"],
+                  cwd=tmp, env=env, text=True,
+              ).strip()
+              assert out == f"llm-loop {tag.lstrip('v')}", out
+              print(f"Smoke-test OK: {out}")
+          PY
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/llm-loop-coder-${TAG}.tar.gz" dist/SHA256SUMS dist/install.sh --clobber
+          else
+            gh release create "$TAG" "dist/llm-loop-coder-${TAG}.tar.gz" dist/SHA256SUMS dist/install.sh \
+              --title "$TAG" --generate-notes
+          fi
