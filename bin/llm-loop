@@ -45,7 +45,7 @@
 (opencode/claude/agy/проверки/таймаут), 3 нарушение безопасности (commit, правки запрещённых без --unlock
 или защищённых путей, грязное дерево), 64 неверные аргументы или конфиг (result.json не создаётся).
 
-Профили и песочницы исполнителя: `opencode run --standalone` с запретами git push/commit/tag/config, gh,
+Профили и песочницы исполнителя: `opencode run --standalone` с запретами git push/commit/tag/config/worktree, gh,
 защищённых путей и `execute` (shared_service = true или LLM_LOOP_SHARED_SERVICE=1 — общий фоновый сервис
 без запретов opencode, остаются проверки HEAD и хешей); `agy` без `--dangerously-skip-permissions` с запретами
 git/gh/защищённых путей и опциональной песочницей ОС `agy_sandbox`; `claude -p` с `--strict-mcp-config`,
@@ -147,7 +147,7 @@ DEFAULTS = {
     # Журнал (ledger.jsonl и result.json запусков) лежит вне проекта и хешируется всегда, см. protected_state.
     # Записки оркестратора в .llm-loop/ (epic.md, pr.md) не защищены: он правит их и во время запуска.
     "protected": ["opencode.json", "opencode.jsonc", ".opencode", ".llm-loop.toml", ".git/config", ".git/hooks",
-                  ".git/info", ".env*", ".claude", ".agents"],
+                  ".git/info", ".env*", ".claude", ".agents", ".mcp.json"],
     "protected_extra": [],
     # Инструменты opencode, запрещённые исполнителю (имя или шаблон, как в permission). execute — Code Mode:
     # из него вызываются любые MCP; opencode_worktree_*/opencode_session_* — управление worktree и сессиями.
@@ -201,11 +201,14 @@ AGY_SHELL_DENY_RE = (
 )
 # Доп. барьер на уровне разрешений agy против флагов запуска внешних программ у `rg` (плюс обёртка в git_guard_dir).
 AGY_RG_DENY_RE = r"(?s)^rg(?:\s.*)?\s--(?:pre|pre-glob|hostname-bin|search-zip)(?:[=\s]|$).*"
-# Точечный RE2-совместимый запрет команд исполнителя agy (без lookaround): git commit/push/tag/config/-c/--config-env
-# (с любыми глобальными флагами после git) и gh в начале команды или после разделителя оболочки.
+# Точечный RE2-совместимый запрет команд исполнителя agy (без lookaround): git commit/push/tag/config/worktree/-c/--config-env
+# (с любыми глобальными флагами после git, включая значения в кавычках) и gh в начале команды или после разделителя оболочки.
+_AGY_TOK = r"""(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'])+"""
 AGY_EXEC_DENY_RE = (
-    r"(?s)(?:^|.*[|;&`\n(]\s*)(?:git(?:\s+(?:-[C]\s+\S+|--(?:git-dir|work-tree|namespace|super-prefix)"
-    r"(?:=\S+|\s+\S+)|-\S+))*\s+(?:commit|push|tag|config|worktree|-c\S*|--config-env(?:=\S+)?)|gh)(?:\s|$).*"
+    r"(?s)(?:^|.*[|;&`\n\r(]\s*)(?:git(?:\s+(?:-C\s*" + _AGY_TOK +
+    r"|--(?:git-dir|work-tree|namespace|super-prefix|exec-path|attr-source)"
+    r"(?:=" + _AGY_TOK + r"|\s+" + _AGY_TOK + r")|-\S+))*"
+    r"\s+(?:commit|push|tag|config|worktree|-c\S*|--config-env(?:=" + _AGY_TOK + r")?)|gh)(?:\s|$).*"
 )
 
 IMPL_PROMPT = """{task}
@@ -458,11 +461,13 @@ def child_env(**extra):
     профиль оркестратора ревьюеру."""
     slug = worktree_slug()
     env = {**os.environ, "PWD": str(ROOT)}
+    env.pop("LLM_LOOP_MAIN_ROOT", None)
     if slug is not None:
         env["GIT_OPTIONAL_LOCKS"] = "0"
         env["LLM_LOOP_WORKTREE"] = managed_worktree_name() or slug
     else:
         env.pop("LLM_LOOP_WORKTREE", None)
+        env.pop("GIT_OPTIONAL_LOCKS", None)
     env.update(extra)
     session_prefixes = ("ANTIGRAVITY_", "CLAUDE_CODE_")
     session_names = {"CLAUDECODE", EPIC_COMPACT_MARK, "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG"}
@@ -654,6 +659,8 @@ def epic_child_env(**extra):
     а не подчинённый процесс конвейера. Снимаются только вложенные сессионные конфиги и маркеры клиентов."""
     env = {**os.environ, "PWD": str(ROOT)}
     env.pop("LLM_LOOP_WORKTREE", None)
+    env.pop("LLM_LOOP_MAIN_ROOT", None)
+    env.pop("GIT_OPTIONAL_LOCKS", None)
     env.update(extra)
     for key in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
                 EPIC_COMPACT_MARK, "CLAUDECODE"):
@@ -674,24 +681,30 @@ def worktrees_root():
     return state_home() / "worktrees" / repo_slug()
 
 
-def git_common_dir(root=None):
-    cwd = ROOT if root is None else Path(root)
+def _git_rev_parse_path(cwd, flag):
+    """Разрешает абсолютный путь через `git rev-parse <flag>` (с фолбэком без --path-format=absolute)."""
+    base = Path(cwd)
     try:
-        out = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                      cwd=cwd, text=True, stderr=subprocess.DEVNULL).strip()
+        out = subprocess.check_output(["git", "-C", str(base), "rev-parse", "--path-format=absolute", flag],
+                                      text=True, stderr=subprocess.DEVNULL).strip()
         if out:
             return Path(out).resolve()
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError, RuntimeError):
         pass
     try:
-        rel = subprocess.check_output(["git", "rev-parse", "--git-common-dir"],
-                                      cwd=cwd, text=True, stderr=subprocess.DEVNULL).strip()
+        rel = subprocess.check_output(["git", "-C", str(base), "rev-parse", flag],
+                                      text=True, stderr=subprocess.DEVNULL).strip()
         if rel:
             p = Path(rel)
-            return (p if p.is_absolute() else (cwd / p)).resolve()
-    except (subprocess.CalledProcessError, FileNotFoundError):
+            return (p if p.is_absolute() else (base / p)).resolve()
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError, RuntimeError):
         pass
-    return (MAIN_ROOT / ".git").resolve()
+    return None
+
+
+def git_common_dir(root=None):
+    cwd = ROOT if root is None else Path(root)
+    return _git_rev_parse_path(cwd, "--git-common-dir") or (MAIN_ROOT / ".git").resolve()
 
 
 def managed_worktree_name(root=None):
@@ -728,21 +741,9 @@ def _worktree_git_dir(root=None):
             return None
     except (OSError, RuntimeError):
         return None
-    try:
-        out = subprocess.check_output(["git", "-C", str(r), "rev-parse", "--path-format=absolute", "--git-dir"],
-                                      text=True, stderr=subprocess.DEVNULL).strip()
-        if out:
-            return Path(out).resolve()
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError, RuntimeError):
-        pass
-    try:
-        rel = subprocess.check_output(["git", "-C", str(r), "rev-parse", "--git-dir"],
-                                      text=True, stderr=subprocess.DEVNULL).strip()
-        if rel:
-            p = Path(rel)
-            return (p if p.is_absolute() else (r / p)).resolve()
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError, RuntimeError):
-        pass
+    gd = _git_rev_parse_path(r, "--git-dir")
+    if gd is not None:
+        return gd
     dot_git = r / ".git"
     try:
         if dot_git.is_file():
@@ -793,6 +794,14 @@ def _check_no_symlink_components(path, stop_at=None):
     return None
 
 
+def _check_managed_slot_paths(wt_name, *, check_git=False):
+    """Возвращает (slot_dir, wt, sym_err), проверяя отсутствие симлинков от state_home() до wt (или wt/.git)."""
+    slot_dir = worktrees_root() / wt_name
+    wt = slot_dir / MAIN_ROOT.name
+    target = (wt / ".git") if check_git else wt
+    return slot_dir, wt, _check_no_symlink_components(target, stop_at=state_home())
+
+
 def is_linked_worktree(root):
     """True тогда и только тогда, когда root — валидный linked worktree этого MAIN_ROOT без симлинков
     на каталоге и .git и с соблюдением инварианта размещения."""
@@ -809,22 +818,10 @@ def is_linked_worktree(root):
         return False
     if pr == mr:
         return False
-    common = None
-    try:
-        out = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                      cwd=p, text=True, stderr=subprocess.DEVNULL).strip()
-        if out:
-            common = Path(out).resolve()
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError, RuntimeError):
-        try:
-            rel = subprocess.check_output(["git", "rev-parse", "--git-common-dir"],
-                                          cwd=p, text=True, stderr=subprocess.DEVNULL).strip()
-            if rel:
-                cp = Path(rel)
-                common = (cp if cp.is_absolute() else (p / cp)).resolve()
-        except (subprocess.CalledProcessError, FileNotFoundError, OSError, RuntimeError):
-            return False
+    common = _git_rev_parse_path(p, "--git-common-dir")
     if common is None or common != git_common_dir(MAIN_ROOT):
+        return False
+    if _worktree_git_dir(p) in (None, common):
         return False
     return _worktree_placement_error(p) is None
 
@@ -857,7 +854,7 @@ def _worktree_placement_error(root=None):
         return f"недопустимое размещение worktree {r}: пересекается с каталогом журнала RUNS ({runs_r})"
     if mr.is_relative_to(r):
         return f"недопустимое размещение worktree {r}: является предком основного репозитория ({mr})"
-    for svc in (mr / ".git", mr / ".llm-loop"):
+    for svc in (mr / ".git", git_common_dir(MAIN_ROOT), mr / ".llm-loop"):
         svc_r, err = safe_resolve(svc, f"служебный путь {svc}")
         if err:
             return err
@@ -866,6 +863,11 @@ def _worktree_placement_error(root=None):
     for entry in PROTECTED:
         p = Path(entry).expanduser()
         if p.is_absolute():
+            ap_r, err = safe_resolve(p, f"защищённый путь {entry}")
+            if err:
+                return err
+            if r.is_relative_to(ap_r):
+                return f"недопустимое размещение worktree {r}: вложен в защищённый путь {ap_r}"
             continue
         if any(ch in entry for ch in "*?["):
             templates = tracked_templates(entry, root=MAIN_ROOT)
@@ -980,14 +982,23 @@ def _external_locked_paths(protected=None):
     items = []
     index = {}
 
-    def add(path, is_dir_like=False):
-        key = Path(path)
+    def _add_one(key, is_dir_like):
         if key in index:
             if is_dir_like and not items[index[key]][1]:
                 items[index[key]] = (key, True)
             return
         index[key] = len(items)
         items.append((key, bool(is_dir_like)))
+
+    def add(path, is_dir_like=False):
+        p = Path(path)
+        _add_one(p, is_dir_like)
+        try:
+            pr = p.resolve()
+            if pr != p:
+                _add_one(pr, is_dir_like)
+        except (OSError, RuntimeError):
+            pass
 
     add(RUNS, True)
     root_r = ROOT.resolve()
@@ -1022,7 +1033,7 @@ MAIN_ROOT = main_repo_root()
 # а worktree одного репозитория делят ledger (stats, --after и повтор зелёных проверок видят все запуски).
 RUNS = state_home() / repo_slug()
 LEGACY_RUNS = MAIN_ROOT / ".llm-loop"
-# Настройки лежат вне git, поэтому в worktree их нет: берём из основного репозитория.
+# Настройки могут лежать вне git (в worktree их тогда нет): берём из основного репозитория, если нет локального.
 CONFIG_FILE = ROOT / ".llm-loop.toml"
 if not CONFIG_FILE.exists() and (MAIN_ROOT / ".llm-loop.toml").exists():
     CONFIG_FILE = MAIN_ROOT / ".llm-loop.toml"
@@ -1254,7 +1265,7 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
     for u in unlock:
         for x in anywhere(u):
             rule(x, "allow")
-    relative = [p for p in protected if not Path(p).is_absolute()]
+    relative = [p for p in protected if not Path(p).expanduser().is_absolute()]
     globs = [p for p in relative if any(ch in p for ch in "*?[")]
     for p in globs:
         rule(p, "deny")
@@ -1285,9 +1296,8 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
 
     def _emit_ext_deny(p, is_dir_like):
         if is_dir_like:
-            if not p.exists():
-                ext_dir.pop(str(p), None)
-                ext_dir[str(p)] = "deny"
+            ext_dir.pop(str(p), None)
+            ext_dir[str(p)] = "deny"
             pat = f"{p}/**"
         else:
             pat = str(p)
@@ -1297,37 +1307,72 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
     ext_locked = _external_locked_paths(protected)
     for p, is_dir_like in ext_locked:
         _emit_ext_deny(p, is_dir_like)
-    if out_dir is not None:
-        pat = f"{Path(out_dir)}/**"
-        ext_dir.pop(pat, None)
-        ext_dir[pat] = "allow"
-    blocked_dirs = []
-    blocked_entries = []
-    for p, is_dir_like in ext_locked:
-        p_cands = [p]
-        try:
-            p_cands.append(p.resolve())
-        except (OSError, RuntimeError):
-            pass
-        blocked_entries.append((p, is_dir_like, p_cands))
-        if is_dir_like:
-            blocked_dirs.extend(p_cands)
+
+    runs_cands = [RUNS]
+    try:
+        runs_r = RUNS.resolve()
+        if runs_r != RUNS:
+            runs_cands.append(runs_r)
+    except (OSError, RuntimeError):
+        pass
+    explicit_abs_protected = []
     for entry in protected:
         ap = Path(entry).expanduser()
         if ap.is_absolute():
             ap_cands = [ap]
             try:
-                ap_cands.append(ap.resolve())
+                ap_r = ap.resolve()
+                if ap_r != ap:
+                    ap_cands.append(ap_r)
             except (OSError, RuntimeError):
                 pass
             is_dir_like = ap.is_dir() or str(entry).endswith("/") or not ap.exists()
-            blocked_entries.append((ap, is_dir_like, ap_cands))
-            if is_dir_like:
-                blocked_dirs.extend(ap_cands)
+            explicit_abs_protected.append((ap, is_dir_like, ap_cands))
+
+    if out_dir is not None:
+        od = Path(out_dir)
+        od_cands = [od]
+        try:
+            od_r = od.resolve()
+            if od_r != od:
+                od_cands.append(od_r)
+        except (OSError, RuntimeError):
+            pass
+        covered_by_protected = any(
+            c.is_relative_to(ap_c)
+            for _, _, ap_cands in explicit_abs_protected
+            for ap_c in ap_cands
+            if ap_c not in runs_cands
+            for c in od_cands
+        )
+        if not covered_by_protected:
+            pat = f"{od}/**"
+            ext_dir.pop(pat, None)
+            ext_dir[pat] = "allow"
+            for _, ap_is_dir, ap_cands in explicit_abs_protected:
+                for ap_c in ap_cands:
+                    if any(ap_c.is_relative_to(c) for c in od_cands):
+                        _emit_ext_deny(ap_c, ap_is_dir)
+
+    blocked_dirs = []
+    blocked_entries = []
+    for p, is_dir_like in ext_locked:
+        p_cands = [p]
+        try:
+            p_r = p.resolve()
+            if p_r != p:
+                p_cands.append(p_r)
+        except (OSError, RuntimeError):
+            pass
+        blocked_entries.append((p, is_dir_like, p_cands))
+        if is_dir_like:
+            blocked_dirs.extend(p_cands)
     for d in global_skill_dirs():
         cands = [d]
         try:
-            cands.append(d.resolve())
+            d_r = d.resolve()
+            if d_r != d:
+                cands.append(d_r)
         except (OSError, RuntimeError):
             pass
         if any(c.is_relative_to(bp) for c in cands for bp in blocked_dirs):
@@ -1335,12 +1380,21 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
         pat = f"{d}/**"
         ext_dir.pop(pat, None)
         ext_dir[pat] = "allow"
-        for bp_path, bp_is_dir, bp_cands in blocked_entries:
-            if any(bp.is_relative_to(c) for bp in bp_cands for c in cands):
-                _emit_ext_deny(bp_path, bp_is_dir)
+        rev_p = d / REVIEW_SKILL
+        _emit_ext_deny(rev_p, True)
+        try:
+            rev_r = rev_p.resolve()
+            if rev_r != rev_p:
+                _emit_ext_deny(rev_r, True)
+        except (OSError, RuntimeError):
+            pass
+        for _, bp_is_dir, bp_cands in blocked_entries:
+            for bp in bp_cands:
+                if any(bp.is_relative_to(c) for c in cands):
+                    _emit_ext_deny(bp, bp_is_dir)
 
     perm = {"bash": {"git push*": "deny", "git commit*": "deny", "git tag*": "deny", "git config*": "deny",
-                     "git worktree*": "deny", "gh *": "deny"},
+                     "git worktree*": "deny", "git -c*": "deny", "git --config-env*": "deny", "gh *": "deny"},
             "edit": edit,
             "external_directory": ext_dir}
     for name in sorted(mcp):
@@ -1396,18 +1450,28 @@ def executor_agy_settings(out_dir, unlock=()):
 def claude_tool_patterns(abs_path, is_dir_like):
     """Форматирует путь в правила Edit/Write для Claude Code: от ROOT — относительный путь,
     вне ROOT — абсолютный `//...`; для каталогов — сам путь и `<pat>/**`."""
+    def _fmt(pat):
+        if is_dir_like:
+            return [f"Edit({pat})", f"Write({pat})", f"Edit({pat}/**)", f"Write({pat}/**)"]
+        return [f"Edit({pat})", f"Write({pat})"]
+
     p = Path(abs_path)
     try:
         rel = p.relative_to(ROOT)
     except ValueError:
-        pat = "//" + str(p).lstrip("/")
-    else:
-        if str(rel) == ".":
-            return []
-        pat = str(rel)
-    if is_dir_like:
-        return [f"Edit({pat})", f"Write({pat})", f"Edit({pat}/**)", f"Write({pat}/**)"]
-    return [f"Edit({pat})", f"Write({pat})"]
+        abs_pat = "//" + str(p).lstrip("/")
+        try:
+            p_res = p.resolve()
+            rel = p_res.relative_to(ROOT.resolve())
+        except (OSError, RuntimeError, ValueError):
+            return _fmt(abs_pat)
+        out = [] if str(rel) == "." else _fmt(str(rel))
+        if p_res != p:
+            out.extend(_fmt(abs_pat))
+        return out
+    if str(rel) == ".":
+        return []
+    return _fmt(str(rel))
 
 
 def executor_claude_tools(out_dir, unlock=()):
@@ -1497,6 +1561,22 @@ def resolved_review_transport():
     return REVIEW_TRANSPORT
 
 
+def _refresh_mcp_profiles(discover_mcp):
+    """Пересобирает EXECUTOR_MCP, fail-closed проверяет MCP-конфиги agy/claude и обновляет профили."""
+    global EXECUTOR_MCP, EXECUTOR_CONFIG, REVIEWER_CONFIG
+    all_mcp = mcp_server_names() if discover_mcp else set()
+    EXECUTOR_MCP = all_mcp - EXECUTOR_MCP_ALLOW
+    if discover_mcp and EXECUTOR_MCP_ALLOW:
+        exec_transports = {parse_executor_spec(IMPL_MODEL)[0], parse_executor_spec(ESCALATE_MODEL)[0]}
+        if "agy" in exec_transports:
+            agy_mcp_deny(EXECUTOR_MCP_ALLOW)
+        if "claude" in exec_transports:
+            claude_mcp_servers(EXECUTOR_MCP_ALLOW)
+    EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN,
+                                      forbidden_ignore=FORBIDDEN_IGNORE)  # --unlock — в pipeline
+    REVIEWER_CONFIG = reviewer_config(all_mcp)
+
+
 def apply_config(cfg, discover_mcp=True):
     """Раскладывает настройки по глобальным переменным (их же подменяют тесты). discover_mcp — читать ли
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
@@ -1526,23 +1606,13 @@ def apply_config(cfg, discover_mcp=True):
     FORBIDDEN_IGNORE = list(cfg["forbidden_ignore"])
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
     EXECUTOR_MCP_ALLOW = set(cfg["executor_mcp_allow"])
-    all_mcp = mcp_server_names() if discover_mcp else set()
-    EXECUTOR_MCP = all_mcp - EXECUTOR_MCP_ALLOW
-    if discover_mcp and EXECUTOR_MCP_ALLOW:
-        exec_transports = {parse_executor_spec(IMPL_MODEL)[0], parse_executor_spec(ESCALATE_MODEL)[0]}
-        if "agy" in exec_transports:
-            agy_mcp_deny(EXECUTOR_MCP_ALLOW)
-        if "claude" in exec_transports:
-            claude_mcp_servers(EXECUTOR_MCP_ALLOW)
     EXECUTOR_DENY = list(cfg["executor_deny"])
-    EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN,
-                                      forbidden_ignore=FORBIDDEN_IGNORE)  # --unlock — в pipeline
     REVIEW_TRANSPORT = cfg["review_transport"]
     REVIEW_MODELS = list(cfg["review_models"])
     GATE_REVIEW_MODELS = list(cfg["gate_review_models"])
     DIFF_COLLAPSE = cfg["diff_collapse"] + cfg["diff_collapse_extra"]
     DIFF_COLLAPSE_MIN_BYTES = cfg["diff_collapse_min_bytes"]
-    REVIEWER_CONFIG = reviewer_config(all_mcp)
+    _refresh_mcp_profiles(discover_mcp)
 
 
 def merge_config_file(cfg, path):
@@ -1749,17 +1819,7 @@ def in_worktree(target_root, *, discover_mcp=False):
         else:
             CONFIG_FILE = effective_cfg if effective_cfg.is_file() else local_cfg
             if discover_mcp:
-                all_mcp = mcp_server_names()
-                EXECUTOR_MCP = all_mcp - EXECUTOR_MCP_ALLOW
-                if EXECUTOR_MCP_ALLOW:
-                    exec_transports = {parse_executor_spec(IMPL_MODEL)[0], parse_executor_spec(ESCALATE_MODEL)[0]}
-                    if "agy" in exec_transports:
-                        agy_mcp_deny(EXECUTOR_MCP_ALLOW)
-                    if "claude" in exec_transports:
-                        claude_mcp_servers(EXECUTOR_MCP_ALLOW)
-                EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN,
-                                                  forbidden_ignore=FORBIDDEN_IGNORE)
-                REVIEWER_CONFIG = reviewer_config(all_mcp)
+                _refresh_mcp_profiles(True)
         yield ROOT
     finally:
         ROOT = saved_root
@@ -2255,7 +2315,7 @@ def limits_text(args):
              "это не снимает)." if args.unlock else "",
              f"- Менять можно только пути: {', '.join(args.scope)}. Если без правки в другом месте задачу не решить "
              "(например, не собирается), сделай её минимальной и назови в отчёте." if args.scope else "",
-             "- Не трогай защищённое: " + ", ".join(p for p in PROTECTED if not Path(p).is_absolute())
+             "- Не трогай защищённое: " + ", ".join(p for p in PROTECTED if not Path(p).expanduser().is_absolute())
              + f" (отслеживаемые шаблоны {', '.join('*' + s for s in TEMPLATE_SUFFIXES)}, например .env.example, "
                "править можно)."]
     return "".join(line + "\n" for line in lines if line)
@@ -2296,11 +2356,17 @@ def outside_note(args):
     return OUTSIDE_SCOPE.format(scope=", ".join(args.scope), files=", ".join(RUN["out_of_scope"]))
 
 
-def base_review_rules(base, max_chars=8192):
+def base_review_rules(base, max_chars=8192, root=None):
     """Читает REVIEW.md строго из базового дерева (до правок задачи/ветки), чтобы PR не мог ослабить свои правила."""
     try:
-        text = git("cat-file", "blob", f"{base}:REVIEW.md").strip()
-    except (subprocess.CalledProcessError, UnicodeDecodeError):
+        if root is not None:
+            text = subprocess.check_output(
+                ["git", "-C", str(root), "show", f"{base}:REVIEW.md"],
+                text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+        else:
+            text = git("cat-file", "blob", f"{base}:REVIEW.md").strip()
+    except (subprocess.CalledProcessError, UnicodeDecodeError, FileNotFoundError, OSError):
         return ""
     if not text:
         return ""
@@ -2637,6 +2703,8 @@ def protected_state(skip=None):
     ]
     runs_kind = _stat_kind(RUNS)
     if runs_kind == "symlink":
+        if in_linked:
+            raise Stop(EXIT_SAFETY, f"SAFETY: каталог журнала {RUNS} — симлинк")
         roots.append(RUNS)
     elif runs_kind == "dir":
         try:
@@ -2672,33 +2740,35 @@ def protected_state(skip=None):
                         out.append(cand)
         return out
 
-    wt_runs = RUNS / "wt"
-    wt_kind = _stat_kind(wt_runs)
-    if not in_linked:
-        if wt_kind == "symlink":
-            roots.append(wt_runs)
-        elif wt_kind == "dir":
-            try:
-                slots = sorted(wt_runs.iterdir())
-            except (OSError, RuntimeError) as e:
-                raise Stop(EXIT_SAFETY, f"не удалось обойти защищённый каталог {wt_runs}: {e}")
-            for slot in slots:
+    if runs_kind != "symlink":
+        wt_runs = RUNS / "wt"
+        wt_kind = _stat_kind(wt_runs)
+        if not in_linked:
+            if wt_kind == "symlink":
+                roots.append(wt_runs)
+            elif wt_kind == "dir":
+                try:
+                    slots = sorted(wt_runs.iterdir())
+                except (OSError, RuntimeError) as e:
+                    raise Stop(EXIT_SAFETY, f"не удалось обойти защищённый каталог {wt_runs}: {e}")
+                for slot in slots:
+                    skind = _stat_kind(slot)
+                    if skind == "symlink":
+                        roots.append(slot)
+                    elif skind == "dir":
+                        roots += collect_slot_roots(slot)
+        else:
+            if wt_kind == "symlink":
+                raise Stop(EXIT_SAFETY, f"SAFETY: каталог поджурналов {wt_runs} — симлинк")
+            slug = worktree_slug(ROOT)
+            if slug is not None:
+                slot = wt_runs / slug
                 skind = _stat_kind(slot)
                 if skind == "symlink":
-                    roots.append(slot)
+                    raise Stop(EXIT_SAFETY, f"SAFETY: каталог поджурнала {slot} — симлинк")
                 elif skind == "dir":
                     roots += collect_slot_roots(slot)
-    else:
-        if wt_kind == "symlink":
-            raise Stop(EXIT_SAFETY, f"SAFETY: каталог поджурналов {wt_runs} — симлинк")
-        slug = worktree_slug(ROOT)
-        if slug is not None:
-            slot = wt_runs / slug
-            skind = _stat_kind(slot)
-            if skind == "symlink":
-                raise Stop(EXIT_SAFETY, f"SAFETY: каталог поджурнала {slot} — симлинк")
-            elif skind == "dir":
-                roots += collect_slot_roots(slot)
+    if in_linked:
         # В linked worktree .git — файл: config, hooks и info общие в MAIN_ROOT, а также защищаем
         # сам ROOT/.git и служебные файлы gitdir worktree.
         roots += [MAIN_ROOT / ".git" / name for name in ("config", "hooks", "info")]
@@ -2712,7 +2782,33 @@ def protected_state(skip=None):
     for r in roots:
         files += list(protected_paths(r, seen))
     skip_p = Path(skip) if skip is not None else None
-    skip_r = skip_p.resolve() if skip_p is not None else None
+    if skip_p is not None:
+        if skip_p.is_symlink() or skip_p.parent.is_symlink():
+            raise Stop(EXIT_SAFETY, f"SAFETY: каталог запуска {skip_p} — симлинк")
+        try:
+            skip_r = skip_p.resolve()
+            runs_r = RUNS.resolve()
+        except (OSError, RuntimeError) as e:
+            raise Stop(EXIT_SAFETY, f"SAFETY: не удалось разрешить каталог запуска {skip_p} ({e})")
+        if runs_r.is_relative_to(skip_r):
+            raise Stop(EXIT_SAFETY, f"SAFETY: каталог запуска {skip_p} покрывает журнал {RUNS}")
+        checked_under_base = False
+        for base in (RUNS, state_home()):
+            try:
+                if skip_p.is_relative_to(base):
+                    sym_err = _check_no_symlink_components(skip_p, stop_at=base)
+                    if sym_err is not None:
+                        raise Stop(EXIT_SAFETY, sym_err)
+                    checked_under_base = True
+                    break
+            except (OSError, ValueError):
+                pass
+        if not checked_under_base and skip_r.is_relative_to(runs_r):
+            sym_err = _check_no_symlink_components(skip_p, stop_at=runs_r)
+            if sym_err is not None:
+                raise Stop(EXIT_SAFETY, sym_err)
+    else:
+        skip_r = None
     main_r = MAIN_ROOT.resolve()
     state = {}
     for p in files:
@@ -2890,7 +2986,7 @@ def retire_session(sid, out_dir, tag):
     opts = dict(cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
                 check=True)
     try:
-        with open(out_dir / f"{tag}.session.json", "w") as f:
+        with _open_write_nofollow(out_dir / f"{tag}.session.json") as f:
             subprocess.run(cmd + ["export", sid] + flag, stdout=f, **opts)
         subprocess.run(cmd + ["delete", sid] + flag, stdout=subprocess.DEVNULL, **opts)
         log(f"  opencode: прерванная сессия {sid} сохранена в {tag}.session.json и удалена")
@@ -2999,7 +3095,7 @@ def _run_ndjson_stream(cmd, stdin_text, out_path, agent, kind, timeout, env, tim
             except (OSError, ValueError):
                 pass
 
-    with timed(kind, timings), open(out_path, "w", buffering=1) as raw:
+    with timed(kind, timings), _open_write_nofollow(out_path, buffering=1) as raw:
         timer = threading.Timer(timeout, lambda: (timed_out.append(1), kill_group(proc), kill_marked(mark)))
         timer.start()
         last, done = [time.monotonic()], threading.Event()
@@ -3110,7 +3206,7 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
     kind = "fix" if "-fix" in tag else tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT if timeout is None else timeout
     metrics = RUN if sink is None else sink
-    with timed(kind, metrics["timings"]), open(out_dir / f"{tag}.jsonl", "w", buffering=1) as raw:
+    with timed(kind, metrics["timings"]), _open_write_nofollow(out_dir / f"{tag}.jsonl", buffering=1) as raw:
         # stdin закрыт: opencode при открытом пайпе ждёт ввод и зависает.
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
                                 env=env, start_new_session=True)
@@ -3487,6 +3583,9 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None):
 
     def invoke(p, t, s, ttl=None):
         if transport == "opencode":
+            global EXECUTOR_CONFIG
+            EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN,
+                                              resolved_unlock, FORBIDDEN_IGNORE, out_dir=out_dir)
             return opencode(p, out_dir, t, resolved_model, session=s, title=ttl)
         if transport == "agy":
             return exec_agy(p, out_dir, t, resolved_model, session=s, unlock=resolved_unlock)
@@ -4106,7 +4205,7 @@ def review_dual(prompt, out_dir, tag, models=None):
             raise Stop(EXIT_INFRA, f"ревью: сторона {'AB'[i]} ({models[i]}): {reason}")
     sides = []
     for i, text in enumerate(texts):
-        (out_dir / f"{tag}-{'ab'[i]}.md").write_text(text)
+        write(out_dir, f"{tag}-{'ab'[i]}.md", text)
         transport, model = specs[i]
         side = {"side": "AB"[i], "transport": transport, "model": model, "verdict": last_verdict(text),
                 "time_s": sinks[i]["timings"].get(kind, 0), "tokens": sinks[i]["tokens"]}
@@ -4491,7 +4590,7 @@ def checks_once(out_dir, tag):
             }, ensure_ascii=False) + "\n").encode("utf-8"))
         log(f"проверки: {CHECK_CMD}")
         before, start = host_load(), time.monotonic()
-        with timed("checks"), open(out_dir / f"{tag}.log", "w") as f:
+        with timed("checks"), _open_write_nofollow(out_dir / f"{tag}.log") as f:
             # Своя группа процессов: по таймауту убиваем и потомков sh (cargo, make), а не только саму оболочку.
             proc = subprocess.Popen(CHECK_CMD, shell=True, cwd=ROOT, env=child_env(), stdin=subprocess.DEVNULL, stdout=f,
                                     stderr=subprocess.STDOUT, start_new_session=True)
@@ -4517,23 +4616,19 @@ def checks_once(out_dir, tag):
                     log(f"проверки шли {load['s']:.0f} с, из них машина ждала память/диск {stall:.0f} с "
                         f"(swap {load.get('swap_used_mb', ['?'])[-1]} МБ, load {load.get('load1', ['?'])[-1]})")
     finally:
-        if checks_lock_fd is not None:
-            try:
-                fcntl.flock(checks_lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(checks_lock_fd)
-            except OSError:
-                pass
+        _close_flock(checks_lock_fd)
     RUN["checks_rc"] = rc
-    tail = "\n".join((out_dir / f"{tag}.log").read_text().splitlines()[-80:])
+    try:
+        log_text = _read_text_nofollow(out_dir / f"{tag}.log", errors="replace")
+    except OSError as e:
+        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно прочитать {out_dir / f'{tag}.log'} ({e.strerror or e})")
+    tail = "\n".join(log_text.splitlines()[-80:])
     return rc, tail
 
 
 def _clip_report(path, max_bytes=12288):
     """Читает отчёт и при превышении max_bytes подрезает середину (голова + хвост с путём к полному файлу)."""
-    text = Path(path).read_text(errors="replace")
+    text = _read_text_nofollow(path, errors="replace")
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
         return text
@@ -4698,7 +4793,7 @@ def _reuse_checks_log_header(checks_tree, check_cmd, src_label, log_name):
             f"`{check_cmd}` в {src_label}/{log_name}; ниже его лог\n\n")
 
 
-def _read_text_nofollow(path):
+def _read_bytes_nofollow(path, *, max_bytes=None):
     flags = (os.O_RDONLY
              | getattr(os, "O_NOFOLLOW", 0)
              | getattr(os, "O_CLOEXEC", 0)
@@ -4710,8 +4805,57 @@ def _read_text_nofollow(path):
     except BaseException:
         os.close(fd)
         raise
-    with os.fdopen(fd, "r", encoding="utf-8") as f:
+    with os.fdopen(fd, "rb") as f:
+        return f.read(max_bytes) if max_bytes is not None else f.read()
+
+
+def _read_text_nofollow(path, *, errors="strict", max_bytes=None):
+    if max_bytes is not None:
+        return _read_bytes_nofollow(path, max_bytes=max_bytes).decode("utf-8", errors=errors)
+    flags = (os.O_RDONLY
+             | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    fd = os.open(str(path), flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path}: не является обычным файлом")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as f:
         return f.read()
+
+
+def _open_write_nofollow(path, mode=0o644, buffering=-1):
+    """Открывает обычный файл на запись без перехода по симлинкам (O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, S_ISREG)."""
+    path = Path(path)
+    if path.parent.is_symlink():
+        raise Stop(EXIT_SAFETY, f"SAFETY: каталог назначения {path.parent} — симлинк")
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+             | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(str(path), flags, mode)
+    except OSError as e:
+        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно открыть {path} для записи ({e.strerror or e})")
+    try:
+        is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError as e:
+        os.close(fd)
+        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось проверить {path} ({e.strerror or e})")
+    except BaseException:
+        os.close(fd)
+        raise
+    if not is_reg:
+        os.close(fd)
+        raise Stop(EXIT_SAFETY, f"SAFETY: {path} не является обычным файлом")
+    return os.fdopen(fd, "w", encoding="utf-8", buffering=buffering)
+
+
+def _is_green_rc(val):
+    return type(val) is int and val == 0
 
 
 def _is_safe_simple_name(val):
@@ -4719,6 +4863,35 @@ def _is_safe_simple_name(val):
             and "/" not in val and "\\" not in val
             and "\x00" not in val and "\n" not in val and "\r" not in val
             and val not in (".", "..") and Path(val).name == val)
+
+
+def _has_run_marker(d, allow_state=False):
+    res = d / "result.json"
+    if res.is_file() and not res.is_symlink():
+        return True
+    if allow_state:
+        st = d / "state.json"
+        if st.is_file() and not st.is_symlink():
+            return True
+    return False
+
+
+def _iter_slot_run_dirs(slot_dir, *, allow_state=False, require_marker=True):
+    """Хронологический не-симлинковый обход каталогов запусков внутри slot_dir по (d.name, str(d))."""
+    slot = Path(slot_dir)
+    if slot.is_symlink() or not slot.is_dir():
+        return []
+    runs = []
+    try:
+        for d in slot.iterdir():
+            if d.is_symlink() or not d.is_dir():
+                continue
+            if not require_marker or _has_run_marker(d, allow_state=allow_state):
+                runs.append(d)
+    except OSError:
+        return []
+    runs.sort(key=lambda d: (d.name, str(d)))
+    return runs
 
 
 def green_run_for(tree, skip=None):
@@ -4744,17 +4917,8 @@ def green_run_for(tree, skip=None):
         slug = worktree_slug(ROOT)
         wt_root = RUNS / "wt"
         if slug is not None and wt_root.is_dir() and not wt_root.is_symlink():
-            slot_dir = wt_root / slug
-            if slot_dir.is_dir() and not slot_dir.is_symlink():
-                try:
-                    for d in slot_dir.iterdir():
-                        if d.is_symlink() or not d.is_dir():
-                            continue
-                        res = d / "result.json"
-                        if res.is_file() and not res.is_symlink():
-                            candidates.append(res)
-                except OSError:
-                    pass
+            for d in _iter_slot_run_dirs(wt_root / slug):
+                candidates.append(d / "result.json")
 
     skip_r = Path(skip).resolve() if skip is not None else None
     valid = []
@@ -4780,7 +4944,7 @@ def green_run_for(tree, skip=None):
             source_run = r.get("source_run")
             if not _is_safe_simple_name(source_run):
                 continue
-        if r.get("checks_tree") != tree or r.get("checks_rc") != 0 or r.get("check_cmd") != CHECK_CMD:
+        if r.get("checks_tree") != tree or not _is_green_rc(r.get("checks_rc")) or r.get("check_cmd") != CHECK_CMD:
             continue
         log_name = r.get("checks_log")
         if not _is_safe_simple_name(log_name):
@@ -4895,16 +5059,22 @@ def write(out_dir, name, text):
 
 
 def _check_wt_journal_dirs(slug):
-    """Fail-closed проверка отсутствия симлинков на RUNS, RUNS/wt и RUNS/wt/<slug>."""
+    """Fail-closed проверка отсутствия симлинков и не-каталогов на RUNS, RUNS/wt и RUNS/wt/<slug>."""
     if RUNS.is_symlink():
         raise Stop(EXIT_SAFETY, f"SAFETY: каталог журнала {RUNS} — симлинк")
+    if RUNS.exists() and not RUNS.is_dir():
+        raise Stop(EXIT_SAFETY, f"SAFETY: путь журнала {RUNS} не является каталогом")
     if slug is not None:
         wt_root = RUNS / "wt"
         if wt_root.is_symlink():
             raise Stop(EXIT_SAFETY, f"SAFETY: каталог поджурналов {wt_root} — симлинк")
+        if wt_root.exists() and not wt_root.is_dir():
+            raise Stop(EXIT_SAFETY, f"SAFETY: путь поджурналов {wt_root} не является каталогом")
         slot_dir = wt_root / slug
         if slot_dir.is_symlink():
             raise Stop(EXIT_SAFETY, f"SAFETY: каталог поджурнала {slot_dir} — симлинк")
+        if slot_dir.exists() and not slot_dir.is_dir():
+            raise Stop(EXIT_SAFETY, f"SAFETY: путь поджурнала {slot_dir} не является каталогом")
 
 
 def finish(out_dir, task, code, reason):
@@ -4987,7 +5157,7 @@ def finish(out_dir, task, code, reason):
     sess = result["session"]
     impl_transport = result.get("impl_transport")
 
-    is_wt = ROOT.resolve() != MAIN_ROOT.resolve()
+    is_wt = slug is not None
     wt_name = managed_worktree_name() if is_wt else None
 
     def _build_summary(st, rsn):
@@ -5014,7 +5184,8 @@ def finish(out_dir, task, code, reason):
                 elif not result["review_only"]:
                     next_cmd = f"llm-loop run --continue {q_run}"
                 else:
-                    next_cmd = f"llm-loop run --review-only --base {shlex.quote(str(result.get('args', {}).get('base') or 'HEAD'))}"
+                    next_cmd = (f"cd {shlex.quote(str(ROOT))} && llm-loop run --review-only "
+                                f"--base {shlex.quote(str(result.get('args', {}).get('base') or 'HEAD'))}")
             lines.append(f"next: {next_cmd}")
         return "\n".join(lines) + "\n"
 
@@ -5052,16 +5223,7 @@ def finish(out_dir, task, code, reason):
                 written = os.write(lfd, view)
                 view = view[written:]
         finally:
-            if lfd is not None:
-                try:
-                    if fcntl is not None:
-                        fcntl.flock(lfd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                try:
-                    os.close(lfd)
-                except OSError:
-                    pass
+            _close_flock(lfd)
 
     summary = _build_summary(status, reason)
     summary_written = False
@@ -5151,6 +5313,38 @@ def _open_flock(path, *, shared=False, blocking=False, create=True):
     return fd
 
 
+def _close_flock(fd):
+    if fd is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _probe_lock_active(lock_path):
+    """Неблокирующий пробный LOCK_SH | LOCK_NB (O_RDONLY | O_NOFOLLOW) на lock_path.
+    Возвращает (is_active: bool, meta: dict)."""
+    if fcntl is None:
+        return False, {}
+    p = Path(lock_path)
+    if p.is_symlink() or not p.is_file():
+        return False, {}
+    try:
+        fd = _open_flock(p, shared=True, blocking=False, create=False)
+    except BlockingIOError:
+        return True, _read_lock_meta(p)
+    except (Stop, OSError):
+        return False, {}
+    _close_flock(fd)
+    return False, {}
+
+
 def _worktree_lock_path():
     slug = worktree_slug()
     if slug is None:
@@ -5159,28 +5353,8 @@ def _worktree_lock_path():
 
 
 def _read_lock_meta(path):
-    flags = (os.O_RDONLY
-             | getattr(os, "O_NOFOLLOW", 0)
-             | getattr(os, "O_CLOEXEC", 0)
-             | getattr(os, "O_NONBLOCK", 0))
     try:
-        fd = os.open(str(path), flags)
-    except OSError:
-        return {}
-    try:
-        is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
-    except OSError:
-        os.close(fd)
-        return {}
-    except BaseException:
-        os.close(fd)
-        raise
-    if not is_reg:
-        os.close(fd)
-        return {}
-    try:
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
-            data = json.loads(f.read())
+        data = json.loads(_read_text_nofollow(path, errors="replace", max_bytes=65536))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -5196,39 +5370,15 @@ def _probe_active_wt_locks():
         return []
     active = []
     for p in sorted(locks_dir.glob("*.lock"), key=lambda x: x.name):
-        if p.is_symlink() or not p.is_file():
-            continue
-        try:
-            fd = _open_flock(p, shared=True, blocking=False, create=False)
-        except BlockingIOError:
-            active.append((p, _read_lock_meta(p)))
-            continue
-        except (Stop, OSError):
-            continue
-        if fd is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        is_active, meta = _probe_lock_active(p)
+        if is_active:
+            active.append((p, meta))
     return active
 
 
 def _release_run_locks(acquired):
     for entry in reversed(acquired):
-        fd = entry[0]
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        _close_flock(entry[0])
 
 
 def _write_lock_fd(fd, payload):
@@ -5301,7 +5451,7 @@ def _acquire_run_locks():
             hint = (" Для параллельной работы используйте `llm-loop run --worktree <name>` "
                     "или отдельный git worktree с раздельным LLM_LOOP_HOME.")
             return None, f"SAFETY: активен другой запуск llm-loop — занят {scope_msg}{holder}.{hint}"
-        except Exception:
+        except BaseException:
             _release_run_locks(acquired)
             raise
         if not shared:
@@ -5350,12 +5500,17 @@ def _remove_managed_worktree(slot_dir, wt, wt_meta_locked=False):
         if not wt_meta_locked:
             meta_fd = _open_flock(git_common_dir(MAIN_ROOT) / "llm-loop-wt.lock",
                                   shared=False, blocking=True, create=True)
+        exp_slot, exp_wt, sym_err = _check_managed_slot_paths(slot_dir.name)
+        if sym_err is not None:
+            raise Stop(EXIT_SAFETY, sym_err)
         for path, stop in ((wt_root, state_home()), (slot_dir, wt_root), (wt, slot_dir)):
             err = _check_no_symlink_components(path, stop_at=stop)
             if err is not None:
                 raise Stop(EXIT_SAFETY, err)
         if slot_dir.resolve().parent != wt_root.resolve():
             raise Stop(EXIT_SAFETY, f"SAFETY: {slot_dir} не лежит напрямую в {wt_root}")
+        if wt.resolve() != (slot_dir / MAIN_ROOT.name).resolve() or wt.resolve() != exp_wt.resolve():
+            raise Stop(EXIT_SAFETY, f"SAFETY: {wt} не совпадает с каталогом worktree слота {exp_slot}")
         subprocess.run(["git", "-C", str(MAIN_ROOT), "worktree", "remove", "--force", str(wt)],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if wt.is_symlink():
@@ -5405,29 +5560,18 @@ def _remove_managed_worktree(slot_dir, wt, wt_meta_locked=False):
         if wt.exists() or wt.is_symlink() or slot_dir.exists() or slot_dir.is_symlink():
             raise Stop(EXIT_SAFETY, f"SAFETY: слот {slot_dir} не был полностью удалён")
     finally:
-        if meta_fd is not None:
-            _release_run_locks([(meta_fd, None, False)])
+        _close_flock(meta_fd)
 
 
 def _slot_latest_run_info(name):
     """Возвращает (run_dir, data, from_state) для последнего запуска управляемого слота <name>, либо (None, None, False)."""
     wt_journal = RUNS / "wt"
     slot_journal = wt_journal / name
-    if (wt_journal.is_symlink() or not wt_journal.is_dir()
-            or slot_journal.is_symlink() or not slot_journal.is_dir()):
+    if wt_journal.is_symlink() or not wt_journal.is_dir():
         return None, None, False
-    runs = []
-    try:
-        for d in slot_journal.iterdir():
-            if d.is_symlink() or not d.is_dir():
-                continue
-            if _has_run_marker(d, allow_state=True):
-                runs.append(d)
-    except OSError:
-        return None, None, False
+    runs = _iter_slot_run_dirs(slot_journal, allow_state=True)
     if not runs:
         return None, None, False
-    runs.sort(key=lambda d: (d.name, str(d)))
     last = runs[-1]
     res_p = last / "result.json"
     if res_p.is_file() and not res_p.is_symlink():
@@ -5459,24 +5603,70 @@ def _read_tail_lines(fp, max_lines=40):
     return "\n".join(lines[-max_lines:])
 
 
+def _run_worktree_setup(wt, wt_name):
+    """Выполняет worktree_setup_cmd в новом управляемом worktree и проверяет чистоту дерева."""
+    if not WORKTREE_SETUP_CMD.strip():
+        return
+    log(f"worktree_setup_cmd: {WORKTREE_SETUP_CMD}")
+    t0 = time.monotonic()
+    setup_env = child_env(LLM_LOOP_MAIN_ROOT=str(MAIN_ROOT), LLM_LOOP_WORKTREE=wt_name)
+    with tempfile.TemporaryFile(mode="w+b") as tmp_f:
+        proc = subprocess.Popen(
+            WORKTREE_SETUP_CMD, shell=True, cwd=wt, env=setup_env,
+            stdin=subprocess.DEVNULL, stdout=tmp_f, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            proc.wait(timeout=CHECK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            proc.wait()
+            raise _WorktreeSetupError(
+                f"worktree_setup_cmd не уложился в {CHECK_TIMEOUT} с (check_timeout)",
+                _read_tail_lines(tmp_f),
+            )
+        except BaseException as exc:
+            kill_group(proc)
+            proc.wait()
+            raise _WorktreeSetupError(
+                f"worktree_setup_cmd прерван ({type(exc).__name__}: {exc})",
+                _read_tail_lines(tmp_f),
+            ) from exc
+        elapsed = round(time.monotonic() - t0, 1)
+        log(f"worktree_setup_cmd завершён за {elapsed} с (код {proc.returncode})")
+        if proc.returncode != 0:
+            raise _WorktreeSetupError(
+                f"worktree_setup_cmd завершился с кодом {proc.returncode}",
+                _read_tail_lines(tmp_f),
+            )
+    dirty_wt = git("status", "--porcelain").strip()
+    if dirty_wt:
+        raise _WorktreeSetupError(
+            "worktree_setup_cmd оставил незакоммиченные или неигнорируемые файлы в новом worktree",
+            dirty_wt,
+        )
+
+
 @contextlib.contextmanager
 def _enter_run_worktree(args, *, continue_ctx=None):
     """Глубокий контекст входа в целевой worktree для run():
-    - при --continue: переключается в проверенный target_root до проверки CHECK_CMD, HEAD и захвата замков;
-    - без --worktree: проверяет CHECK_CMD и захватывает _acquire_run_locks();
-    - с --worktree <name>: валидирует аргументы/git >= 2.40/симлинки, берёт LOCK_SH на RUNS/llm-loop.lock,
+    - при --continue или без --worktree: при необходимости переключается в целевой worktree, проверяет
+      CHECK_CMD (и HEAD/base для --continue) и захватывает _acquire_run_locks();
+    - с --worktree <name>: валидирует аргументы/git >= 2.40/симлинки/журнал, берёт LOCK_SH на RUNS/llm-loop.lock,
       под llm-loop-wt.lock создаёт или проверяет существующий слот, берёт <wt-lock> до снятия llm-loop-wt.lock,
       входит в in_worktree(wt, discover_mcp=True) и для нового слота выполняет worktree_setup_cmd с полным откатом.
     Возвращает (locks, early_exit_code)."""
     wt_name = getattr(args, "worktree", None)
-    if continue_ctx is not None:
-        prev_dir, prev, target_root = continue_ctx
+    if continue_ctx is not None or wt_name is None:
         with contextlib.ExitStack() as stack:
-            if target_root != ROOT.resolve():
-                stack.enter_context(in_worktree(target_root, discover_mcp=True))
+            if continue_ctx is not None:
+                prev_dir, prev, target_root = continue_ctx
+                if target_root != ROOT.resolve():
+                    stack.enter_context(in_worktree(target_root, discover_mcp=True))
             if not CHECK_CMD:
                 usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
-            _check_continue_head_and_base(prev_dir, prev)
+            if continue_ctx is not None:
+                _check_continue_head_and_base(prev_dir, prev)
             locks, lock_err = _acquire_run_locks()
             if lock_err is not None:
                 print(lock_err, file=sys.stderr, flush=True)
@@ -5487,24 +5677,9 @@ def _enter_run_worktree(args, *, continue_ctx=None):
             finally:
                 _release_run_locks(locks)
         return
-    if wt_name is None:
-        if not CHECK_CMD:
-            usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
-        locks, lock_err = _acquire_run_locks()
-        if lock_err is not None:
-            print(lock_err, file=sys.stderr, flush=True)
-            yield None, EXIT_SAFETY
-            return
-        try:
-            yield locks, None
-        finally:
-            _release_run_locks(locks)
-        return
 
     if not isinstance(wt_name, str) or not wt_name or not WORKTREE_NAME_RE.fullmatch(wt_name):
         usage(f"некорректное имя --worktree {wt_name!r}: допустимы только [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}")
-    if args.cont or args.review_only:
-        usage("--worktree несовместим с --continue и --review-only")
     dot_git_main = ROOT / ".git"
     if ROOT.resolve() != MAIN_ROOT.resolve() or not (dot_git_main.is_dir() and not dot_git_main.is_symlink()):
         usage("--worktree запускается только из основного репозитория")
@@ -5518,15 +5693,17 @@ def _enter_run_worktree(args, *, continue_ctx=None):
         yield None, EXIT_INFRA
         return
 
-    wt_root = worktrees_root()
-    slot_dir = wt_root / wt_name
-    wt = slot_dir / MAIN_ROOT.name
-    for path, stop in ((wt_root, state_home()), (slot_dir, wt_root), (wt, slot_dir), (wt / ".git", wt)):
-        sym_err = _check_no_symlink_components(path, stop_at=stop)
-        if sym_err is not None:
-            print(sym_err, file=sys.stderr, flush=True)
-            yield None, EXIT_SAFETY
-            return
+    slot_dir, wt, sym_err = _check_managed_slot_paths(wt_name, check_git=True)
+    if sym_err is not None:
+        print(sym_err, file=sys.stderr, flush=True)
+        yield None, EXIT_SAFETY
+        return
+    try:
+        _check_wt_journal_dirs(wt_name)
+    except Stop as e:
+        print(e.reason, file=sys.stderr, flush=True)
+        yield None, EXIT_SAFETY
+        return
     if args.skip_impl and not wt.exists():
         usage("--skip-impl требует уже существующий worktree слота")
 
@@ -5546,7 +5723,8 @@ def _enter_run_worktree(args, *, continue_ctx=None):
                 holder = _format_lock_holder(_read_lock_meta(runs_lock))
                 holder_s = f" ({holder})" if holder else ""
                 print(f"SAFETY: активен другой запуск llm-loop в основном репозитории — занят общий журнал RUNS "
-                      f"({runs_lock}){holder_s}.", file=sys.stderr, flush=True)
+                      f"({runs_lock}){holder_s}. Для параллельной работы используйте отдельный git worktree "
+                      f"с раздельным LLM_LOOP_HOME.", file=sys.stderr, flush=True)
                 yield None, EXIT_SAFETY
                 return
             if runs_fd is not None:
@@ -5561,12 +5739,17 @@ def _enter_run_worktree(args, *, continue_ctx=None):
             yield None, EXIT_SAFETY
             return
 
-        for path, stop in ((wt_root, state_home()), (slot_dir, wt_root), (wt, slot_dir), (wt / ".git", wt)):
-            sym_err = _check_no_symlink_components(path, stop_at=stop)
-            if sym_err is not None:
-                print(sym_err, file=sys.stderr, flush=True)
-                yield None, EXIT_SAFETY
-                return
+        slot_dir, wt, sym_err = _check_managed_slot_paths(wt_name, check_git=True)
+        if sym_err is not None:
+            print(sym_err, file=sys.stderr, flush=True)
+            yield None, EXIT_SAFETY
+            return
+        try:
+            _check_wt_journal_dirs(wt_name)
+        except Stop as e:
+            print(e.reason, file=sys.stderr, flush=True)
+            yield None, EXIT_SAFETY
+            return
 
         if wt.exists():
             if not is_linked_worktree(wt):
@@ -5590,43 +5773,22 @@ def _enter_run_worktree(args, *, continue_ctx=None):
                         review_only=bool(last_data.get("review_only")),
                         committed=bool(last_data.get("commit")),
                     )
+                rm_cmd = f"llm-loop worktree rm {wt_name}"
+                opts = [
+                    f"  1) {cmd1}",
+                    f"  2) llm-loop run --worktree {wt_name} ... --allow-dirty --base HEAD",
+                ]
+                if cmd1 != rm_cmd:
+                    opts.append(f"  3) {rm_cmd}")
                 print(
                     f"SAFETY: управляемый worktree слот {wt_name!r} уже существует ({wt}); "
                     f"последний запуск: {st_desc}.\n"
-                    f"Варианты действий:\n"
-                    f"  1) {cmd1}\n"
-                    f"  2) llm-loop run --worktree {wt_name} ... --allow-dirty --base HEAD\n"
-                    f"  3) llm-loop worktree rm {wt_name}",
+                    f"Варианты действий:\n" + "\n".join(opts),
                     file=sys.stderr, flush=True,
                 )
                 yield None, EXIT_SAFETY
                 return
-            if fcntl is not None:
-                try:
-                    wt_fd = _open_flock(wt_lock_path, shared=False, blocking=False, create=True)
-                except Stop as e:
-                    print(e.reason, file=sys.stderr, flush=True)
-                    yield None, EXIT_SAFETY
-                    return
-                except BlockingIOError:
-                    holder = _format_lock_holder(_read_lock_meta(wt_lock_path))
-                    holder_s = f" ({holder})" if holder else ""
-                    print(f"SAFETY: управляемый worktree слот {wt_name!r} занят другим запуском{holder_s}",
-                          file=sys.stderr, flush=True)
-                    yield None, EXIT_SAFETY
-                    return
-                if wt_fd is not None:
-                    init_meta = {"pid": os.getpid(), "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                 "worktree": str(wt.resolve())}
-                    _write_lock_fd(wt_fd, (json.dumps(init_meta, ensure_ascii=False) + "\n").encode("utf-8"))
-                    acquired.insert(0, (wt_fd, wt_lock_path, True))
-            # Снимаем llm-loop-wt.lock после захвата <wt-lock>
-            if meta_fd is not None:
-                _release_run_locks([(meta_fd, None, False)])
-                meta_fd = None
         else:
-            if args.skip_impl:
-                usage("--skip-impl требует уже существующий worktree слота")
             try:
                 dirty_main = subprocess.check_output(
                     ["git", "-C", str(MAIN_ROOT), "status", "--porcelain"], text=True
@@ -5661,27 +5823,33 @@ def _enter_run_worktree(args, *, continue_ctx=None):
                 yield None, EXIT_INFRA
                 return
             created_new = True
-            if fcntl is not None:
-                try:
-                    wt_fd = _open_flock(wt_lock_path, shared=False, blocking=False, create=True)
-                except (Stop, BlockingIOError) as e:
-                    reason = e.reason if isinstance(e, Stop) else f"SAFETY: замок слота {wt_name!r} занят"
-                    print(reason, file=sys.stderr, flush=True)
+
+        if fcntl is not None:
+            try:
+                wt_fd = _open_flock(wt_lock_path, shared=False, blocking=False, create=True)
+            except (Stop, BlockingIOError) as e:
+                if isinstance(e, Stop):
+                    reason = e.reason
+                else:
+                    holder = _format_lock_holder(_read_lock_meta(wt_lock_path))
+                    holder_s = f" ({holder})" if holder else ""
+                    reason = f"SAFETY: управляемый worktree слот {wt_name!r} занят другим запуском{holder_s}"
+                print(reason, file=sys.stderr, flush=True)
+                if created_new:
                     try:
                         _remove_managed_worktree(slot_dir, wt, wt_meta_locked=True)
                     except Stop as rm_err:
                         print(rm_err.reason, file=sys.stderr, flush=True)
-                    yield None, EXIT_SAFETY
-                    return
-                if wt_fd is not None:
-                    init_meta = {"pid": os.getpid(), "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                 "worktree": str(wt.resolve())}
-                    _write_lock_fd(wt_fd, (json.dumps(init_meta, ensure_ascii=False) + "\n").encode("utf-8"))
-                    acquired.insert(0, (wt_fd, wt_lock_path, True))
-            # Замок <wt-lock> уже захвачен — отпускаем llm-loop-wt.lock до запуска worktree_setup_cmd
-            if meta_fd is not None:
-                _release_run_locks([(meta_fd, None, False)])
-                meta_fd = None
+                yield None, EXIT_SAFETY
+                return
+            if wt_fd is not None:
+                init_meta = {"pid": os.getpid(), "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                             "worktree": str(wt.resolve())}
+                _write_lock_fd(wt_fd, (json.dumps(init_meta, ensure_ascii=False) + "\n").encode("utf-8"))
+                acquired.insert(0, (wt_fd, wt_lock_path, True))
+        # Замок <wt-lock> уже захвачен — отпускаем llm-loop-wt.lock до запуска worktree_setup_cmd
+        _close_flock(meta_fd)
+        meta_fd = None
 
         with contextlib.ExitStack() as stack:
             if not created_new:
@@ -5697,45 +5865,7 @@ def _enter_run_worktree(args, *, continue_ctx=None):
                 stack.enter_context(in_worktree(wt, discover_mcp=True))
                 if not CHECK_CMD:
                     usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
-                if WORKTREE_SETUP_CMD.strip():
-                    log(f"worktree_setup_cmd: {WORKTREE_SETUP_CMD}")
-                    t0 = time.monotonic()
-                    setup_env = child_env(LLM_LOOP_MAIN_ROOT=str(MAIN_ROOT), LLM_LOOP_WORKTREE=wt_name)
-                    with tempfile.TemporaryFile(mode="w+b") as tmp_f:
-                        proc = subprocess.Popen(
-                            WORKTREE_SETUP_CMD, shell=True, cwd=wt, env=setup_env,
-                            stdin=subprocess.DEVNULL, stdout=tmp_f, stderr=subprocess.STDOUT,
-                            start_new_session=True,
-                        )
-                        try:
-                            proc.wait(timeout=CHECK_TIMEOUT)
-                        except subprocess.TimeoutExpired:
-                            kill_group(proc)
-                            proc.wait()
-                            raise _WorktreeSetupError(
-                                f"worktree_setup_cmd не уложился в {CHECK_TIMEOUT} с (check_timeout)",
-                                _read_tail_lines(tmp_f),
-                            )
-                        except BaseException as exc:
-                            kill_group(proc)
-                            proc.wait()
-                            raise _WorktreeSetupError(
-                                f"worktree_setup_cmd прерван ({type(exc).__name__}: {exc})",
-                                _read_tail_lines(tmp_f),
-                            ) from exc
-                        elapsed = round(time.monotonic() - t0, 1)
-                        log(f"worktree_setup_cmd завершён за {elapsed} с (код {proc.returncode})")
-                        if proc.returncode != 0:
-                            raise _WorktreeSetupError(
-                                f"worktree_setup_cmd завершился с кодом {proc.returncode}",
-                                _read_tail_lines(tmp_f),
-                            )
-                    dirty_wt = git("status", "--porcelain").strip()
-                    if dirty_wt:
-                        raise _WorktreeSetupError(
-                            "worktree_setup_cmd оставил незакоммиченные или неигнорируемые файлы в новом worktree",
-                            dirty_wt,
-                        )
+                _run_worktree_setup(wt, wt_name)
             except BaseException as exc:
                 for s in (signal.SIGTERM, signal.SIGHUP):
                     signal.signal(s, signal.SIG_IGN)
@@ -5767,8 +5897,7 @@ def _enter_run_worktree(args, *, continue_ctx=None):
                 old_sigs = {}
             yield acquired, None
     finally:
-        if meta_fd is not None:
-            _release_run_locks([(meta_fd, None, False)])
+        _close_flock(meta_fd)
         _release_run_locks(acquired)
 
 
@@ -5835,6 +5964,7 @@ def run(args):
                 except FileExistsError:
                     n += 1
                     out_dir = base_dir / f"{prefix}-{n}"
+            out_dir = out_dir.resolve()
             _write_run_locks(locks, out_dir)
             RUN.clear()
             RUN.update(fresh_run(), review_only=bool(args.review_only),
@@ -5860,20 +5990,7 @@ def run(args):
 def _probe_slot_liveness(name):
     """Неблокирующий пробный LOCK_SH | LOCK_NB (O_RDONLY | O_NOFOLLOW) на <git-common-dir>/llm-loop-locks/<name>.lock.
     Возвращает (is_active: bool, meta: dict)."""
-    if fcntl is None:
-        return False, {}
-    lock_path = git_common_dir(MAIN_ROOT) / "llm-loop-locks" / f"{name}.lock"
-    if not lock_path.exists() or lock_path.is_symlink():
-        return False, {}
-    try:
-        fd = _open_flock(lock_path, shared=True, blocking=False, create=False)
-    except BlockingIOError:
-        return True, _read_lock_meta(lock_path)
-    except (Stop, OSError):
-        return False, {}
-    if fd is not None:
-        _release_run_locks([(fd, lock_path, False)])
-    return False, {}
+    return _probe_lock_active(git_common_dir(MAIN_ROOT) / "llm-loop-locks" / f"{name}.lock")
 
 
 def worktree_list(args):
@@ -5976,12 +6093,10 @@ def worktree_rm(args):
         if name is None:
             usage(f"worktree {wt_str} не является управляемым слотом (ручные worktree не удаляются)")
         slot_dir = wt_root / name
-    wt = slot_dir / MAIN_ROOT.name
-    for path, stop in ((slot_dir, wt_root), (wt, slot_dir)):
-        sym_err = _check_no_symlink_components(path, stop_at=stop)
-        if sym_err is not None:
-            print(sym_err, file=sys.stderr, flush=True)
-            return EXIT_SAFETY
+    slot_dir, wt, sym_err = _check_managed_slot_paths(name)
+    if sym_err is not None:
+        print(sym_err, file=sys.stderr, flush=True)
+        return EXIT_SAFETY
     if not slot_dir.exists():
         usage(f"управляемый worktree {target!r} не найден")
     try:
@@ -6021,26 +6136,15 @@ def worktree_rm(args):
         if (last_dir is not None and not from_state and last_data is not None
                 and last_data.get("status") == "PASS" and not last_data.get("commit")
                 and not last_data.get("review_only")):
-            rnd = last_data.get("rounds")
-            patch_names = []
-            if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd > 0:
-                patch_names.append(f"diff-{rnd}.patch")
-            patch_names.append("diff-0.patch")
-            for pname in patch_names:
-                cand_patch = last_dir / pname
-                if cand_patch.is_file() and not cand_patch.is_symlink():
-                    saved_patch = cand_patch
-                    break
+            saved_patch = _latest_run_patch(last_dir, last_data)
         try:
             _remove_managed_worktree(slot_dir, wt, wt_meta_locked=True)
         except Stop as e:
             print(e.reason, file=sys.stderr, flush=True)
             return EXIT_SAFETY
     finally:
-        if wt_fd is not None:
-            _release_run_locks([(wt_fd, wt_lock_path, False)])
-        if meta_fd is not None:
-            _release_run_locks([(meta_fd, None, False)])
+        _close_flock(wt_fd)
+        _close_flock(meta_fd)
     print(f"удалён управляемый worktree {name} ({wt})")
     if saved_patch is not None:
         print(f"уцелевший патч незакоммиченного PASS: {saved_patch}")
@@ -6052,17 +6156,6 @@ def worktree_cmd(args):
     if sub == "rm":
         return worktree_rm(args)
     return worktree_list(args)
-
-
-def _has_run_marker(d, allow_state=False):
-    res = d / "result.json"
-    if res.is_file() and not res.is_symlink():
-        return True
-    if allow_state:
-        st = d / "state.json"
-        if st.is_file() and not st.is_symlink():
-            return True
-    return False
 
 
 def iter_run_dirs(base=None, *, require_result=False, allow_state=False):
@@ -6080,13 +6173,7 @@ def iter_run_dirs(base=None, *, require_result=False, allow_state=False):
     wt_root = b / "wt"
     if wt_root.is_dir() and not wt_root.is_symlink():
         for slot in wt_root.iterdir():
-            if slot.is_symlink() or not slot.is_dir():
-                continue
-            for d in slot.iterdir():
-                if d.is_symlink() or not d.is_dir():
-                    continue
-                if not require_result or _has_run_marker(d, allow_state=allow_state):
-                    dirs.append(d)
+            dirs.extend(_iter_slot_run_dirs(slot, allow_state=allow_state, require_marker=require_result))
     return sorted(dirs, key=lambda d: (d.name, str(d)))
 
 
@@ -6131,15 +6218,9 @@ def resolve_run_dir(run, base=None, allow_state=False):
     raw = str(run)
     if "/" not in raw and "\\" not in raw and p.parts[:-1] == () and raw not in ("", ".", ".."):
         wt_root = b / "wt"
-        slot_journal = wt_root / raw
-        if (wt_root.is_dir() and not wt_root.is_symlink()
-                and slot_journal.is_dir() and not slot_journal.is_symlink()):
-            slot_runs = [
-                d for d in slot_journal.iterdir()
-                if not d.is_symlink() and d.is_dir() and _has_run_marker(d, allow_state=allow_state)
-            ]
+        if wt_root.is_dir() and not wt_root.is_symlink():
+            slot_runs = _iter_slot_run_dirs(wt_root / raw, allow_state=allow_state)
             if slot_runs:
-                slot_runs.sort(key=lambda d: (d.name, str(d)))
                 return slot_runs[-1].resolve()
     return p.resolve()
 
@@ -6259,13 +6340,9 @@ def _resolve_continue_worktree(out_dir, prev):
     if wt_name is not None:
         if not isinstance(wt_name, str) or not WORKTREE_NAME_RE.fullmatch(wt_name):
             usage(f"запуск {out_dir.name}: некорректное имя управляемого worktree {wt_name!r}")
-        slot_dir = wt_root / wt_name
-        expected_wt = slot_dir / MAIN_ROOT.name
-        for path, stop in ((wt_root, state_home()), (slot_dir, wt_root),
-                           (expected_wt, slot_dir), (expected_wt / ".git", expected_wt)):
-            sym_err = _check_no_symlink_components(path, stop_at=stop)
-            if sym_err is not None:
-                usage(f"запуск {out_dir.name}: {sym_err}")
+        _slot_dir, expected_wt, sym_err = _check_managed_slot_paths(wt_name, check_git=True)
+        if sym_err is not None:
+            usage(f"запуск {out_dir.name}: {sym_err}")
         if not expected_wt.is_dir():
             usage(f"запуск {out_dir.name}: каталог управляемого worktree {expected_wt} не найден "
                   f"(возможно, слот {wt_name!r} удалён)")
@@ -6275,6 +6352,8 @@ def _resolve_continue_worktree(out_dir, prev):
             usage(f"запуск {out_dir.name}: не удалось разрешить путь слота {expected_wt} ({e})")
         if expected_resolved != p_wt_resolved:
             usage(f"запуск {out_dir.name}: путь worktree {p_wt} не совпадает со слотом {expected_wt}")
+    elif managed_worktree_name(p_wt_resolved) is not None:
+        usage(f"запуск {out_dir.name}: путь worktree {p_wt} принадлежит управляемому слоту, но worktree_name=null")
     in_wt_root = False
     in_wt_root_resolved = False
     try:
@@ -6303,16 +6382,54 @@ def _resolve_continue_worktree(out_dir, prev):
     return p_wt_resolved
 
 
-def _format_continue_restart_cmd(out_dir, prev):
-    prev_args = prev.get("args") or {}
+def _format_scope_unlock_flags(args_dict):
+    """Форматирует --scope и --unlock из словаря аргументов запуска."""
+    if not isinstance(args_dict, dict):
+        return ""
     extra = []
-    for s in prev_args.get("scope") or []:
-        if isinstance(s, str):
+    for s in args_dict.get("scope") or ():
+        if isinstance(s, str) and s:
             extra += ["--scope", shlex.quote(s)]
-    for u in prev_args.get("unlock") or []:
-        if isinstance(u, str):
+    for u in args_dict.get("unlock") or ():
+        if isinstance(u, str) and u:
             extra += ["--unlock", shlex.quote(u)]
-    extra_s = (" " + " ".join(extra)) if extra else ""
+    return (" " + " ".join(extra)) if extra else ""
+
+
+def _commit_target_ref(wt_name, out_dir):
+    last_dir, _, _ = _slot_latest_run_info(wt_name)
+    if last_dir is not None:
+        try:
+            if last_dir.resolve() == Path(out_dir).resolve():
+                return wt_name
+        except (OSError, RuntimeError):
+            pass
+    return Path(out_dir).name
+
+
+def _format_commit_cmd(run_ref, args):
+    cmd = f"llm-loop commit {shlex.quote(run_ref)} -m {shlex.quote(args.message)}"
+    if getattr(args, "accept_open", False):
+        cmd += f" --accept-open --reason {shlex.quote(args.reason)}"
+    return cmd
+
+
+def _latest_run_patch(out_dir, result):
+    """Возвращает последний не-симлинковый diff-*.patch запуска или None."""
+    rnd = result.get("rounds") if isinstance(result, dict) else None
+    patch_names = []
+    if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd > 0:
+        patch_names.append(f"diff-{rnd}.patch")
+    patch_names.append("diff-0.patch")
+    for pname in patch_names:
+        cand = Path(out_dir) / pname
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+    return None
+
+
+def _format_continue_restart_cmd(out_dir, prev):
+    extra_s = _format_scope_unlock_flags(prev.get("args"))
     task_path = shlex.quote(str(out_dir / "task.md"))
     wt_name = prev.get("worktree_name")
     wt_path = prev.get("worktree")
@@ -6468,8 +6585,11 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
                  if p.is_file() and (m := re.fullmatch(r"(?:prev-)*checks-0-fix(\d+)\.md", p.name))),
                 key=lambda item: (-item[0].name.count("prev-"), int(item[1].group(1))),
             )
-            prev_notes = [write(out_dir, f"prev-{p.name}", p.read_text()) for p, _ in prev_fixes]
-            report = write(out_dir, "impl.md", (prev_dir / "impl.md").read_text()) + fixed(prev_notes)
+            try:
+                prev_notes = [write(out_dir, f"prev-{p.name}", _read_text_nofollow(p)) for p, _ in prev_fixes]
+                report = write(out_dir, "impl.md", _read_text_nofollow(prev_dir / "impl.md")) + fixed(prev_notes)
+            except OSError as e:
+                raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно прочитать отчёты из {prev_dir} ({e.strerror or e})")
             write_state(out_dir)
             log(f"продолжение запуска {prev_dir.name}: дерево не менялось, пропускаю повторный ход impl "
                 f"(сессия {prev_transport}: {session})")
@@ -6515,7 +6635,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
             raise Stop(EXIT_OPEN, empty_diff_msg)
         RUN["reviewed_tree"], RUN["diff_bytes"] = cur, len(patch.encode())
         RUN["raw_diff_bytes"], RUN["collapsed_files"] = raw_bytes, collapsed
-        (out_dir / f"{tag}.patch").write_text(patch)
+        write(out_dir, f"{tag}.patch", patch)
         return out_dir / f"{tag}.patch"
 
     if args.skip_impl and not args.review_only:  # правки уже в дереве: область — до проверок и ревью, как после хода
@@ -6550,15 +6670,19 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         # на tasklerq пять гейтов подряд по 470–600 КБ каждый раз находили новое в уже просмотренном.
         delta, delta_raw_bytes, delta_collapsed = make_diff(prev["tree"], RUN["reviewed_tree"])
         full, patch, stat_from = patch, out_dir / "delta-0.patch", prev["tree"]
-        patch.write_text(delta)
+        write(out_dir, "delta-0.patch", delta)
         RUN["diff_bytes"] = len(delta.encode())  # размер того, что ревьюер читает; полный diff — в diff-0.patch
         RUN["raw_diff_bytes"], RUN["collapsed_files"] = delta_raw_bytes, delta_collapsed
         RUN["after"] = prev_dir.name
         commits = (git("log", "--oneline", f"{prev['head']}..HEAD").rstrip() if prev.get("head") else "") \
             or "(нет данных)"
+        try:
+            prev_review_text = _read_text_nofollow(prev_dir / "review-1.md")
+        except OSError as e:
+            raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно прочитать {prev_dir / 'review-1.md'} ({e.strerror or e})")
         scope = GATE_DELTA.format(prev=prev_dir.name, base=args.base, full=full, log=commits,
                                   verdict=(prev.get("verdicts") or [{}])[0].get("verdict"),
-                                  review=(prev_dir / "review-1.md").read_text())
+                                  review=prev_review_text)
     elif args.review_only:
         scope = BRANCH_SCOPE.format(base=args.base, log=git("log", "--oneline", f"{args.base}..HEAD").rstrip()
                                     or "(нет коммитов, только рабочее дерево)")
@@ -6663,7 +6787,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         cur_val = snapshot_tree()
         delta_patch, _, _ = make_diff(prev_tree, cur_val)
         delta_path = out_dir / f"delta-{rnd}.patch"
-        delta_path.write_text(delta_patch)
+        write(out_dir, f"delta-{rnd}.patch", delta_patch)
         delta_stat = git("diff", "--stat=120", prev_tree, cur_val).rstrip() or "(правок в этом раунде не было)"
         delta_bytes = len(delta_patch.encode())
         log(f"валидация ({reviewer_label()})")
@@ -6722,7 +6846,11 @@ def latest_run(empty_hint=""):
                 matched.append(d)
         else:
             if isinstance(w, str) and w:
-                if Path(w).resolve() == cur_root:
+                try:
+                    w_resolved = Path(w).resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if w_resolved == cur_root:
                     matched.append(d)
             elif own_slot_dir is not None and d.parent.resolve() == own_slot_dir:
                 matched.append(d)
@@ -6776,20 +6904,32 @@ def plan_worktree_land(base_tree, head_tree, run_tree, run_files, *, patch_hint=
 
     main_str = str(MAIN_ROOT)
 
+    def _infra_git_error(action, e):
+        msg = f"сбой git ({action}) при планировании посадки worktree: {e}"
+        if patch_hint:
+            msg += f"; патч запуска сохранён: {patch_hint}"
+        raise Stop(EXIT_INFRA, msg)
+
     def _main_changed_files(t1, t2):
-        out = subprocess.check_output(
-            ["git", "-c", "core.quotePath=false", "-C", main_str,
-             "diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", t1, t2],
-            text=True,
-        )
+        try:
+            out = subprocess.check_output(
+                ["git", "-c", "core.quotePath=false", "-C", main_str,
+                 "diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", t1, t2],
+                text=True,
+            )
+        except (subprocess.CalledProcessError, OSError) as e:
+            _infra_git_error("diff-tree", e)
         return out.split("\0")[:-1]
 
     def _ls_tree_entry(tree_oid, path):
-        out = subprocess.check_output(
-            ["git", "-c", "core.quotePath=false", "--literal-pathspecs", "-C", main_str,
-             "ls-tree", "-z", tree_oid, "--", path],
-            text=True,
-        )
+        try:
+            out = subprocess.check_output(
+                ["git", "-c", "core.quotePath=false", "--literal-pathspecs", "-C", main_str,
+                 "ls-tree", "-z", tree_oid, "--", path],
+                text=True,
+            )
+        except (subprocess.CalledProcessError, OSError) as e:
+            _infra_git_error("ls-tree", e)
         recs = [r for r in out.split("\0") if r]
         if len(recs) != 1 or "\t" not in recs[0]:
             return None
@@ -6802,9 +6942,12 @@ def plan_worktree_land(base_tree, head_tree, run_tree, run_files, *, patch_hint=
         return parts[0], parts[1], parts[2]
 
     def _cat_blob(oid):
-        return subprocess.check_output(
-            ["git", "-C", main_str, "cat-file", "blob", oid],
-        )
+        try:
+            return subprocess.check_output(
+                ["git", "-C", main_str, "cat-file", "blob", oid],
+            )
+        except (subprocess.CalledProcessError, OSError) as e:
+            _infra_git_error("cat-file", e)
 
     main_changed = set(_main_changed_files(base_tree, head_tree))
     run_set = set(run_files)
@@ -6864,28 +7007,31 @@ def plan_worktree_land(base_tree, head_tree, run_tree, run_files, *, patch_hint=
 
     if md_merges:
         md_blobs = {}
-        for path, (mode, merged_bytes) in md_merges.items():
-            blob_oid = subprocess.run(
-                ["git", "-C", main_str, "hash-object", "-w", "--stdin"],
-                input=merged_bytes, capture_output=True, check=True,
-            ).stdout.decode("utf-8").strip()
-            md_blobs[path] = (mode, blob_oid)
-        with tempfile.TemporaryDirectory() as tmp:
-            os.chmod(tmp, 0o700)
-            idx_env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
-            subprocess.run(
-                ["git", "-C", main_str, "read-tree", tree_oid],
-                check=True, env=idx_env,
-            )
-            for path, (mode, blob_oid) in md_blobs.items():
+        try:
+            for path, (mode, merged_bytes) in md_merges.items():
+                blob_oid = subprocess.run(
+                    ["git", "-C", main_str, "hash-object", "-w", "--stdin"],
+                    input=merged_bytes, capture_output=True, check=True,
+                ).stdout.decode("utf-8").strip()
+                md_blobs[path] = (mode, blob_oid)
+            with tempfile.TemporaryDirectory() as tmp:
+                os.chmod(tmp, 0o700)
+                idx_env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
                 subprocess.run(
-                    ["git", "-C", main_str, "update-index", "--cacheinfo", mode, blob_oid, path],
+                    ["git", "-C", main_str, "read-tree", tree_oid],
                     check=True, env=idx_env,
                 )
-            target_tree = subprocess.check_output(
-                ["git", "-C", main_str, "write-tree"],
-                text=True, env=idx_env,
-            ).strip()
+                for path, (mode, blob_oid) in md_blobs.items():
+                    subprocess.run(
+                        ["git", "-C", main_str, "update-index", "--cacheinfo", mode, blob_oid, path],
+                        check=True, env=idx_env,
+                    )
+                target_tree = subprocess.check_output(
+                    ["git", "-C", main_str, "write-tree"],
+                    text=True, env=idx_env,
+                ).strip()
+        except (subprocess.CalledProcessError, OSError) as e:
+            _infra_git_error("hash-object/write-tree", e)
     else:
         target_tree = tree_oid
 
@@ -6901,26 +7047,18 @@ def _uncommitted_wt_runs_hint():
     wt_root = RUNS / "wt"
     if not wt_root.is_dir() or wt_root.is_symlink():
         return ""
-    labels = []
+    items = []
     seen = set()
     try:
         slots = sorted(wt_root.iterdir(), key=lambda x: x.name)
     except OSError:
         return ""
     for slot in slots:
-        if slot.is_symlink() or not slot.is_dir():
+        slot_with_result = _iter_slot_run_dirs(slot)
+        if not slot_with_result:
             continue
-        try:
-            run_dirs = sorted(slot.iterdir(), key=lambda x: x.name)
-        except OSError:
-            continue
-        slot_with_result = [
-            d for d in run_dirs
-            if not d.is_symlink() and d.is_dir()
-            and not (d / "result.json").is_symlink() and (d / "result.json").is_file()
-        ]
-        latest_slot_run = slot_with_result[-1] if slot_with_result else None
-        for run_d in slot_with_result:
+        latest_slot_run = slot_with_result[-1]
+        for run_d in reversed(slot_with_result):
             res_p = run_d / "result.json"
             try:
                 res = json.loads(_read_text_nofollow(res_p))
@@ -6928,39 +7066,51 @@ def _uncommitted_wt_runs_hint():
                 continue
             if not isinstance(res, dict) or res.get("run_dir") != str(run_d.resolve()):
                 continue
-            if res.get("commit") or res.get("review_only"):
+            if res.get("commit"):
+                break
+            if res.get("review_only"):
                 continue
             status = res.get("status")
-            if not (status == "PASS" or (status == "OPEN" and res.get("checks_rc") == 0)):
+            if not (status == "PASS" or (status == "OPEN" and _is_green_rc(res.get("checks_rc")))):
                 continue
             wt_name = res.get("worktree_name")
-            label = (
-                wt_name
-                if isinstance(wt_name, str) and wt_name and run_d == latest_slot_run
-                else run_d.name
-            )
+            wt_path = res.get("worktree")
+            open_flags = ' --accept-open --reason "..."' if status == "OPEN" else ""
+            if isinstance(wt_name, str) and wt_name:
+                ref = wt_name if run_d == latest_slot_run else run_d.name
+                cmd = f'llm-loop commit {shlex.quote(ref)} -m "..."{open_flags}'
+                label = ref
+            elif wt_name is None and isinstance(wt_path, str) and wt_path:
+                cmd = f'cd {shlex.quote(wt_path)} && llm-loop commit {shlex.quote(run_d.name)} -m "..."{open_flags}'
+                label = run_d.name
+            else:
+                cmd = f'llm-loop commit {shlex.quote(run_d.name)} -m "..."{open_flags}'
+                label = run_d.name
             if label not in seen:
                 seen.add(label)
-                labels.append(label)
-    if not labels:
+                items.append((label, cmd))
+            break
+    if not items:
         return ""
-    if len(labels) == 1:
-        return f'; незакоммиченные запуски в worktree: llm-loop commit {shlex.quote(labels[0])} -m "..."'
-    shown = ", ".join(labels[:5]) + (" ..." if len(labels) > 5 else "")
-    return f'; незакоммиченные запуски в worktree: {shown} (например: llm-loop commit {shlex.quote(labels[0])} -m "...")'
+    if len(items) == 1:
+        return f"; незакоммиченные запуски в worktree: {items[0][1]}"
+    shown = ", ".join(lbl for lbl, _ in items[:5]) + (" ..." if len(items) > 5 else "")
+    return f"; незакоммиченные запуски в worktree: {shown} (например: {items[0][1]})"
 
 
-def _commit_local(args, out_dir, res_path, result, wt_hint=""):
+def _validate_commit_preconditions(args, out_dir, result, wt_hint=""):
     if result.get("review_only"):
-        die(
-            EXIT_USAGE,
-            f"запуск {out_dir.name} — финальный гейт (--review-only), его не коммитят"
-            + ("" if args.run else f'; укажите <RUN|name> (например: llm-loop commit <каталог_или_слот> -m "..."){wt_hint}'),
-        )
+        if args.run:
+            suffix = ""
+        elif wt_hint:
+            suffix = wt_hint
+        else:
+            suffix = '; укажите <RUN|name> (например: llm-loop commit <каталог_или_слот> -m "...")'
+        die(EXIT_USAGE, f"запуск {out_dir.name} — финальный гейт (--review-only), его не коммитят{suffix}")
     if args.accept_open:
         if result.get("status") != "OPEN":
             die(EXIT_OPEN, f"запуск {out_dir.name}: --accept-open только для OPEN, а не {result.get('status')}")
-        if result.get("checks_rc") != 0:
+        if not _is_green_rc(result.get("checks_rc")):
             die(EXIT_OPEN, f"запуск {out_dir.name}: проверки не зелёные (rc={result.get('checks_rc')}): принять нельзя")
     elif result.get("status") != "PASS":
         die(EXIT_OPEN, f"запуск {out_dir.name}: коммитить нельзя — статус {result.get('status')} (для решения арбитра: --accept-open)")
@@ -6969,8 +7119,13 @@ def _commit_local(args, out_dir, res_path, result, wt_hint=""):
     if re.search(r"co-authored-by", args.message, re.I):
         die(EXIT_SAFETY, f"запуск {out_dir.name}: в сообщении коммита не должно быть Co-Authored-By (правило пользователя)")
     files = result.get("files")
-    if not files:
+    if not files or not isinstance(files, list):
         die(EXIT_OPEN, f"запуск {out_dir.name}: в result.json нет файлов")
+    return files
+
+
+def _commit_local(args, out_dir, res_path, result, wt_hint=""):
+    files = _validate_commit_preconditions(args, out_dir, result, wt_hint=wt_hint)
     locks, lock_err = _acquire_run_locks()
     if lock_err is not None:
         die(EXIT_SAFETY, lock_err)
@@ -7005,53 +7160,36 @@ def _commit_local(args, out_dir, res_path, result, wt_hint=""):
         _release_run_locks(locks)
 
 
+_OID_HEX_RE = re.compile(r"[0-9a-fA-F]{40,64}")
+
+
 def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
-    rnd = result.get("rounds")
-    patch_name = f"diff-{rnd}.patch" if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd > 0 else "diff-0.patch"
-    patch_path = out_dir / patch_name
-    if not patch_path.exists():
-        patch_path = out_dir / "diff-0.patch"
+    patch_path = _latest_run_patch(out_dir, result) or (out_dir / "diff-0.patch")
+    files = _validate_commit_preconditions(args, out_dir, result)
 
-    if result.get("review_only"):
-        die(EXIT_USAGE, f"запуск {out_dir.name} — финальный гейт (--review-only), его не коммитят")
-    if args.accept_open:
-        if result.get("status") != "OPEN":
-            die(EXIT_OPEN, f"запуск {out_dir.name}: --accept-open только для OPEN, а не {result.get('status')}")
-        if result.get("checks_rc") != 0:
-            die(EXIT_OPEN, f"запуск {out_dir.name}: проверки не зелёные (rc={result.get('checks_rc')}): принять нельзя")
-    elif result.get("status") != "PASS":
-        die(EXIT_OPEN, f"запуск {out_dir.name}: коммитить нельзя — статус {result.get('status')} (для решения арбитра: --accept-open)")
-    if result.get("commit"):
-        die(EXIT_OPEN, f"запуск {out_dir.name} уже закоммичен: {result['commit']}")
-    if re.search(r"co-authored-by", args.message, re.I):
-        die(EXIT_SAFETY, f"запуск {out_dir.name}: в сообщении коммита не должно быть Co-Authored-By (правило пользователя)")
-    files = result.get("files")
-    if not files or not isinstance(files, list):
-        die(EXIT_OPEN, f"запуск {out_dir.name}: в result.json нет файлов")
-    base_tree = result.get("base_tree")
-    run_tree = result.get("tree")
-    orig_wt_head = result.get("head")
-    if not all(isinstance(x, str) and x for x in (base_tree, run_tree, orig_wt_head)):
-        die(EXIT_SAFETY, f"SAFETY: в result.json ({out_dir.name}) отсутствуют base_tree/tree/head; патч запуска сохранён: {patch_path}")
+    def _extract_git_oids(res_obj):
+        bt, rt, oh = res_obj.get("base_tree"), res_obj.get("tree"), res_obj.get("head")
+        if not all(isinstance(x, str) and _OID_HEX_RE.fullmatch(x) for x in (bt, rt, oh)):
+            die(EXIT_SAFETY, f"SAFETY: в result.json ({out_dir.name}) отсутствуют или повреждены base_tree/tree/head; патч запуска сохранён: {patch_path}")
+        return bt, rt, oh
 
-    wt_root = worktrees_root()
-    slot_dir = wt_root / wt_name
-    wt = slot_dir / MAIN_ROOT.name
+    base_tree, run_tree, orig_wt_head = _extract_git_oids(result)
+    slot_dir, wt, _ = _check_managed_slot_paths(wt_name, check_git=True)
 
-    def _check_slot_valid():
+    def _check_slot_valid(cur_wt_str):
         if not WORKTREE_NAME_RE.fullmatch(wt_name):
             return False
-        for path, stop in ((wt_root, state_home()), (slot_dir, wt_root), (wt, slot_dir)):
-            if _check_no_symlink_components(path, stop_at=stop) is not None:
-                return False
-        if (wt / ".git").is_symlink() or not wt.is_dir():
+        _, _, sym_err = _check_managed_slot_paths(wt_name, check_git=True)
+        if sym_err is not None or not wt.is_dir():
+            return False
+        if not isinstance(cur_wt_str, str) or not cur_wt_str:
             return False
         try:
-            return (Path(wt_str).resolve() == wt.resolve()) and is_linked_worktree(wt)
+            return (Path(cur_wt_str).resolve() == wt.resolve()) and is_linked_worktree(wt)
         except (OSError, RuntimeError):
             return False
 
-    if not _check_slot_valid():
+    if not _check_slot_valid(wt_str):
         die(EXIT_SAFETY, f"SAFETY: управляемый worktree {wt_name!r} ({wt}) отсутствует или повреждён; патч запуска сохранён: {patch_path}")
 
     dirty_main = git("status", "--porcelain").strip()
@@ -7059,8 +7197,8 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
         die(EXIT_SAFETY, f"SAFETY: основной репозиторий не чист — закоммитьте или уберите локальные правки перед посадкой {out_dir.name}:\n{dirty_main[:600]}")
 
     locks = []
+    main_lock = git_common_dir(MAIN_ROOT) / "llm-loop.lock"
     if fcntl is not None:
-        main_lock = git_common_dir(MAIN_ROOT) / "llm-loop.lock"
         wt_lock = git_common_dir(MAIN_ROOT) / "llm-loop-locks" / f"{wt_name}.lock"
         meta_payload = (json.dumps({
             "pid": os.getpid(),
@@ -7090,12 +7228,14 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
             die(EXIT_SAFETY, f"SAFETY: не удалось перечитать result.json ({out_dir.name}) после захвата замков; патч запуска сохранён: {patch_path}")
         if not isinstance(fresh_result, dict) or fresh_result.get("run_dir") != str(out_dir):
             die(EXIT_SAFETY, f"SAFETY: result.json ({out_dir.name}) не принадлежит этому каталогу запуска")
-        if fresh_result.get("commit"):
-            die(EXIT_OPEN, f"запуск {out_dir.name} уже закоммичен: {fresh_result['commit']}")
         result = fresh_result
-        if not _check_slot_valid():
+        files = _validate_commit_preconditions(args, out_dir, result)
+        base_tree, run_tree, orig_wt_head = _extract_git_oids(result)
+        wt_str = result.get("worktree")
+        if not _check_slot_valid(wt_str):
             die(EXIT_SAFETY, f"SAFETY: управляемый worktree {wt_name!r} ({wt}) отсутствует или повреждён; патч запуска сохранён: {patch_path}")
 
+        target_ref = _commit_target_ref(wt_name, out_dir)
         h_main = git("rev-parse", "HEAD").strip()
         head_tree = git("rev-parse", "HEAD^{tree}").strip()
         if not tree_exists(base_tree) or not tree_exists(run_tree):
@@ -7131,7 +7271,7 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
         ran_check_cmd = wt_check_cmd
         need_checks = not (
             target_tree == result.get("checks_tree")
-            and result.get("checks_rc") == 0
+            and _is_green_rc(result.get("checks_rc"))
             and result.get("check_cmd") == wt_check_cmd
         )
         if need_checks:
@@ -7139,20 +7279,37 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
                 usage("не задана команда проверок: check_cmd в .llm-loop.toml или LLM_LOOP_CHECK_CMD")
             RUN.clear()
             RUN.update(fresh_run())
-            old_sigs = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
+            old_sigs = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGTERM, signal.SIGHUP)}
             try:
                 wt_c = str(wt)
                 try:
+                    step = 0
                     try:
                         subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", wt_tree], check=True)
+                        step = 1
                         subprocess.run(["git", "-C", wt_c, "update-index", "-q", "--refresh"], check=False)
+                        step = 2
                         subprocess.run(["git", "-C", wt_c, "read-tree", "-u", "-m", wt_tree, target_tree], check=True)
+                        step = 3
                         subprocess.run(["git", "-C", wt_c, "update-ref", "--no-deref", "HEAD", h_main], check=True)
+                        step = 4
                         subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", h_main], check=True)
+                        step = 5
                     except subprocess.CalledProcessError as e:
+                        if step >= 3:
+                            subprocess.run(["git", "-C", wt_c, "update-ref", "--no-deref", "HEAD", wt_head],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            subprocess.run(["git", "-C", wt_c, "read-tree", "-u", "--reset", wt_tree],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            subprocess.run(["git", "-C", wt_c, "read-tree", "--reset", wt_head],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         die(EXIT_INFRA, f"не удалось подготовить worktree {wt_name!r} к checks-commit ({e}); "
                                         f"основной репозиторий чист на {h_main[:9]}")
+                    for s in (signal.SIGTERM, signal.SIGHUP):
+                        signal.signal(s, on_signal)
                     with in_worktree(wt, discover_mcp=False):
+                        if not CHECK_CMD:
+                            usage("не задана команда проверок: check_cmd в .llm-loop.toml или LLM_LOOP_CHECK_CMD")
                         ran_check_cmd = CHECK_CMD
                         if snapshot_tree() != target_tree:
                             die(EXIT_SAFETY, f"SAFETY: дерево worktree {wt_name!r} после перехода не совпало с target_tree ({out_dir.name})")
@@ -7160,25 +7317,18 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
                             rc, tail = checks(out_dir, "checks-commit")
                         except Stop as e:
                             code = EXIT_SAFETY if e.code == EXIT_SAFETY else EXIT_INFRA
-                            die(code, f"{e.reason}; основной репозиторий чист на {h_main[:9]}. "
-                                      f"Повторите: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}")
+                            retry_hint = (f" Повторите: {_format_commit_cmd(target_ref, args)}"
+                                          if code == EXIT_INFRA else "")
+                            die(code, f"{e.reason}; основной репозиторий чист на {h_main[:9]}.{retry_hint}")
                         after_checks_tree = snapshot_tree()
                         if after_checks_tree != target_tree:
                             stray = changed_files(target_tree, after_checks_tree)
                             die(EXIT_SAFETY, f"SAFETY: проверки checks-commit изменили дерево в {wt_name!r}: {', '.join(stray[:10])}")
                 except (Interrupted, KeyboardInterrupt) as e:
                     die(EXIT_INFRA, f"прервано во время checks-commit ({e or 'SIGINT'}); основной репозиторий чист на {h_main[:9]}. "
-                                    f"Повторите: llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}")
+                                    f"Повторите: {_format_commit_cmd(target_ref, args)}")
                 if rc != 0:
-                    res_args = result.get("args") if isinstance(result.get("args"), dict) else {}
-                    extra_flags = []
-                    for s in (res_args.get("scope") or ()):
-                        if isinstance(s, str) and s:
-                            extra_flags.append(f"--scope {shlex.quote(s)}")
-                    for u in (res_args.get("unlock") or ()):
-                        if isinstance(u, str) and u:
-                            extra_flags.append(f"--unlock {shlex.quote(u)}")
-                    flags_str = (" " + " ".join(extra_flags)) if extra_flags else ""
+                    flags_str = _format_scope_unlock_flags(result.get("args"))
                     fix_cmd = (f"llm-loop run --worktree {shlex.quote(wt_name)} -f <fix.md> "
                                f"--allow-dirty --base HEAD{flags_str}")
                     tail_block = f"\n--- хвост checks-commit.log ---\n{tail}\n" if tail else "\n"
@@ -7194,30 +7344,39 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
                 for s, h in old_sigs.items():
                     signal.signal(s, h)
 
-        dirty_now = git("status", "--porcelain").strip()
-        if dirty_now:
-            die(EXIT_SAFETY, f"SAFETY: основной репозиторий изменился во время checks-commit ({out_dir.name}):\n{dirty_now[:600]}")
-        if git("rev-parse", "HEAD").strip() != h_main:
-            die(EXIT_SAFETY, f"SAFETY: HEAD основного репозитория сдвинулся во время checks-commit ({out_dir.name})")
+        wt_meta_fd = None
+        try:
+            try:
+                wt_meta_fd = _open_flock(git_common_dir(MAIN_ROOT) / "llm-loop-wt.lock",
+                                         shared=False, blocking=True, create=True)
+            except Stop as e:
+                die(EXIT_SAFETY, e.reason)
+            dirty_now = git("status", "--porcelain").strip()
+            if dirty_now:
+                die(EXIT_SAFETY, f"SAFETY: основной репозиторий изменился во время checks-commit ({out_dir.name}):\n{dirty_now[:600]}")
+            if git("rev-parse", "HEAD").strip() != h_main:
+                die(EXIT_SAFETY, f"SAFETY: HEAD основного репозитория сдвинулся во время checks-commit ({out_dir.name})")
 
-        try:
-            git("read-tree", "-u", "-m", "HEAD", target_tree)
-        except subprocess.CalledProcessError:
-            subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            die(EXIT_INFRA, f"запуск {out_dir.name}: не удалось применить дерево {target_tree[:12]} к основному репозиторию")
-        staged = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1])
-        if staged != set(files):
-            subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            die(EXIT_SAFETY, f"запуск {out_dir.name}: индекс не совпал с результатом запуска: {sorted(staged ^ set(files))}")
-        try:
-            git("commit", "-q", "-m", args.message)
-        except subprocess.CalledProcessError:
-            subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            die(EXIT_INFRA, f"запуск {out_dir.name}: git commit упал (хуки?); основной репозиторий возвращён в чистое состояние")
-        sha = git("rev-parse", "HEAD").strip()
+            try:
+                git("read-tree", "-u", "-m", "HEAD", target_tree)
+            except subprocess.CalledProcessError:
+                subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                die(EXIT_INFRA, f"запуск {out_dir.name}: не удалось применить дерево {target_tree[:12]} к основному репозиторию")
+            staged = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")[:-1])
+            if staged != set(files):
+                subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                die(EXIT_SAFETY, f"запуск {out_dir.name}: индекс не совпал с результатом запуска: {sorted(staged ^ set(files))}")
+            try:
+                git("commit", "-q", "-m", args.message)
+            except subprocess.CalledProcessError:
+                subprocess.run(["git", "-C", str(MAIN_ROOT), "read-tree", "-u", "--reset", "HEAD"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                die(EXIT_INFRA, f"запуск {out_dir.name}: git commit упал (хуки?); основной репозиторий возвращён в чистое состояние")
+            sha = git("rev-parse", "HEAD").strip()
+        finally:
+            _close_flock(wt_meta_fd)
 
         result["commit"] = sha
         if args.accept_open:
@@ -7235,13 +7394,32 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
             die(e.code, e.reason)
 
         cache_status = "пропущен (занят RUNS)"
-        if result.get("checks_rc") == 0 and result.get("checks_tree") == target_tree:
+        if _is_green_rc(result.get("checks_rc")) and result.get("checks_tree") == target_tree:
+            runs_lock_path = RUNS / "llm-loop.lock"
+            same_as_main_lock = False
+            if fcntl is not None and locks:
+                try:
+                    same_as_main_lock = (
+                        not runs_lock_path.is_symlink()
+                        and not runs_lock_path.parent.is_symlink()
+                        and runs_lock_path.resolve() == main_lock.resolve()
+                    )
+                except (OSError, RuntimeError):
+                    same_as_main_lock = False
             runs_lock_fd = None
-            try:
-                runs_lock_fd = _open_flock(RUNS / "llm-loop.lock", shared=False, blocking=False, create=True)
-            except (BlockingIOError, Stop, OSError):
-                runs_lock_fd = None
-            else:
+            lock_ok = same_as_main_lock or fcntl is None
+            if not lock_ok:
+                try:
+                    runs_lock_fd = _open_flock(runs_lock_path, shared=False, blocking=False, create=True)
+                    lock_ok = True
+                except (BlockingIOError, Stop, OSError):
+                    runs_lock_fd = None
+                    lock_ok = False
+            if lock_ok:
+                cc_log_path = RUNS / "committed-check.log"
+                cc_json_path = RUNS / "committed-check.json"
+                old_log_bytes = None
+                had_old_log = False
                 try:
                     log_name = result.get("checks_log")
                     check_cmd_val = result.get("check_cmd")
@@ -7253,16 +7431,43 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
                                 log_text = _reuse_checks_log_header(
                                     target_tree, check_cmd_val, out_dir.name, log_name
                                 ) + log_text
-                            _atomic_write_bytes(RUNS / "committed-check.log", log_text.encode("utf-8"), 0o600)
-                            atomic_write_json(RUNS / "committed-check.json", {
-                                "run_dir": str(RUNS.resolve()),
-                                "source_run": out_dir.name,
-                                "checks_tree": target_tree,
-                                "checks_rc": 0,
-                                "check_cmd": check_cmd_val,
-                                "checks_log": "committed-check.log",
-                                "checks_reused_from": result.get("checks_reused_from") or out_dir.name,
-                            })
+                            if cc_log_path.is_file() and not cc_log_path.is_symlink():
+                                try:
+                                    old_log_bytes = _read_bytes_nofollow(cc_log_path)
+                                    had_old_log = True
+                                except OSError:
+                                    old_log_bytes = None
+                                    had_old_log = False
+                            _atomic_write_bytes(cc_log_path, log_text.encode("utf-8"), 0o600)
+                            try:
+                                atomic_write_json(cc_json_path, {
+                                    "run_dir": str(RUNS.resolve()),
+                                    "source_run": out_dir.name,
+                                    "checks_tree": target_tree,
+                                    "checks_rc": 0,
+                                    "check_cmd": check_cmd_val,
+                                    "checks_log": "committed-check.log",
+                                    "checks_reused_from": result.get("checks_reused_from") or out_dir.name,
+                                })
+                            except BaseException:
+                                restored = False
+                                if had_old_log and old_log_bytes is not None:
+                                    try:
+                                        _atomic_write_bytes(cc_log_path, old_log_bytes, 0o600)
+                                        restored = True
+                                    except (Stop, OSError):
+                                        restored = False
+                                elif not cc_log_path.is_symlink():
+                                    try:
+                                        cc_log_path.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                if not restored and not cc_json_path.is_symlink():
+                                    try:
+                                        cc_json_path.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                raise
                             cache_status = "обновлён"
                         else:
                             cache_status = "пропущен (нет лога проверок)"
@@ -7271,8 +7476,7 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
                 except (Stop, OSError, ValueError):
                     cache_status = "пропущен (ошибка записи)"
                 finally:
-                    if runs_lock_fd is not None:
-                        _release_run_locks([(runs_lock_fd, RUNS / "llm-loop.lock", False)])
+                    _close_flock(runs_lock_fd)
 
         wt_removed_msg = f"worktree {wt_name} удалён"
         try:
@@ -7314,8 +7518,12 @@ def commit(args):
     wt_name = result.get("worktree_name")
     if wt_name is not None and (not isinstance(wt_name, str) or not wt_name):
         usage(f"запуск {out_dir.name}: некорректное поле worktree_name в result.json")
-    if not has_wt_name and wt_str is not None:
-        wt_name = managed_worktree_name(Path(wt_str))
+    if wt_str is not None:
+        inferred_name = managed_worktree_name(Path(wt_str))
+        if not has_wt_name:
+            wt_name = inferred_name
+        elif inferred_name is not None and (wt_name is None or wt_name != inferred_name):
+            usage(f"запуск {out_dir.name}: несогласованные метаданные worktree ({wt_str}) и worktree_name ({wt_name!r})")
     if wt_name is not None and wt_str is None:
         usage(f"запуск {out_dir.name}: в result.json задан worktree_name без worktree")
 
@@ -7323,10 +7531,11 @@ def commit(args):
     if wt_name is not None:
         # Случай А — управляемый слот: коммитится строго из MAIN_ROOT
         if not is_in_main:
+            target_ref = _commit_target_ref(wt_name, out_dir)
             usage(
                 f"запуск {out_dir.name} выполнен в управляемом worktree {wt_name!r} (detached HEAD) "
                 f"и коммитится только из основного репозитория: "
-                f"cd {shlex.quote(str(MAIN_ROOT))} && llm-loop commit {shlex.quote(wt_name)} -m {shlex.quote(args.message)}"
+                f"cd {shlex.quote(str(MAIN_ROOT))} && {_format_commit_cmd(target_ref, args)}"
             )
         return _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str)
 
@@ -7340,7 +7549,7 @@ def commit(args):
             usage(
                 f"запуск {out_dir.name} выполнен в ручном worktree ({wt_str}) "
                 f"и коммитится локально внутри него: "
-                f"cd {shlex.quote(wt_str)} && llm-loop commit {shlex.quote(out_dir.name)} -m {shlex.quote(args.message)}"
+                f"cd {shlex.quote(wt_str)} && {_format_commit_cmd(out_dir.name, args)}"
             )
         return _commit_local(args, out_dir, res_path, result)
 
@@ -7349,12 +7558,14 @@ def commit(args):
         usage(
             f"запуск {out_dir.name} выполнен в основном репозитории ({MAIN_ROOT}) "
             f"и коммитится локально из него: "
-            f"cd {shlex.quote(str(MAIN_ROOT))} && llm-loop commit {shlex.quote(out_dir.name)} -m {shlex.quote(args.message)}"
+            f"cd {shlex.quote(str(MAIN_ROOT))} && {_format_commit_cmd(out_dir.name, args)}"
         )
     return _commit_local(args, out_dir, res_path, result, wt_hint=wt_hint)
 
 
 def ledger_rows(since=None):
+    if not RUNS.is_dir() or RUNS.is_symlink():
+        return []
     ledgers = []
     top = RUNS / "ledger.jsonl"
     if top.is_file() and not top.is_symlink():
