@@ -78,10 +78,9 @@ description: Отправить одну задачу исполнителю (Op
   при межтранспортной эскалации или `--continue` со сменой транспорта запускается новая сессия целевого
   клиента с передачей контекста (исходная задача, ограничения, `git diff --stat` и прежние отчёты,
   включая `REJECTED`) без дублирования.
-- **Профили, песочница и MCP исполнителя:** на всех трёх клиентах до запуска и после хода действуют
-  запреты `git commit/push/tag/config`, `gh` и правки защищённых и неразблокированных `forbidden`
-  путей (кроме отслеживаемых шаблонов вроде `.env.example`), а у `agy` и `claude` дополнительно
-  блокируются `git -c` и `git --config-env`:
+- **Профили, песочница и MCP исполнителя:** на всех трёх клиентах (`opencode`, `agy`, `claude`) до запуска и после хода действуют
+  запреты `git commit/push/tag/config/worktree`, `git -c`, `git --config-env`, `gh` и правки защищённых и неразблокированных `forbidden`
+  путей (кроме отслеживаемых шаблонов вроде `.env.example`):
   - `opencode`: `opencode run --standalone` с запретом `execute` (Code Mode); `shared_service = true`
     возвращает общий сервис opencode без запретов.
   - `agy`: запускается без `--dangerously-skip-permissions` (`permissions.deny`, `write_file(<ROOT>)` и чтение `out_dir` и
@@ -145,7 +144,7 @@ description: Отправить одну задачу исполнителю (Op
   `llm-loop worktree`, `llm-loop commit`), `git commit/push` и `gh pr` вне песочницы (`BypassSandbox: true`
   или правила `command(llm-loop)`, `command(git commit)`, `command(git push)`, `command(gh pr)`); чтение
   `git status/diff/log` можно оставить в песочнице.
-- Защищённые пути (`.env*`, `.claude`, `.agents`, `.git/hooks`, `.git/info`, `opencode.json`, `.opencode`, `.llm-loop.toml`, сам инструмент, глобальные настройки
+- Защищённые пути (`.env*`, `.claude`, `.agents`, `.mcp.json`, `.git/hooks`, `.git/info`, `opencode.json`, `.opencode`, `.llm-loop.toml`, сам инструмент, глобальные настройки
   и skills всех трёх клиентов) сверяются по sha256 до и после хода исполнителя; нарушение — код 3.
   Отслеживаемые git шаблоны под этими glob-путями (`.env.example`, `*.sample`, `*.template`, `*.dist`) не защищены:
   их правка видна в diff и проходит ревью, `--unlock` для них не нужен. Защищены `.env` и не-шаблонные `.env.*`
@@ -159,4 +158,4 @@ description: Отправить одну задачу исполнителю (Op
   `SERIALIZE_CHECKS`, `IMPL_MODEL`, `ESCALATE_MODEL`, `IMPL_BUDGET_USD`, `AGY_SANDBOX`, `CLAUDE_SANDBOX`,
   `REVIEW_MODEL`, `REVIEW_TRANSPORT`, `GATE_REVIEW_MODELS`, `REVIEW_TIMEOUT`/`CLAUDE_TIMEOUT`,
   `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …).
-  Полный список — в `llm-loop --help` и README.
+  Полный список — в `docs/configuration.md` (и шаблоне `llm-loop init`).

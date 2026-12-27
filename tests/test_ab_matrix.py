@@ -713,3 +713,98 @@ def test_ab_replay_resolve_journal_run_rejects_relative_symlink_in_cwd(tmp_path,
         ar.resolve_journal_run(tmp_path / "journal", "link-parent/real-run")
 
 
+def test_ab_replay_resolve_slot_named_wt(tmp_path):
+    ar = load_tool_mod("tools/ab_replay.py", "ab_replay_wt_slot_mod")
+    jdir = tmp_path / "journal"
+    r1 = jdir / "wt" / "wt" / "20261226-120000-wt"
+    r2 = jdir / "wt" / "wt" / "20261226-120500-wt"
+    for r in (r1, r2):
+        r.mkdir(parents=True)
+        (r / "result.json").write_text(json.dumps({"status": "PASS"}))
+
+    assert ar.resolve_journal_run(jdir, "wt") == r2
+
+
+def test_ab_matrix_validate_outside_git_repo_ignores_cwd_collision(tmp_path, monkeypatch):
+    fx = make_parallel_wave_fixture(tmp_path)
+    outside = tmp_path / "outside-no-git"
+    outside.mkdir()
+    # Одноимённые каталоги в cwd не должны перехватывать поиск в журнале repo_path
+    for collide in (fx["r1"].name, "pkt-2"):
+        cdir = outside / collide
+        cdir.mkdir()
+        (cdir / "result.json").write_text(json.dumps({"commit": "0" * 40, "head": "0" * 40}))
+
+    manifest = outside / "suite.toml"
+    manifest.write_text(f"""
+name = "outside-validate"
+worktree_root = "{tmp_path / 'wt'}"
+[impl]
+[[impl.candidates]]
+id = "m1"
+model = "agy:gemini-4-neon-medium"
+[[tasks]]
+id = "t1"
+repo = "{fx['repo']}"
+run = "{fx['r1'].name}"
+stack = "Test"
+phases = ["impl", "review"]
+[[tasks]]
+id = "t2"
+repo = "{fx['repo']}"
+run = "pkt-2"
+stack = "Test"
+phases = ["impl", "review"]
+""")
+    monkeypatch.setattr(ab, "journal_of", lambda r: fx["jdir"])
+    monkeypatch.setattr(ab, "load_dl", lambda: (_ for _ in ()).throw(AssertionError("validate must not call load_dl")))
+    monkeypatch.chdir(outside)
+
+    rc = ab.main(["validate", str(manifest)])
+    assert rc == 0
+
+
+def test_ab_parent_fallback_and_symlink_result_in_wt_slot(tmp_path, monkeypatch):
+    fx = make_parallel_wave_fixture(tmp_path)
+    ar = load_tool_mod("tools/ab_replay.py", "ab_replay_fb_mod")
+    monkeypatch.setattr(ab, "journal_of", lambda r: fx["jdir"])
+
+    # Невалидный head в r1 -> fallback parent = commit_parent (h0)
+    r1_data = json.loads((fx["r1"] / "result.json").read_text())
+    r1_data["head"] = "deadbeef" * 5
+    (fx["r1"] / "result.json").write_text(json.dumps(r1_data))
+
+    # Отсутствующий head в r2_open -> fallback parent = commit_parent (c1)
+    r2_open_data = json.loads((fx["r2_open"] / "result.json").read_text())
+    r2_open_data.pop("head", None)
+    (fx["r2_open"] / "result.json").write_text(json.dumps(r2_open_data))
+
+    items = ar.load_items(fx["repo"], fx["jdir"], fx["h0"], fx["c2"])
+    assert len(items) == 2
+    assert items[0]["parent"] == fx["h0"] and items[0]["commit_parent"] == fx["h0"]
+    assert items[1]["parent"] == fx["c1"] and items[1]["commit_parent"] == fx["c1"]
+
+    runs = ar.load_runs(fx["repo"], fx["jdir"], [fx["r1"].name, fx["r2_open"].name])
+    assert runs[0]["parent"] == fx["h0"]
+    assert runs[1]["parent"] == fx["c1"]
+
+    rt_missing_head = ab.resolve_task({"id": "t-fb", "repo_path": fx["repo"], "run": fx["r2_open"].name, "phases": ["impl"]})
+    assert rt_missing_head["parent"] == fx["c1"]
+
+    # Симлинковый result.json внутри RUNS/wt/<slot>/<run>/ должен игнорироваться
+    sym_run = fx["jdir"] / "wt" / "pkt-1" / "20261226-130000-pkt-1"
+    sym_run.mkdir()
+    (sym_run / "result.json").symlink_to(fx["r1"] / "result.json")
+
+    assert sym_run not in ar.iter_journal_run_dirs(fx["jdir"])
+    assert ar.resolve_journal_run(fx["jdir"], "pkt-1") == fx["r1"]
+    with pytest.raises(SystemExit):
+        ar.resolve_journal_run(fx["jdir"], sym_run.name)
+
+    with pytest.raises(RuntimeError, match="запуск не найден"):
+        ab.resolve_task({"id": "t-sym-res", "repo_path": fx["repo"], "run": sym_run.name, "phases": ["impl"]})
+    rt_slot = ab.resolve_task({"id": "t-slot-clean", "repo_path": fx["repo"], "run": "pkt-1", "phases": ["impl"]})
+    assert rt_slot["run_dir"] == fx["r1"].resolve()
+
+
+

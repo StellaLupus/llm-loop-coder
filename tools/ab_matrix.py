@@ -134,12 +134,18 @@ def worktree_path(worktree_root, repo_path):
     return Path(worktree_root) / h / p.name
 
 
+_DL_MOD = None
+
+
 def load_dl():
-    """Загружает bin/llm-loop как модуль ради общих промптов, парсеров и read-only настроек."""
-    loader = importlib.machinery.SourceFileLoader("llm_loop_ab_mod", str(TOOL))
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(mod)
-    return mod
+    """Загружает bin/llm-loop как модуль с кэшированием ради общих промптов, парсеров и read-only настроек."""
+    global _DL_MOD
+    if _DL_MOD is None:
+        loader = importlib.machinery.SourceFileLoader("llm_loop_ab_mod", str(TOOL))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        _DL_MOD = mod
+    return _DL_MOD
 
 
 def parse_model_spec(spec):
@@ -381,17 +387,65 @@ def check_diff0_applies(repo, parent, diff0_path):
         return chk.returncode == 0, chk.stderr.strip()[:200]
 
 
+def iter_journal_run_dirs(journal):
+    """Обходит не-симлинковые каталоги запусков jdir/* и jdir/wt/*/* с обычным result.json."""
+    j = Path(journal)
+    if not j.is_dir() or j.is_symlink():
+        return []
+    dirs = []
+    for d in j.iterdir():
+        if d.name == "wt" or d.is_symlink() or not d.is_dir():
+            continue
+        res = d / "result.json"
+        if res.is_file() and not res.is_symlink():
+            dirs.append(d)
+    wt_root = j / "wt"
+    if wt_root.is_dir() and not wt_root.is_symlink():
+        for slot in wt_root.iterdir():
+            if slot.is_symlink() or not slot.is_dir():
+                continue
+            for d in slot.iterdir():
+                if d.is_symlink() or not d.is_dir():
+                    continue
+                res = d / "result.json"
+                if res.is_file() and not res.is_symlink():
+                    dirs.append(d)
+    return sorted(dirs, key=lambda d: (d.name, str(d)))
+
+
+def resolve_journal_run_dir(journal, run_name, task_id):
+    """Разрешает имя запуска или короткое имя слота <name> строго внутри jdir без load_dl() и без проверки cwd."""
+    raw = str(run_name).strip()
+    j = Path(journal)
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw:
+        raise RuntimeError(f"{task_id}: запуск не найден: {j / raw / 'result.json'}")
+    matches = [d for d in iter_journal_run_dirs(j) if d.name == raw]
+    if len(matches) > 1:
+        raise RuntimeError(f"{task_id}: неоднозначное имя запуска {raw!r}: {', '.join(str(m) for m in matches)}")
+    if len(matches) == 1:
+        return matches[0].resolve()
+    wt_root = j / "wt"
+    slot_dir = wt_root / raw
+    if (wt_root.is_dir() and not wt_root.is_symlink()
+            and slot_dir.is_dir() and not slot_dir.is_symlink()):
+        slot_runs = [
+            d for d in slot_dir.iterdir()
+            if not d.is_symlink() and d.is_dir()
+            and (d / "result.json").is_file() and not (d / "result.json").is_symlink()
+        ]
+        if slot_runs:
+            slot_runs.sort(key=lambda d: (d.name, str(d)))
+            return slot_runs[-1].resolve()
+    raise RuntimeError(f"{task_id}: запуск не найден: {j / raw / 'result.json'}")
+
+
 def resolve_task(task, verify_diff0=False):
     """Загружает метаданные исходного запуска из журнала репозитория и проверяет git-коммиты."""
     repo = task["repo_path"]
     if not (repo / ".git").exists():
         raise RuntimeError(f"{task['id']}: репозиторий не найден: {repo}")
     jdir = journal_of(repo)
-    dl = load_dl()
-    try:
-        run_dir = dl.resolve_run_dir(task["run"], base=jdir)
-    except SystemExit as e:
-        raise RuntimeError(f"{task['id']}: неоднозначное имя запуска {task['run']!r} ({e})") from None
+    run_dir = resolve_journal_run_dir(jdir, task["run"], task["id"])
     res_file = run_dir / "result.json"
     if res_file.is_symlink() or not res_file.is_file():
         raise RuntimeError(f"{task['id']}: запуск не найден: {res_file}")
@@ -401,10 +455,8 @@ def resolve_task(task, verify_diff0=False):
     cur_name, last = run_dir.name, orig
     if not last.get("commit"):
         all_runs = []
-        for d in dl.iter_run_dirs(base=jdir, require_result=True):
+        for d in iter_journal_run_dirs(jdir):
             rp = d / "result.json"
-            if d.is_symlink() or rp.is_symlink() or not rp.is_file():
-                continue
             try:
                 data = json.loads(rp.read_text())
                 if isinstance(data, dict):
@@ -914,19 +966,8 @@ def run_impl_cell(task, cand, suite, wt, repo_cfg, cell_dir, out_dir):
 
 
 def read_base_review_rules(repo, base, max_chars=8192):
-    """Читает REVIEW.md из базового коммита/дерева репозитория без опоры на глобальный dl.ROOT."""
-    try:
-        res = sh("git", "cat-file", "blob", f"{base}:REVIEW.md", cwd=repo, check=False)
-    except UnicodeDecodeError:
-        return ""
-    if res.returncode != 0:
-        return ""
-    text = res.stdout.strip()
-    if not text:
-        return ""
-    if len(text) > max_chars:
-        text = text[:max_chars].rstrip() + "\n… (REVIEW.md обрезан)"
-    return f"\nПравила ревью репозитория (REVIEW.md из базового дерева — следуй им строго):\n{text}\n"
+    """Читает REVIEW.md из базового коммита/дерева репозитория через bin/llm-loop."""
+    return load_dl().base_review_rules(base, max_chars=max_chars, root=repo)
 
 
 def run_review_cell(dl, task, cand, suite, wt, cell_dir):

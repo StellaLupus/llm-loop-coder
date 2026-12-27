@@ -107,14 +107,8 @@ def resolve_journal_run(journal, name):
     p = Path(raw)
     if p.is_absolute() or "/" in raw or "\\" in raw:
         cand = p if (p.is_absolute() or p.exists() or p.is_symlink()) else (j / p)
-        if cand != p:
-            cur = j
-            for part in p.parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    sys.exit(f"запуск {raw!r} содержит симлинк")
-        elif not p.is_absolute():
-            cur = Path()
+        if not p.is_absolute():
+            cur = j if cand != p else Path()
             for part in p.parts:
                 cur = cur / part
                 if cur.is_symlink():
@@ -128,7 +122,7 @@ def resolve_journal_run(journal, name):
         sys.exit(f"неоднозначное имя запуска {raw!r}: {', '.join(str(m) for m in matches)}")
     if len(matches) == 1:
         return matches[0]
-    if raw not in (".", "..", "wt"):
+    if raw not in (".", ".."):
         wt_root = j / "wt"
         slot_dir = wt_root / raw
         if (wt_root.is_dir() and not wt_root.is_symlink()
@@ -142,6 +136,16 @@ def resolve_journal_run(journal, name):
                 slot_runs.sort(key=lambda d: (d.name, str(d)))
                 return slot_runs[-1]
     sys.exit(f"запуск {raw!r} не найден в {journal}")
+
+
+def resolve_run_parent(repo, orig_r, commit):
+    """Возвращает (parent, commit_parent): head исходного запуска, если он валиден в git, иначе commit^."""
+    commit_parent = sh("git", "rev-parse", f"{commit}^", cwd=repo).stdout.strip()
+    base = orig_r.get("head")
+    if (isinstance(base, str) and base
+            and sh("git", "rev-parse", "--verify", f"{base}^{{commit}}", cwd=repo, check=False).returncode == 0):
+        return base, commit_parent
+    return commit_parent, commit_parent
 
 
 def load_items(repo, journal, first, last):
@@ -172,13 +176,7 @@ def load_items(repo, journal, first, last):
                 break
             orig_dir, orig_r = prev
             visited.add(orig_dir.resolve())
-        commit_parent = sh("git", "rev-parse", f"{c}^", cwd=repo).stdout.strip()
-        base = orig_r.get("head")
-        if (isinstance(base, str) and base
-                and sh("git", "rev-parse", "--verify", f"{base}^{{commit}}", cwd=repo, check=False).returncode == 0):
-            parent = base
-        else:
-            parent = commit_parent
+        parent, commit_parent = resolve_run_parent(repo, orig_r, c)
         item = {
             "commit": c, "parent": parent, "commit_parent": commit_parent,
             "run_dir": orig_dir, "orig": orig_r, "last": last_r,
@@ -224,13 +222,7 @@ def load_runs(repo, journal, names):
             cur_name, cur_dir, last = nxt[-1]
             visited.add(cur_dir.resolve())
         commit = last["commit"]
-        commit_parent = sh("git", "rev-parse", f"{commit}^", cwd=repo).stdout.strip()
-        base = r.get("head")
-        if (isinstance(base, str) and base
-                and sh("git", "rev-parse", "--verify", f"{base}^{{commit}}", cwd=repo, check=False).returncode == 0):
-            parent = base
-        else:
-            parent = commit_parent
+        parent, commit_parent = resolve_run_parent(repo, r, commit)
         if parent != commit_parent:
             log(f"{name}: родитель коммита {commit_parent[:8]} не совпадает с head запуска {parent[:8]} — беру head запуска")
         items.append({
