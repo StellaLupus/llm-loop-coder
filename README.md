@@ -49,12 +49,26 @@ flowchart LR
 
 **Требования:** Python ≥ 3.11 (stdlib), `git` (для параллельных управляемых worktree `--worktree` требуется `git >= 2.40`), хотя бы один клиент в `PATH` (`opencode`, `claude` или `agy`), для PR — `gh`.
 
+### Из релиза (рекомендуется)
+
 ```sh
-git clone git@github.com:StellaLupus/llm-loop-coder.git ~/work_home/llm-loop-coder
-cd ~/work_home/llm-loop-coder && make install
+curl -fsSL https://github.com/StellaLupus/llm-loop-coder/releases/latest/download/install.sh | sh
 ```
 
-Установщик ставит `~/.local/bin/llm-loop` и создаёт симлинки skills `llm-loop` и `llm-loop-epic` во все три клиентских каталога (`~/.claude/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`). Обновление — `git pull`, удаление — `make uninstall`, пути переопределяются через `LLM_LOOP_BIN_DIR` и `LLM_LOOP_SKILLS_DIR`.
+Установщик скачивает релизный архив, проверяет `SHA256SUMS`, раскладывает версию в `~/.local/share/llm-loop-coder/releases/<tag>` с атомарным симлинком `current` и создаёт симлинки `~/.local/bin/llm-loop` и skills `llm-loop`, `llm-loop-epic` во все три клиентских каталога (`~/.claude/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`).
+
+- **Проверка и обновление:** `llm-loop update --check`, `llm-loop update`, откат или пиннинг: `llm-loop update --version v1.0.0`.
+- **Удаление:** `~/.local/share/llm-loop-coder/current/install.sh --uninstall`.
+- **Переопределение путей:** `LLM_LOOP_BIN_DIR`, `LLM_LOOP_SKILLS_DIR`, `LLM_LOOP_INSTALL_DIR`, `LLM_LOOP_VERSION`.
+
+### Из git-клона (для разработки)
+
+```sh
+git clone https://github.com/StellaLupus/llm-loop-coder.git ~/llm-loop-coder
+cd ~/llm-loop-coder && make install
+```
+
+В этом режиме симлинки ведут напрямую в клон: обновление — `git pull` (удаление ссылок — `make uninstall`).
 
 > [!NOTE]
 > Глобальные skills **`code-review-and-quality`** (ревью) и **`receiving-code-review`** (ответ на ревью) не входят в репозиторий и должны лежать в каталоге skills вашего клиента. Имена переопределяются ключами `review_skill` и `respond_skill`.
@@ -90,6 +104,8 @@ llm-loop commit -m "Сообщение"        # закоммитить, есл�
 
 | Команда | Назначение |
 |---|---|
+| `llm-loop --version` | Показать установленную версию `llm-loop` |
+| `llm-loop update [--check\|--version TAG]` | Проверить или установить обновление из GitHub Releases (с проверкой `SHA256SUMS` и откатом) |
 | `llm-loop init` | Создать `.llm-loop.toml` (угадывает `check_cmd`) и добавить `.llm-loop/` в `.gitignore` |
 | `llm-loop run -f task.md` | Запустить полный цикл реализации, проверок и ревью |
 | `llm-loop run --worktree <name> -f task.md` | Запустить задачу параллельно в изолированном управляемом `git worktree` (требует `git >= 2.40`) |
