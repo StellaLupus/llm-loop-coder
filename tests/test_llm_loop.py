@@ -9114,7 +9114,7 @@ def test_checks_once_timeout_symlink_kills_process_group_and_releases_lock(dl, r
     monkeypatch.setattr(
         dl,
         "CHECK_CMD",
-        f'{dl.shlex.quote(dl.sys.executable)} -c "import os, sys, time; open(sys.argv[1], \'w\').write(str(os.getpid())); time.sleep(30)" {dl.shlex.quote(str(pid_file))}',
+        f'{dl.shlex.quote(dl.sys.executable)} -c "import os, sys, time; open(sys.argv[1], \'w\').write(str(os.getpid())); time.sleep(30)" {dl.shlex.quote(str(pid_file))}; true',
     )
 
     with pytest.raises(dl.Stop) as exc:
@@ -9125,8 +9125,15 @@ def test_checks_once_timeout_symlink_kills_process_group_and_releases_lock(dl, r
     # Процесс проверок должен быть убит до возврата из checks_once
     assert pid_file.is_file()
     child_pid = int(pid_file.read_text().strip())
-    with pytest.raises(ProcessLookupError):
+    try:
         os.kill(child_pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        # В контейнере без zombie-reaper (PID 1 не пожинает сирот) мёртвый процесс остаётся "Z"
+        stat = Path(f"/proc/{child_pid}/stat").read_text(errors="replace")
+        rparen = stat.rfind(")")
+        assert rparen >= 0 and stat[rparen + 1:].split()[0] == "Z"
 
     # Замок llm-loop-checks.lock должен быть освобождён
     checks_lock = dl.git_common_dir() / "llm-loop-checks.lock"
@@ -9146,6 +9153,45 @@ def test_checks_once_timeout_symlink_kills_process_group_and_releases_lock(dl, r
     assert fd2 is not None
     dl.fcntl.flock(fd2, dl.fcntl.LOCK_UN)
     os.close(fd2)
+
+
+def test_wait_pgid_stopped_handles_invalid_pgid_errors_and_zombies(dl, monkeypatch):
+    killpg_calls = []
+
+    def fake_killpg(pgid, sig):
+        killpg_calls.append((pgid, sig))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(dl.os, "killpg", fake_killpg)
+    dl._wait_pgid_stopped(0)
+    dl._wait_pgid_stopped(-5)
+    assert killpg_calls == []
+
+    dl._wait_pgid_stopped(12345)
+    assert killpg_calls == [(12345, 0)]
+
+    def fake_killpg_eperm(pgid, sig):
+        killpg_calls.append((pgid, sig))
+        raise PermissionError
+
+    monkeypatch.setattr(dl.os, "killpg", fake_killpg_eperm)
+    dl._wait_pgid_stopped(12346)
+    assert killpg_calls[-1] == (12346, 0)
+
+    # В контейнере без zombie-reaper: после 0.2 с выходим, если все процессы группы уже "Z"
+    clock = [100.0]
+    sleeps = []
+    zombie_checks = []
+
+    monkeypatch.setattr(dl.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(dl.time, "sleep", lambda dt: (sleeps.append(dt), clock.__setitem__(0, clock[0] + dt)))
+    monkeypatch.setattr(dl, "_pgid_only_zombies", lambda pgid: (zombie_checks.append((pgid, round(clock[0] - 100.0, 2))), True)[1])
+
+    dl._wait_pgid_stopped(55555, timeout=2.0)
+    assert zombie_checks == [(55555, 0.2)]
+    assert 0.2 <= clock[0] - 100.0 < 0.3
+    assert all(dt == 0.01 for dt in sleeps)
 
 
 def test_executor_config_does_not_allow_skill_dir_covered_by_abs_protected(dl, repo, tmp_path, monkeypatch):

@@ -2964,6 +2964,62 @@ def kill_group(proc):
         pass
 
 
+def _pgid_only_zombies(pgid):
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return False
+    found = False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(errors="replace")
+        except OSError:
+            continue
+        rparen = stat.rfind(")")
+        if rparen < 0:
+            continue
+        fields = stat[rparen + 1:].split()
+        if len(fields) < 3:
+            continue
+        try:
+            pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if pgrp == pgid:
+            found = True
+            if fields[0] != "Z":
+                return False
+    return found
+
+
+def _wait_pgid_stopped(pgid, timeout=2.0):
+    """Дождаться выхода/жатвы потомков в группе pgid после kill_group(proc) + proc.wait().
+    При /bin/sh -> dash или составной команде оболочка форкает дочерний процесс, и proc.wait()
+    возвращается сразу после смерти лидера группы, пока потомок ещё завершает выход в ядре."""
+    if not isinstance(pgid, int) or pgid <= 0:
+        return
+    start = time.monotonic()
+    limit = max(0.0, timeout)
+    deadline = start + limit
+    zombie_grace = min(0.2, limit)
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        now = time.monotonic()
+        if now >= deadline:
+            return
+        if now - start >= zombie_grace and _pgid_only_zombies(pgid):
+            return
+        time.sleep(0.01)
+
+
 def kill_marked(mark):
     """Убить процессы, унаследовавшие метку хода в окружении. opencode запускает shell-команды с detached
     (своя сессия и группа), поэтому killpg до них не достаёт; свои он гасит только при обычном выходе,
@@ -3129,6 +3185,7 @@ def _run_ndjson_stream(cmd, stdin_text, out_path, agent, kind, timeout, env, tim
             done.set()
             kill_group(proc)
             proc.wait()
+            _wait_pgid_stopped(proc.pid)
             if mark:
                 kill_marked(mark)
             stderr_thread.join(timeout=1)
@@ -3245,6 +3302,7 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
                 if ev.get("type") == "error":
                     kill_group(proc)
                     proc.wait()
+                    _wait_pgid_stopped(proc.pid)
                     err = ev.get("error")
                     kept = True  # сессию не удаляем: turn() продолжит в ней ход или удалит её сам
                     raise Transient(f"opencode: {err.get('message', err) if isinstance(err, dict) else err}", sid)
@@ -3285,6 +3343,7 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
             done.set()
             kill_group(proc)
             proc.wait()
+            _wait_pgid_stopped(proc.pid)
             kill_marked(mark)
             if not finished and sid and not kept:
                 retire_session(sid, out_dir, tag)
@@ -4602,10 +4661,12 @@ def checks_once(out_dir, tag):
                 finally:
                     kill_group(proc)
                     proc.wait()
+                    _wait_pgid_stopped(proc.pid)
                 raise CheckTimeout()
             except BaseException:
                 kill_group(proc)
                 proc.wait()
+                _wait_pgid_stopped(proc.pid)
                 raise
             finally:
                 # Нагрузка нужна и по таймауту/прерыванию: это как раз случай, когда важно знать, тормозила ли машина.
@@ -5621,6 +5682,7 @@ def _run_worktree_setup(wt, wt_name):
         except subprocess.TimeoutExpired:
             kill_group(proc)
             proc.wait()
+            _wait_pgid_stopped(proc.pid)
             raise _WorktreeSetupError(
                 f"worktree_setup_cmd не уложился в {CHECK_TIMEOUT} с (check_timeout)",
                 _read_tail_lines(tmp_f),
@@ -5628,6 +5690,7 @@ def _run_worktree_setup(wt, wt_name):
         except BaseException as exc:
             kill_group(proc)
             proc.wait()
+            _wait_pgid_stopped(proc.pid)
             raise _WorktreeSetupError(
                 f"worktree_setup_cmd прерван ({type(exc).__name__}: {exc})",
                 _read_tail_lines(tmp_f),
