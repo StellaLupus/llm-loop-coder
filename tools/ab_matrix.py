@@ -419,20 +419,17 @@ def resolve_journal_run_dir(journal, run_name, task_id):
     j = Path(journal)
     if not raw or raw in (".", "..") or "/" in raw or "\\" in raw:
         raise RuntimeError(f"{task_id}: запуск не найден: {j / raw / 'result.json'}")
-    matches = [d for d in iter_journal_run_dirs(j) if d.name == raw]
+    runs = iter_journal_run_dirs(j)
+    matches = [d for d in runs if d.name == raw]
     if len(matches) > 1:
         raise RuntimeError(f"{task_id}: неоднозначное имя запуска {raw!r}: {', '.join(str(m) for m in matches)}")
     if len(matches) == 1:
         return matches[0].resolve()
     wt_root = j / "wt"
     slot_dir = wt_root / raw
-    if (wt_root.is_dir() and not wt_root.is_symlink()
+    if (not j.is_symlink() and wt_root.is_dir() and not wt_root.is_symlink()
             and slot_dir.is_dir() and not slot_dir.is_symlink()):
-        slot_runs = [
-            d for d in slot_dir.iterdir()
-            if not d.is_symlink() and d.is_dir()
-            and (d / "result.json").is_file() and not (d / "result.json").is_symlink()
-        ]
+        slot_runs = [d for d in runs if d.parent == slot_dir]
         if slot_runs:
             slot_runs.sort(key=lambda d: (d.name, str(d)))
             return slot_runs[-1].resolve()

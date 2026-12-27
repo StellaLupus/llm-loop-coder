@@ -807,4 +807,20 @@ def test_ab_parent_fallback_and_symlink_result_in_wt_slot(tmp_path, monkeypatch)
     assert rt_slot["run_dir"] == fx["r1"].resolve()
 
 
+def test_ab_rejects_symlinked_journal_dir_for_slot_name(tmp_path):
+    fx = make_parallel_wave_fixture(tmp_path)
+    ar = load_tool_mod("tools/ab_replay.py", "ab_replay_sym_jdir_mod")
+    sym_jdir = tmp_path / "journal-symlink"
+    sym_jdir.symlink_to(fx["jdir"])
+
+    assert ab.iter_journal_run_dirs(sym_jdir) == []
+    assert ar.iter_journal_run_dirs(sym_jdir) == []
+
+    with pytest.raises(RuntimeError, match="запуск не найден"):
+        ab.resolve_journal_run_dir(sym_jdir, "pkt-1", "t-sym-j")
+
+    with pytest.raises(SystemExit):
+        ar.resolve_journal_run(sym_jdir, "pkt-1")
+
+
 

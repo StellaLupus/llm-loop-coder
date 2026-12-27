@@ -7150,6 +7150,40 @@ def test_compute_read_coverage_all_three_transports_and_context_filter(dl, repo,
     assert dl.compute_read_coverage(agy_raw, empty_patch, "agy") is None
 
 
+def test_compute_read_coverage_rejects_symlinks(dl, repo, tmp_path):
+    run_dir = dl.RUNS / "cov-symlink"
+    run_dir.mkdir(parents=True)
+    real_patch = tmp_path / "real-diff.patch"
+    real_patch.write_text("x\n" * 100)
+    patch_p = run_dir / "diff-0.patch"
+    patch_p.write_text("x\n" * 100)
+
+    real_raw = tmp_path / "real-review.raw.json"
+    real_raw.write_text(json.dumps({
+        "type": "assistant",
+        "message": {"content": [
+            {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": str(patch_p), "offset": 1, "limit": 100}},
+        ]},
+    }) + "\n")
+
+    # Симлинк на review-1.raw.json не должен читаться сквозь симлинк
+    sym_raw = run_dir / "review-1.raw.json"
+    sym_raw.symlink_to(real_raw)
+    assert dl.compute_read_coverage(sym_raw, patch_p, "claude") is None
+
+    # Симлинк на diff-0.patch не должен читаться сквозь симлинк
+    plain_raw = run_dir / "review-2.raw.json"
+    sym_patch = run_dir / "diff-sym.patch"
+    sym_patch.symlink_to(real_patch)
+    plain_raw.write_text(json.dumps({
+        "type": "assistant",
+        "message": {"content": [
+            {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": str(sym_patch), "offset": 1, "limit": 100}},
+        ]},
+    }) + "\n")
+    assert dl.compute_read_coverage(plain_raw, sym_patch, "claude") is None
+
+
 def test_pipeline_read_coverage_dual_retry_and_after(dl, repo, monkeypatch, capsys):
     # 1. Одиночный ревьюер с review-1-retry.raw.json (приоритет над review-1.raw.json), warning в stderr без OPEN
     def fake_turn_single(prompt, od, tag, model, session=None, title=None, unlock=None):
