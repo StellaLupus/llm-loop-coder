@@ -55,7 +55,7 @@ flowchart LR
 curl -fsSL https://github.com/StellaLupus/llm-loop-coder/releases/latest/download/install.sh | sh
 ```
 
-Установщик скачивает релизный архив, проверяет `SHA256SUMS`, раскладывает версию в `~/.local/share/llm-loop-coder/releases/<tag>` с атомарным симлинком `current` и создаёт симлинки `~/.local/bin/llm-loop` и skills `llm-loop`, `llm-loop-epic` во все три клиентских каталога (`~/.claude/skills`, `~/.config/opencode/skills`, `~/.gemini/config/skills`).
+Установщик скачивает релизный архив, проверяет `SHA256SUMS`, раскладывает версию в `~/.local/share/llm-loop-coder/releases/<tag>` с атомарным симлинком `current`, создаёт симлинки `~/.local/bin/llm-loop` и skills `llm-loop`, `llm-loop-epic` в `~/.claude/skills` и `~/.config/opencode/skills`, а в `~/.gemini/config/skills` ставит управляемые копии (Antigravity блокирует `read_file` по симлинкам за пределы воркспейса и `~/.gemini`; при `llm-loop update` копии обновляются автоматически).
 
 - **Проверка и обновление:** `llm-loop update --check`, `llm-loop update`, откат или пиннинг: `llm-loop update --version v1.0.0`.
 - **Удаление:** `~/.local/share/llm-loop-coder/current/install.sh --uninstall`.
@@ -68,7 +68,7 @@ git clone https://github.com/StellaLupus/llm-loop-coder.git ~/llm-loop-coder
 cd ~/llm-loop-coder && make install
 ```
 
-В этом режиме симлинки ведут напрямую в клон: обновление — `git pull` (удаление ссылок — `make uninstall`).
+В этом режиме `~/.local/bin/llm-loop`, `~/.claude/skills` и `~/.config/opencode/skills` ведут симлинками напрямую в клон, а в `~/.gemini/config/skills` ставятся управляемые копии — после `git pull` выполните `make install` для их обновления (удаление — `make uninstall`).
 
 > [!NOTE]
 > Глобальные skills **`code-review-and-quality`** (ревью) и **`receiving-code-review`** (ответ на ревью) не входят в репозиторий и должны лежать в каталоге skills вашего клиента. Имена переопределяются ключами `review_skill` и `respond_skill`.

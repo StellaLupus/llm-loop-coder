@@ -91,7 +91,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 RELEASE_REPO = "StellaLupus/llm-loop-coder"
 RELEASE_BASE_URL = f"https://github.com/{RELEASE_REPO}/releases"
 RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
@@ -945,11 +945,20 @@ def _sibling_worktrees(root=None):
     return nested, external
 
 
+ORCHESTRATOR_SKILLS = ("llm-loop", "llm-loop-epic")
+
+
 def global_skill_dirs():
     """Глобальные каталоги skills поддерживаемых клиентов (не зависит от тестовой подмены builtin_protected)."""
     home = Path.home()
     return (home / ".claude" / "skills", home / ".config" / "opencode" / "skills",
             home / ".gemini" / "config" / "skills", home / ".agents" / "skills")
+
+
+def _protected_global_skills():
+    """Защищённые глобальные skills (ревьюер и оркестратор) во всех клиентских каталогах."""
+    names = tuple(dict.fromkeys(n for n in (REVIEW_SKILL, *ORCHESTRATOR_SKILLS) if n))
+    return [d / name for d in global_skill_dirs() for name in names]
 
 
 def tracked_templates(entry, root=None):
@@ -1037,6 +1046,9 @@ def _external_locked_paths(protected=None):
         p = Path(entry).expanduser()
         if p.is_absolute():
             add(p, p.is_dir() or entry.endswith("/") or not p.exists())
+
+    for skill_path in _protected_global_skills():
+        add(skill_path, True)
 
     return items
 
@@ -1393,14 +1405,6 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
         pat = f"{d}/**"
         ext_dir.pop(pat, None)
         ext_dir[pat] = "allow"
-        rev_p = d / REVIEW_SKILL
-        _emit_ext_deny(rev_p, True)
-        try:
-            rev_r = rev_p.resolve()
-            if rev_r != rev_p:
-                _emit_ext_deny(rev_r, True)
-        except (OSError, RuntimeError):
-            pass
         for _, bp_is_dir, bp_cands in blocked_entries:
             for bp in bp_cands:
                 if any(bp.is_relative_to(c) for c in cands):
@@ -2389,16 +2393,17 @@ def base_review_rules(base, max_chars=8192, root=None):
 
 
 def builtin_protected():
-    """Что защищено всегда, независимо от проекта: сам инструмент, skill ревьюера во всех глобальных каталогах
-    клиентов и статические файлы глобальных настроек Claude/opencode/agy. Живые каталоги сессии agy
-    (brain/log/crashes) не хешируются: их пишет сам оркестратор во время хода."""
+    """Что защищено всегда, независимо от проекта: сам инструмент, skills ревьюера и оркестратора
+    (`llm-loop`, `llm-loop-epic`) во всех глобальных каталогах клиентов и статические файлы глобальных
+    настроек Claude/opencode/agy. Живые каталоги сессии agy (brain/log/crashes) не хешируются:
+    их пишет сам оркестратор во время хода."""
     home, tool = Path.home(), Path(__file__).resolve().parent.parent
     # Из инструмента — то, что исполняется: скрипт, skills оркестратора и то, что git в его репозитории запустит
     # сам (config: core.fsmonitor/hooksPath, hooks, info). Индекс, объекты, тесты и docs не хешируем:
     # git status или правка README в репозитории инструмента не должны ронять чужой запуск в SAFETY.
     return [tool / "bin", tool / "skills", tool / ".git" / "config", tool / ".git" / "hooks",
             tool / ".git" / "info",
-            *(d / REVIEW_SKILL for d in global_skill_dirs()),
+            *_protected_global_skills(),
             home / ".claude" / "settings.json", home / ".claude" / "CLAUDE.md", home / ".config" / "opencode",
             # Точечно файлы настроек agy: каталоги brain/log/crashes — рабочие журналы живой сессии.
             home / ".gemini" / "antigravity-cli" / "settings.json", home / ".gemini" / "config" / "config.json",

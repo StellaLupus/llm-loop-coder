@@ -1,9 +1,10 @@
 #!/bin/sh
-# Ставит llm-loop глобально симлинками: команда в ~/.local/bin, skills llm-loop и llm-loop-epic — в глобальные
-# каталоги всех трёх клиентов: ~/.claude/skills, ~/.config/opencode/skills, ~/.gemini/config/skills.
+# Ставит llm-loop глобально: команда в ~/.local/bin (симлинк), skills llm-loop и llm-loop-epic — в глобальные
+# каталоги всех трёх клиентов: ~/.claude/skills и ~/.config/opencode/skills (симлинки), ~/.gemini/config/skills
+# (управляемые копии: Antigravity блокирует read_file по симлинкам за пределы воркспейса и ~/.gemini).
 #
 # Режимы запуска:
-#   1) из git-клона:               ./install.sh            (симлинки прямо в клон; обновление = git pull)
+#   1) из git-клона:               ./install.sh            (симлинки в клон для claude/opencode, копии для agy; после git pull повторите ./install.sh)
 #   2) из распакованного релиза:   ./install.sh            (копирует в ~/.local/share/llm-loop-coder/releases/<tag>)
 #   3) одной командой из GitHub:   curl -fsSL https://github.com/StellaLupus/llm-loop-coder/releases/latest/download/install.sh | sh
 #   4) удаление:                   ./install.sh --uninstall
@@ -16,6 +17,7 @@
 #   LLM_LOOP_RELEASE_BASE_URL базовый URL релизов (по умолчанию https://github.com/StellaLupus/llm-loop-coder/releases)
 set -eu
 
+managed_marker=".llm-loop-managed"
 bin_dir=${LLM_LOOP_BIN_DIR:-$HOME/.local/bin}
 install_dir=${LLM_LOOP_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/llm-loop-coder}
 release_base_url=${LLM_LOOP_RELEASE_BASE_URL:-https://github.com/StellaLupus/llm-loop-coder/releases}
@@ -41,9 +43,53 @@ if [ -n "$script_dir" ] && [ -e "$script_dir/.git" ]; then
     is_git_clone=1
 fi
 
+# Antigravity (agy) блокирует read_file по симлинкам за пределы воркспейса и ~/.gemini:
+# для каталогов внутри ~/.gemini ставим управляемую копию вместо симлинка.
+# Возвращает: 0 — copy (внутри ~/.gemini), 1 — symlink (вне ~/.gemini), 2 — ошибка (симлинк из ~/.gemini наружу).
+classify_skills_dir() { # каталог
+    python3 - "$1" <<'PY'
+import os, sys
+from pathlib import Path
+
+home = os.environ.get("HOME", "")
+if not home or not os.path.isabs(home):
+    sys.exit(1)
+
+gemini_logical = Path(os.path.normpath(os.path.join(home, ".gemini")))
+gemini_real = gemini_logical.resolve()
+dir_logical = Path(os.path.normpath(os.path.abspath(sys.argv[1])))
+dir_real = Path(sys.argv[1]).resolve()
+
+if dir_logical.is_relative_to(gemini_logical) and not dir_real.is_relative_to(gemini_real):
+    sys.stderr.write(
+        f"install: каталог {sys.argv[1]} ведёт по симлинку за пределы {gemini_logical} ({dir_real}); "
+        f"уберите симлинк или задайте LLM_LOOP_SKILLS_DIR\n"
+    )
+    sys.exit(2)
+
+if dir_real.is_relative_to(gemini_real):
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
+is_managed_copy() { # путь
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/$managed_marker" ] && [ ! -L "$1/$managed_marker" ]
+}
+
 check_target() {
     if [ -e "$1" ] && [ ! -L "$1" ]; then
         echo "install: $1 уже существует и не симлинк; уберите вручную" >&2
+        exit 1
+    fi
+}
+
+check_copy_target() {
+    if [ -L "$1" ] || is_managed_copy "$1"; then
+        return 0
+    fi
+    if [ -e "$1" ]; then
+        echo "install: $1 уже существует и не управляется llm-loop; уберите вручную" >&2
         exit 1
     fi
 }
@@ -52,6 +98,120 @@ link() { # источник цель
     check_target "$2"
     ln -sfn "$1" "$2"
     echo "  $2 -> $1"
+}
+
+copy_skill() { # источник цель
+    python3 - "$1" "$2" "$managed_marker" <<'PY'
+import os, secrets, shutil, stat, sys, tempfile
+from pathlib import Path
+
+src = Path(sys.argv[1]).resolve()
+dst = Path(sys.argv[2])
+marker = sys.argv[3]
+
+home = os.environ.get("HOME", "")
+if not home or not os.path.isabs(home):
+    sys.exit(f"install: недопустимый HOME для управляемой копии: {dst}")
+gemini_logical = Path(os.path.normpath(os.path.join(home, ".gemini")))
+gemini_real = gemini_logical.resolve()
+parent_real = dst.parent.resolve()
+if not parent_real.is_relative_to(gemini_real):
+    sys.exit(
+        f"install: каталог {dst.parent} ведёт за пределы {gemini_logical} ({parent_real}); "
+        f"уберите симлинк или задайте LLM_LOOP_SKILLS_DIR"
+    )
+
+def is_managed_dir(p: Path) -> bool:
+    if p.is_symlink() or not p.is_dir():
+        return False
+    m = p / marker
+    return not m.is_symlink() and m.is_file()
+
+def make_writable(root: Path) -> None:
+    if not root.exists() or root.is_symlink():
+        return
+    st = os.lstat(root)
+    if stat.S_ISDIR(st.st_mode):
+        os.chmod(root, (st.st_mode & 0o7777) | 0o700)
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        for name in dirnames:
+            p = dp / name
+            if not p.is_symlink():
+                mst = os.lstat(p)
+                os.chmod(p, (mst.st_mode & 0o7777) | 0o700)
+        for name in filenames:
+            p = dp / name
+            if not p.is_symlink():
+                mst = os.lstat(p)
+                if stat.S_ISREG(mst.st_mode):
+                    os.chmod(p, (mst.st_mode & 0o7777) | 0o600)
+
+def safe_rmtree(root: Path) -> None:
+    if not root.exists() or root.is_symlink():
+        return
+    make_writable(root)
+    shutil.rmtree(root)
+
+if not dst.is_symlink() and dst.exists():
+    if not is_managed_dir(dst):
+        sys.exit(f"install: {dst} уже существует и не управляется llm-loop; уберите вручную")
+    if dst.resolve() == src:
+        sys.exit(f"install: источник и цель совпадают: {dst}")
+
+# Проверяем дерево источника до копирования: не разыменовываем внешние симлинки и спецфайлы.
+if not src.is_dir():
+    sys.exit(f"install: каталог источника skill не найден: {src}")
+for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+    dp = Path(dirpath)
+    for name in list(dirnames) + list(filenames):
+        p = dp / name
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            sys.exit(f"install: недопустимый тип файла в skill-источнике: {p}")
+
+parent = dst.parent
+parent.mkdir(parents=True, exist_ok=True)
+if not parent.resolve().is_relative_to(gemini_real):
+    sys.exit(f"install: каталог {parent} выходит за пределы {gemini_logical}")
+
+stage = Path(tempfile.mkdtemp(dir=parent, prefix=f".stage-{dst.name}-"))
+backup = parent / f".old-{dst.name}-{secrets.token_hex(8)}"
+try:
+    os.chmod(stage, 0o755)
+    shutil.copytree(src, stage, dirs_exist_ok=True, symlinks=True)
+    make_writable(stage)
+    (stage / marker).write_text("managed by llm-loop-coder install.sh\n", encoding="utf-8")
+
+    was_symlink = dst.is_symlink()
+    old_link = os.readlink(dst) if was_symlink else None
+    moved_to_backup = False
+    try:
+        if was_symlink:
+            dst.unlink()
+        elif dst.exists():
+            if not is_managed_dir(dst):
+                sys.exit(f"install: {dst} уже существует и не управляется llm-loop; уберите вручную")
+            os.replace(dst, backup)
+            moved_to_backup = True
+        os.replace(stage, dst)
+    except BaseException:
+        if was_symlink and old_link is not None and not dst.exists() and not dst.is_symlink():
+            os.symlink(old_link, dst)
+        elif moved_to_backup and backup.exists() and not dst.exists() and not dst.is_symlink():
+            os.replace(backup, dst)
+        raise
+    if moved_to_backup and backup.exists():
+        safe_rmtree(backup)
+except BaseException:
+    if stage.exists():
+        try:
+            safe_rmtree(stage)
+        except OSError:
+            pass
+    raise
+PY
+    echo "  $2 <= $1 (копия)"
 }
 
 # Каталоги разделены переводом строки: пробелы внутри пути допустимы.
@@ -68,21 +228,75 @@ each_dir() { # команда каталог...
 }
 
 check_skills_targets() {
+    rc=0
+    classify_skills_dir "$1" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        exit 1
+    fi
     for s in llm-loop llm-loop-epic; do
-        check_target "$1/$s"
+        if [ "$rc" -eq 0 ]; then
+            check_copy_target "$1/$s"
+        else
+            check_target "$1/$s"
+        fi
     done
 }
 
 link_skills_from() { # корень_источника каталог_цели
+    rc=0
+    classify_skills_dir "$2" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        exit 1
+    fi
     for s in llm-loop llm-loop-epic; do
-        link "$1/skills/$s" "$2/$s"
+        if [ "$rc" -eq 0 ]; then
+            copy_skill "$1/skills/$s" "$2/$s"
+        else
+            link "$1/skills/$s" "$2/$s"
+        fi
     done
 }
 
 unlink_from() {
+    rc=0
+    classify_skills_dir "$1" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        return 0
+    fi
     for s in llm-loop llm-loop-epic; do
         if [ -L "$1/$s" ]; then
             rm "$1/$s"
+            echo "  удалён $1/$s"
+        elif is_managed_copy "$1/$s"; then
+            python3 - "$1/$s" "$managed_marker" <<'PY'
+import os, shutil, stat, sys
+from pathlib import Path
+
+target = Path(sys.argv[1])
+marker = sys.argv[2]
+if target.is_symlink() or not target.is_dir():
+    sys.exit(0)
+m = target / marker
+if m.is_symlink() or not m.is_file():
+    sys.exit(0)
+
+st = os.lstat(target)
+os.chmod(target, (st.st_mode & 0o7777) | 0o700)
+for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+    dp = Path(dirpath)
+    for name in dirnames:
+        p = dp / name
+        if not p.is_symlink():
+            mst = os.lstat(p)
+            os.chmod(p, (mst.st_mode & 0o7777) | 0o700)
+    for name in filenames:
+        p = dp / name
+        if not p.is_symlink():
+            mst = os.lstat(p)
+            if stat.S_ISREG(mst.st_mode):
+                os.chmod(p, (mst.st_mode & 0o7777) | 0o600)
+shutil.rmtree(target)
+PY
             echo "  удалён $1/$s"
         fi
     done

@@ -2844,6 +2844,46 @@ def test_review_skill_in_all_client_dirs_is_protected(dl, repo, monkeypatch, sub
     assert e.value.code == dl.EXIT_SAFETY
 
 
+@pytest.mark.parametrize("subdir", [".claude/skills", ".config/opencode/skills",
+                                    ".gemini/config/skills", ".agents/skills"])
+@pytest.mark.parametrize("skill_name", ["llm-loop", "llm-loop-epic"])
+def test_orchestrator_skills_in_all_client_dirs_are_protected(dl, repo, monkeypatch, subdir, skill_name):
+    monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
+    skill = Path.home() / subdir / skill_name
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("v1")
+    with pytest.raises(dl.Stop) as e:
+        guard(dl, repo, lambda: (skill / "SKILL.md").write_text("v2"))
+    assert e.value.code == dl.EXIT_SAFETY
+
+
+def test_global_protected_skills_preventively_denied_in_all_three_transports(dl, repo):
+    out_dir = dl.RUNS / "r-skill-deny"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    oc_ext = dl.executor_config(dl.PROTECTED, [], dl.EXECUTOR_DENY, dl.FORBIDDEN,
+                                out_dir=out_dir)["permission"]["external_directory"]
+    oc_keys = list(oc_ext.keys())
+    agy_deny = set(dl.executor_agy_settings(out_dir)["permissions"]["deny"])
+    _, claude_deny = dl.executor_claude_tools(out_dir)
+    claude_deny_set = set(claude_deny)
+
+    for d in dl.global_skill_dirs():
+        allow_key = f"{d}/**"
+        assert oc_ext.get(allow_key) == "allow"
+        for name in (dl.REVIEW_SKILL, "llm-loop", "llm-loop-epic"):
+            p = d / name
+            # opencode: deny перекрывает allow каталога skills по порядку ключей
+            assert oc_ext.get(str(p)) == "deny"
+            assert oc_ext.get(f"{p}/**") == "deny"
+            assert oc_keys.index(f"{p}/**") > oc_keys.index(allow_key)
+            # agy: write_file deny
+            assert f"write_file({p})" in agy_deny
+            # claude: Edit/Write disallowed
+            c_norm = f"//{str(p).lstrip('/')}"
+            assert f"Edit({c_norm}/**)" in claude_deny_set
+            assert f"Write({c_norm}/**)" in claude_deny_set
+
+
 def test_agy_live_session_dirs_are_not_protected(dl, repo, monkeypatch):
     monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
     base = Path.home() / ".gemini" / "antigravity-cli"
