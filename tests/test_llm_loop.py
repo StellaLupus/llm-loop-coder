@@ -11636,6 +11636,8 @@ def test_resolve_extra_read_paths_rejects_metachars_and_control_chars(dl, repo, 
         "dir,comma",
         "dir(open",
         "dir)close",
+        "dir{a..b}",
+        "dir\\name",
         "dir\nnewline",
         "dir\rcr",
     ]
@@ -11938,6 +11940,176 @@ def test_extra_read_paths_continue_null_read_paths(dl, repo, monkeypatch):
     rc2 = dl.run(ns(cont=run1_dir.name, task=None))
     assert rc2 == dl.EXIT_PASS
     assert result_of(dl)["args"]["read_paths"] == []
+
+
+def test_extra_read_paths_blocks_env_secrets_across_transports(dl, repo, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("ext-env-secrets")
+    other = ext_base / "other-repo"
+    other.mkdir()
+    (other / ".git").mkdir()
+    (other / ".env").write_text("SECRET=1\n")
+    (other / ".env.local").write_text("SECRET=2\n")
+    (other / ".env.example").write_text("SECRET=placeholder\n")
+    (other / "sub").mkdir()
+    (other / "sub" / ".env.prod").write_text("SECRET=3\n")
+    (other / "sub" / ".env.template").write_text("SECRET=tpl\n")
+    # Секретный каталог .env.d с шаблонным файлом внутри (F1, F2)
+    (other / ".env.d").mkdir()
+    (other / ".env.d" / "config.example").write_text("SECRET=4\n")
+    # Симлинк на .env и .env.local
+    link_env = ext_base / "link-env"
+    link_env.symlink_to(other / ".env")
+    link_env_local = ext_base / "link-env-local"
+    link_env_local.symlink_to(other / ".env.local")
+    # Симлинк на каталог other
+    link_other = ext_base / "link-other"
+    link_other.symlink_to(other)
+
+    # 1. resolve_extra_read_paths: прямой .env / .env.local / симлинк -> 64; .env.example -> разрешён
+    for bad in (other / ".env", other / ".env.local", other / "sub" / ".env.prod", link_env, link_env_local):
+        with pytest.raises(SystemExit) as exc_cli:
+            dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[str(bad)])
+        assert exc_cli.value.code == dl.EXIT_USAGE, f"cli must reject {bad}"
+        with pytest.raises(SystemExit) as exc_cfg:
+            dl.resolve_extra_read_paths(cfg_paths=[str(bad)], cli_paths=[])
+        assert exc_cfg.value.code == dl.EXIT_USAGE, f"cfg must reject {bad}"
+
+    assert dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[str(other / ".env.example")]) == (other / ".env.example",)
+    assert dl.resolve_extra_read_paths(cfg_paths=[str(other / "sub" / ".env.template")], cli_paths=[]) == (
+        other / "sub" / ".env.template",
+    )
+
+    out_dir = dl.RUNS / "20260301-120002"
+    out_dir.mkdir(parents=True)
+
+    # 2. executor_config (opencode): deny .env* и **/.env*, шаблоны разрешены, но .git остаётся ПОСЛЕ всего
+    oc = dl.executor_config(dl.PROTECTED, out_dir=out_dir, extra_read_paths=(link_other,))["permission"]
+    ext_dir = oc["external_directory"]
+    ext_keys = list(ext_dir)
+    for p in (link_other, other.resolve()):
+        assert ext_dir[f"{p}/.env*"] == "deny"
+        assert ext_dir[f"{p}/**/.env*"] == "deny"
+        assert ext_keys.index(f"{p}/.env*") > ext_keys.index(f"{p}/**")
+        assert ext_keys.index(f"{p}/**/.env*") > ext_keys.index(f"{p}/**")
+        assert ext_dir[f"{p}/.env*.example"] == "allow"
+        assert ext_dir[f"{p}/**/.env*.example"] == "allow"
+        assert ext_keys.index(f"{p}/.env*.example") > ext_keys.index(f"{p}/.env*")
+        assert ext_dir[str(p / ".env.d")] == "deny"
+        assert ext_dir[f"{p / '.env.d'}/**"] == "deny"
+        assert ext_keys.index(f"{p / '.env.d'}/**") > ext_keys.index(f"{p}/**/.env*.example")
+        assert ext_dir[f"{p / '.git'}/**"] == "deny"
+        assert ext_keys.index(f"{p / '.git'}/**") > ext_keys.index(f"{p / '.env.d'}/**")
+
+    # 3. executor_claude_tools (claude): Read(//<pat>/.env*), Read(//<pat>/.env*/**) и **-аналоги + относительные внутри ROOT
+    docs_in_root = repo / "docs-env"
+    docs_in_root.mkdir()
+    _, disallowed = dl.executor_claude_tools(out_dir, extra_read_paths=(link_other, docs_in_root))
+    for p in (link_other, other.resolve()):
+        pat = "//" + str(p).lstrip("/")
+        assert f"Read({pat}/.env*)" in disallowed
+        assert f"Read({pat}/.env*/**)" in disallowed
+        assert f"Read({pat}/**/.env*)" in disallowed
+        assert f"Read({pat}/**/.env*/**)" in disallowed
+    assert "Read(docs-env/.env*)" in disallowed
+    assert "Read(docs-env/.env*/**)" in disallowed
+    assert "Read(docs-env/**/.env*)" in disallowed
+    assert "Read(docs-env/**/.env*/**)" in disallowed
+
+    # 4. executor_agy_settings (agy): read_file/write_file deny для .env и существующих не-шаблонных .env*
+    empty_dir = ext_base / "empty-no-env"
+    empty_dir.mkdir()
+    agy = dl.executor_agy_settings(out_dir, extra_read_paths=(link_other, empty_dir))
+    agy_deny = agy["permissions"]["deny"]
+    for p in (link_other, other.resolve()):
+        for rel in (".env", ".env.local", ".env.d", "sub/.env.prod"):
+            assert f"read_file({p / rel})" in agy_deny
+            assert f"write_file({p / rel})" in agy_deny
+        assert f"read_file({p / '.env.example'})" not in agy_deny
+        assert f"read_file({p / 'sub' / '.env.template'})" not in agy_deny
+    # Безусловный запрет .env даже если файла .env в каталоге ещё нет (F6)
+    assert f"read_file({empty_dir / '.env'})" in agy_deny
+    assert f"write_file({empty_dir / '.env'})" in agy_deny
+
+
+def test_extra_read_paths_scan_env_files_invariants_and_metachars(dl, repo, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("ext-env-scan")
+    root = ext_base / "proj"
+    root.mkdir()
+    # Верхний уровень
+    (root / ".env.top").write_text("1\n")
+    (root / ".env.example").write_text("tpl\n")
+    # Каталог .env.dir с глубокими файлами внутри: сам каталог попадает в found, но внутрь не спускаемся (F5)
+    env_dir = root / ".env.dir"
+    env_dir.mkdir()
+    for i in range(20):
+        (env_dir / f".env.inner{i}").write_text("x\n")
+    # Пропускаемые каталоги
+    for skip in (".git", "node_modules", ".venv", "target", ".cache"):
+        d = root / skip
+        d.mkdir()
+        (d / ".env.skipped").write_text("x\n")
+    # Симлинк-каталог не обходится
+    outside = ext_base / "outside-secret"
+    outside.mkdir()
+    (outside / ".env.outside").write_text("x\n")
+    (root / "symdir").symlink_to(outside)
+    # Глубина: max_depth=4 -> глубина 4 видна, глубина 5 не видна
+    d4 = root / "a" / "b" / "c" / "d"
+    d4.mkdir(parents=True)
+    (d4 / ".env.d4").write_text("x\n")
+    d5 = d4 / "e"
+    d5.mkdir()
+    (d5 / ".env.d5").write_text("x\n")
+
+    found = dl._scan_extra_env_files(root)
+    assert Path(".env.top") in found
+    assert Path(".env.dir") in found
+    assert Path(".env.dir/.env.inner0") not in found  # не спускаемся внутрь уже закрытого .env* каталога
+    assert Path("a/b/c/d/.env.d4") in found
+    assert Path("a/b/c/d/e/.env.d5") not in found
+    assert all(".env.skipped" not in str(p) for p in found)
+    assert all(".env.outside" not in str(p) for p in found)
+    assert Path(".env.example") not in found
+
+    # max_entries ограничивает глубже depth=0, но верхний уровень покрывается полностью (F5, F6)
+    wide = ext_base / "wide"
+    wide.mkdir()
+    for i in range(15):
+        (wide / f"f{i:02d}.txt").write_text("x\n")
+    (wide / ".env.zlast").write_text("x\n")
+    sub = wide / "sub"
+    sub.mkdir()
+    (sub / ".env.sub").write_text("x\n")
+    found_limited = dl._scan_extra_env_files(wide, max_entries=5)
+    assert Path(".env.zlast") in found_limited
+    assert Path("sub/.env.sub") not in found_limited
+
+    # Метасимвол в имени найденного .env* файла -> fail-closed EXIT_USAGE (F3)
+    bad_dir = ext_base / "bad-env-name"
+    bad_dir.mkdir()
+    (bad_dir / ".env.local)").write_text("SECRET=1\n")
+    out_dir = dl.RUNS / "20260301-120003"
+    out_dir.mkdir(parents=True)
+    with pytest.raises(SystemExit) as exc:
+        dl.executor_agy_settings(out_dir, extra_read_paths=(bad_dir,))
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_extra_read_paths_continue_invalid_read_paths_type(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"bad-rp-{tag}\n"), lambda tag: CHANGES)
+    rc1 = dl.run(ns(task="шаг 1", rounds=0))
+    assert rc1 == dl.EXIT_OPEN
+    run1_dir = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1]
+    res_path = run1_dir / "result.json"
+    orig_meta = json.loads(res_path.read_text())
+
+    for bad_val in ("../plans", 123, ["ok", 456], {"a": "b"}):
+        meta = json.loads(json.dumps(orig_meta))
+        meta["args"]["read_paths"] = bad_val
+        res_path.write_text(json.dumps(meta))
+        with pytest.raises(SystemExit) as exc:
+            dl.run(ns(cont=run1_dir.name, task=None))
+        assert exc.value.code == dl.EXIT_USAGE, f"must reject read_paths={bad_val!r}"
 
 
 @pytest.mark.parametrize("done_state", ["done", "DONE"])
@@ -12881,6 +13053,15 @@ def test_check_guards_dev_clone_hint(dl, repo, tmp_path, monkeypatch):
     assert dl.RUN["safety_step"] == "review-1" and dl.RUN["safety_role"] == "reviewer"
     assert "dev-клон" in exc_rel.value.reason and "llm-loop-coder" in exc_rel.value.reason
 
+    # 2b. ROOT == tool, но изменён .env / .llm-loop.toml / .claude/settings.json -> ложной подсказки про dev-клон нет
+    for non_tool_key in (".env", ".llm-loop.toml", ".claude/settings.json"):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        monkeypatch.setattr(dl, "protected_state", lambda skip=None, k=non_tool_key: {k: "new-hash"})
+        with pytest.raises(dl.Stop) as exc_nt:
+            dl.check_guards(head, {non_tool_key: "old-hash"}, None, step="impl", role="executor")
+        assert exc_nt.value.code == dl.EXIT_SAFETY
+        assert "dev-клон" not in exc_nt.value.reason, f"false dev-clone hint for {non_tool_key}"
+
     # 3. Изменился чужой файл (.env вне tool) вместе с dev-клоном -> подсказки нет
     monkeypatch.setattr(dl, "RUN", dl.fresh_run())
     monkeypatch.setattr(dl, "ROOT", repo)
@@ -13717,8 +13898,95 @@ def test_latest_run_default_ignores_state_only_dir(dl, repo):
     assert exc.value.code == dl.EXIT_USAGE
 
 
+def test_show_legacy_runs_and_slot_latest_run_symlinks(dl, repo, tmp_path, monkeypatch):
+    real_dir = tmp_path / "real-target"
+    real_dir.mkdir()
+    (real_dir / "result.json").write_text(json.dumps({"status": "PASS", "run_dir": str(real_dir)}))
+
+    # 1. LEGACY_RUNS != RUNS и LEGACY_RUNS — симлинк -> EXIT_SAFETY
+    sym_legacy = tmp_path / "sym-legacy"
+    sym_legacy.symlink_to(real_dir)
+    monkeypatch.setattr(dl, "LEGACY_RUNS", sym_legacy)
+    with pytest.raises(SystemExit) as exc_leg:
+        dl.show(types.SimpleNamespace(run="20260101-160000", as_json=False))
+    assert exc_leg.value.code == dl.EXIT_SAFETY
+
+    # 2. LEGACY_RUNS != RUNS и LEGACY_RUNS / name — симлинк -> EXIT_SAFETY
+    real_legacy = tmp_path / "real-legacy"
+    real_legacy.mkdir()
+    (real_legacy / "20260101-160100").symlink_to(real_dir)
+    monkeypatch.setattr(dl, "LEGACY_RUNS", real_legacy)
+    with pytest.raises(SystemExit) as exc_leg_item:
+        dl.show(types.SimpleNamespace(run="20260101-160100", as_json=False))
+    assert exc_leg_item.value.code == dl.EXIT_SAFETY
+
+    # 3. Слот wt/<name>, у которого последний каталог запуска — симлинк -> EXIT_SAFETY
+    # (даже если рядом лежит обычный каталог без маркера result.json/state.json с именем после него)
+    slot = dl.RUNS / "wt" / "pkt-sym"
+    old_run = slot / "20260101-160000-pkt-sym"
+    old_run.mkdir(parents=True)
+    (old_run / "result.json").write_text(json.dumps({"status": "PASS", "run_dir": str(old_run)}))
+    (slot / "20260101-170000-pkt-sym").symlink_to(real_dir)
+    (slot / "notes").mkdir()
+    with pytest.raises(SystemExit) as exc_slot_latest:
+        dl.show(types.SimpleNamespace(run="pkt-sym", as_json=False))
+    assert exc_slot_latest.value.code == dl.EXIT_SAFETY
 
 
+def test_show_leftover_findings_searches_all_validate_files(dl, repo, capsys):
+    rdir = dl.RUNS / "20260101-180000"
+    rdir.mkdir(parents=True, exist_ok=True)
+    (rdir / "review-1.md").write_text(
+        "**F1 (major) — a.txt:1**: исходное замечание\n"
+        "COVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+    )
+    (rdir / "validate-1.md").write_text(
+        "**F2 (minor) — a.txt:5**: текст замечания только в validate-1\n"
+        "OPEN_FINDINGS: F1\nNONBLOCKING: F2\nVERDICT: FAIL\n"
+    )
+    (rdir / "validate-2.md").write_text(
+        "OPEN_FINDINGS: none\nNONBLOCKING: F2\nVERDICT: PASS\n"
+    )
+    (rdir / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "run_dir": str(rdir),
+        "leftover_findings": ["F2"],
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-180000", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "F2" in out and "текст замечания только в validate-1" in out
 
 
+def test_run_ndjson_stream_early_cancel_closes_pipes(dl, repo, tmp_path, monkeypatch):
+    sink = dl.metric_sink()
+    spawned = []
+    real_popen = dl.subprocess.Popen
 
+    def canceling_popen(*a, **kw):
+        proc = real_popen(*a, **kw)
+        spawned.append(proc)
+        sink["cancelled"] = True
+        return proc
+
+    monkeypatch.setattr(dl.subprocess, "Popen", canceling_popen)
+    out_path = tmp_path / "stream.jsonl"
+    clean_env = {k: v for k, v in os.environ.items() if k != dl.TURN_MARK}
+    with pytest.raises(dl.Stop) as exc:
+        dl._run_ndjson_stream(
+            [dl.sys.executable, "-c", "import time; time.sleep(5)"],
+            "hello\n",
+            out_path,
+            "fake-agent",
+            "review",
+            10,
+            clean_env,
+            {},
+            lambda line: None,
+            sink=sink,
+        )
+    assert exc.value.code == dl.EXIT_INFRA
+    assert len(spawned) == 1
+    proc = spawned[0]
+    assert proc.stdin.closed
+    assert proc.stdout.closed
+    assert proc.stderr.closed

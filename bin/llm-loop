@@ -1286,6 +1286,9 @@ def _extra_read_entries(extra_read_paths):
     return out
 
 
+_EXTRA_READ_FORBIDDEN_CHARS_RE = re.compile(r"[\x00\n\r,()*?\[\]{}\\]")
+
+
 def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
     """Нормализует и проверяет внешние read-only пути из конфига (extra_read_paths) и CLI (--read-path).
     Вызывается строго в run() (не в load_config()). Возвращает дедуплицированный кортеж Path (p_norm)."""
@@ -1341,13 +1344,12 @@ def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
             seen_prot.add(br)
             protected_cands.append(br)
 
-    forbidden_chars_re = re.compile(r"[\x00\n\r,()*?\[\]]")
     resolved = []
     seen = set()
     tagged = [(raw, False) for raw in cfg_items] + [(raw, True) for raw in cli_items]
     for raw, is_cli in tagged:
         raw_orig = str(raw)
-        if forbidden_chars_re.search(raw_orig):
+        if _EXTRA_READ_FORBIDDEN_CHARS_RE.search(raw_orig):
             usage(f"запрещённый read-only путь {raw_orig!r}: "
                   "содержит недопустимые метасимволы или управляющие символы")
         raw_s = raw_orig.strip()
@@ -1364,12 +1366,16 @@ def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
 
         cands = [p_norm] + ([p_res] if p_res != p_norm else [])
         for cand in cands:
-            if forbidden_chars_re.search(str(cand)):
+            if _EXTRA_READ_FORBIDDEN_CHARS_RE.search(str(cand)):
                 usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
                       "содержит недопустимые метасимволы или управляющие символы")
             if ".git" in cand.parts:
                 usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
                       "нельзя открывать каталог или файлы внутри .git")
+            if any(fnmatch.fnmatchcase(part, ".env*") and not part.endswith(TEMPLATE_SUFFIXES)
+                   for part in cand.parts):
+                usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
+                      "нельзя открывать секретные файлы .env*")
             for banned in one_sided_banned:
                 if cand == banned or banned.is_relative_to(cand):
                     usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
@@ -1603,6 +1609,19 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
     for variants, is_dir in allowed_extra:
         if is_dir:
             for p in variants:
+                for env_pat in (f"{p}/.env*", f"{p}/**/.env*"):
+                    ext_dir.pop(env_pat, None)
+                    ext_dir[env_pat] = "deny"
+                for sfx in TEMPLATE_SUFFIXES:
+                    for tpl_pat in (f"{p}/.env*{sfx}", f"{p}/**/.env*{sfx}"):
+                        ext_dir.pop(tpl_pat, None)
+                        ext_dir[tpl_pat] = "allow"
+    for variants, is_dir in allowed_extra:
+        if is_dir:
+            env_dirs = [rel for rel in _scan_extra_env_files(variants[-1]) if (variants[-1] / rel).is_dir()]
+            for p in variants:
+                for rel in env_dirs:
+                    _emit_ext_deny(p / rel, True)
                 _emit_ext_deny(p / ".git", True)
         for _, bp_is_dir, bp_cands in extra_blocked_entries:
             for bp in bp_cands:
@@ -1620,6 +1639,48 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
     return {"permission": perm}
 
 
+_EXTRA_ENV_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "target", ".cache"})
+
+
+def _scan_extra_env_files(root_dir, *, max_depth=4, max_entries=5000):
+    """Ограниченный BFS-обход каталога extra_read_paths без следования по симлинкам:
+    находит относительные пути существующих не-шаблонных `.env*` (верхний уровень покрывается всегда)."""
+    root = Path(root_dir)
+    if not root.is_dir():
+        return []
+    found = []
+    seen_entries = 0
+    queue = collections.deque([(root, Path(), 0)])
+    while queue:
+        cur_dir, rel_dir, depth = queue.popleft()
+        if depth > 0 and seen_entries >= max_entries:
+            break
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name) if depth == 0 else it
+                for entry in entries:
+                    if depth > 0 and seen_entries >= max_entries:
+                        break
+                    seen_entries += 1
+                    name = entry.name
+                    rel_path = rel_dir / name
+                    if fnmatch.fnmatchcase(name, ".env*") and not name.endswith(TEMPLATE_SUFFIXES):
+                        if _EXTRA_READ_FORBIDDEN_CHARS_RE.search(str(rel_path)):
+                            usage(f"запрещённый read-only путь {root / rel_path}: "
+                                  "имя .env* содержит недопустимые метасимволы или управляющие символы")
+                        found.append(rel_path)
+                        continue
+                    if depth < max_depth and name not in _EXTRA_ENV_SKIP_DIRS:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                queue.append((Path(entry.path), rel_path, depth + 1))
+                        except OSError:
+                            pass
+        except OSError:
+            continue
+    return found
+
+
 def executor_agy_settings(out_dir, unlock=(), extra_read_paths=()):
     """Сессионный профиль исполнителя agy 1.6.1 (`Deny > Ask > Allow`, без `--dangerously-skip-permissions`
     и без устаревшего `unsandboxed(*)`):
@@ -1635,12 +1696,18 @@ def executor_agy_settings(out_dir, unlock=(), extra_read_paths=()):
     extra_allow = []
     extra_deny = []
     for variants, is_dir in _extra_read_entries(extra_read_paths):
+        env_rels = _scan_extra_env_files(variants[-1]) if is_dir else []
         for p in variants:
             extra_allow.append(f"read_file({p})")
             extra_deny.append(f"write_file({p})")
             if is_dir:
                 extra_deny.append(f"read_file({p / '.git'})")
                 extra_deny.append(f"write_file({p / '.git'})")
+                extra_deny.append(f"read_file({p / '.env'})")
+                extra_deny.append(f"write_file({p / '.env'})")
+                for rel in env_rels:
+                    extra_deny.append(f"read_file({p / rel})")
+                    extra_deny.append(f"write_file({p / rel})")
     allow = list(dict.fromkeys([
         *([] if AGY_SANDBOX else ["command(*)"]),
         f"write_file({ROOT})",
@@ -1716,6 +1783,10 @@ def executor_claude_tools(out_dir, unlock=(), extra_read_paths=()):
                 git_pat = "//" + str(p / ".git").lstrip("/")
                 extra_disallowed.append(f"Read({git_pat})")
                 extra_disallowed.append(f"Read({git_pat}/**)")
+                extra_disallowed.append(f"Read({pat}/.env*)")
+                extra_disallowed.append(f"Read({pat}/.env*/**)")
+                extra_disallowed.append(f"Read({pat}/**/.env*)")
+                extra_disallowed.append(f"Read({pat}/**/.env*/**)")
                 for base_r in (ROOT, root_r):
                     try:
                         rel = str(p.relative_to(base_r))
@@ -1724,6 +1795,10 @@ def executor_claude_tools(out_dir, unlock=(), extra_read_paths=()):
                     if rel and rel != ".":
                         extra_disallowed.append(f"Read({rel}/.git)")
                         extra_disallowed.append(f"Read({rel}/.git/**)")
+                        extra_disallowed.append(f"Read({rel}/.env*)")
+                        extra_disallowed.append(f"Read({rel}/.env*/**)")
+                        extra_disallowed.append(f"Read({rel}/**/.env*)")
+                        extra_disallowed.append(f"Read({rel}/**/.env*/**)")
                         break
                 extra_disallowed.extend(claude_tool_patterns(p / ".git", True))
     allowed = list(dict.fromkeys([
@@ -2681,6 +2756,12 @@ def base_review_rules(base, max_chars=8192, root=None):
     return f"\nПравила ревью репозитория (REVIEW.md из базового дерева — следуй им строго):\n{text}\n"
 
 
+def _tool_protected_subpaths(tool=None):
+    """Пять собственных защищаемых подпутей инструмента (единый источник для builtin_protected и check_guards)."""
+    t = Path(__file__).resolve().parent.parent if tool is None else Path(tool)
+    return (t / "bin", t / "skills", t / ".git" / "config", t / ".git" / "hooks", t / ".git" / "info")
+
+
 def builtin_protected():
     """Что защищено всегда, независимо от проекта: сам инструмент, skills ревьюера и оркестратора
     (`llm-loop`, `llm-loop-epic`) во всех глобальных каталогах клиентов и статические файлы глобальных
@@ -2690,8 +2771,7 @@ def builtin_protected():
     # Из инструмента — то, что исполняется: скрипт, skills оркестратора и то, что git в его репозитории запустит
     # сам (config: core.fsmonitor/hooksPath, hooks, info). Индекс, объекты, тесты и docs не хешируем:
     # git status или правка README в репозитории инструмента не должны ронять чужой запуск в SAFETY.
-    return [tool / "bin", tool / "skills", tool / ".git" / "config", tool / ".git" / "hooks",
-            tool / ".git" / "info",
+    return [*_tool_protected_subpaths(tool),
             *_protected_global_skills(),
             home / ".claude" / "settings.json", home / ".claude" / "CLAUDE.md", home / ".config" / "opencode",
             # Точечно файлы настроек agy: каталоги brain/log/crashes — рабочие журналы живой сессии.
@@ -3262,9 +3342,12 @@ def check_guards(head, before, out_dir, step=None, role="executor", json_before=
         dev_clone_hint = ""
         tool = Path(__file__).resolve().parent.parent
         if (tool / ".git").exists():
+            tool_subpaths = _tool_protected_subpaths(tool)
+
             def _in_dev_clone(key):
                 try:
-                    return _resolve_protected_key(key).resolve().is_relative_to(tool)
+                    resolved = _resolve_protected_key(key).resolve()
+                    return any(resolved.is_relative_to(tp) for tp in tool_subpaths)
                 except (OSError, RuntimeError):
                     return False
 
@@ -3459,6 +3542,12 @@ def _run_ndjson_stream(cmd, stdin_text, out_path, agent, kind, timeout, env, tim
         finally:
             kill_group(proc)
             proc.wait()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
             _wait_pgid_stopped(proc.pid)
             if mark:
                 kill_marked(mark)
@@ -6543,7 +6632,10 @@ def run(args):
         # Область и снятые запреты прежнего запуска остаются в силе; новые добавляются к ним.
         args.scope = list(dict.fromkeys(prev["args"].get("scope", []) + args.scope))
         args.unlock = list(dict.fromkeys(prev["args"].get("unlock", []) + args.unlock))
-        cli_read_paths = list(dict.fromkeys(list(prev["args"].get("read_paths") or []) + cli_read_paths))
+        saved_rp = prev["args"].get("read_paths")
+        if saved_rp is not None and not (isinstance(saved_rp, list) and all(isinstance(x, str) for x in saved_rp)):
+            usage(f"запуск {prev_dir.name}: повреждён args.read_paths (ожидается список строк или null)")
+        cli_read_paths = list(dict.fromkeys(list(saved_rp or []) + cli_read_paths))
         args.read_path = cli_read_paths
         try:
             task = _read_text_nofollow(prev_dir / "task.md")
@@ -8497,11 +8589,28 @@ def _check_show_target_symlinks(raw_run):
             die(EXIT_SAFETY, f"SAFETY: каталог запусков {RUNS} является симлинком")
         if (RUNS / name).is_symlink():
             die(EXIT_SAFETY, f"SAFETY: каталог запуска {RUNS / name} является симлинком")
+        if LEGACY_RUNS != RUNS:
+            if LEGACY_RUNS.is_symlink():
+                die(EXIT_SAFETY, f"SAFETY: каталог запусков {LEGACY_RUNS} является симлинком")
+            if (LEGACY_RUNS / name).is_symlink():
+                die(EXIT_SAFETY, f"SAFETY: каталог запуска {LEGACY_RUNS / name} является симлинком")
         wt_root = RUNS / "wt"
         if wt_root.is_symlink():
             die(EXIT_SAFETY, f"SAFETY: каталог слотов {wt_root} является симлинком")
         if (wt_root / name).is_symlink():
             die(EXIT_SAFETY, f"SAFETY: каталог слота {wt_root / name} является симлинком")
+        slot_dir = wt_root / name
+        if slot_dir.is_dir() and not slot_dir.is_symlink():
+            try:
+                slot_entries = sorted(
+                    (d for d in slot_dir.iterdir()
+                     if d.is_symlink() or (d.is_dir() and _has_run_marker(d, allow_state=True))),
+                    key=lambda d: (d.name, str(d)),
+                )
+            except OSError:
+                slot_entries = []
+            if slot_entries and slot_entries[-1].is_symlink():
+                die(EXIT_SAFETY, f"SAFETY: каталог запуска {slot_entries[-1]} является симлинком")
         if wt_root.is_dir() and not wt_root.is_symlink():
             try:
                 for slot in wt_root.iterdir():
@@ -8652,7 +8761,7 @@ def show(args):
     left_f = res.get("leftover_findings") if isinstance(res.get("leftover_findings"), list) else []
     if left_f:
         src_texts = []
-        for art in (validate_art, review_art):
+        for art in (*(p for _, p in reversed(validate_arts)), review_art):
             if art is not None:
                 try:
                     src_texts.append(_read_text_nofollow(art))
