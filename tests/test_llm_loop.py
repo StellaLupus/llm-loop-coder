@@ -13070,6 +13070,391 @@ def test_gate_delta_compact_review_over_12kb(dl, repo, tmp_path, monkeypatch):
     assert len(f2_lines) == 1 and len(f2_lines[0]) <= 305 and f2_lines[0].endswith("…")
 
 
+# ---------- пакет 6: -C, _UsageArgumentParser, --task-file, --after без --base, show, config ----------
+
+
+def test_flag_c_chdir_home_config_epic_and_errors(repo, tmp_path, tmp_path_factory):
+    other = tmp_path_factory.mktemp("other-repo")
+    sh(other, "git", "init", "-q")
+    sh(other, "git", "config", "user.email", "t@t")
+    sh(other, "git", "config", "user.name", "t")
+    (other / "README.md").write_text("other\n")
+    (other / ".llm-loop.toml").write_text(
+        'check_cmd = "echo other-check"\n'
+        'forbidden_extra = ["secret-lock.toml"]\n'
+    )
+    sh(other, "git", "add", "README.md")
+    sh(other, "git", "commit", "-qm", "init other")
+
+    # 1. -C <dir>, -C=<dir>, -C<dir> для home и config --json
+    r_main_home = subprocess.run([str(SCRIPT), "home"], cwd=repo, capture_output=True, text=True)
+    assert r_main_home.returncode == 0, r_main_home.stderr
+
+    r_space = subprocess.run([str(SCRIPT), "-C", str(other), "home"], cwd=repo, capture_output=True, text=True)
+    assert r_space.returncode == 0, r_space.stderr
+    assert f"{other.name}-" in r_space.stdout.strip()
+    assert r_space.stdout.strip() != r_main_home.stdout.strip()
+
+    r_eq = subprocess.run([str(SCRIPT), f"-C={other}", "config", "--json"], cwd=repo, capture_output=True, text=True)
+    assert r_eq.returncode == 0, r_eq.stderr
+    cfg_data = json.loads(r_eq.stdout)
+    assert Path(cfg_data["main_root"]).resolve() == other.resolve()
+    assert cfg_data["check_cmd"] == "echo other-check"
+    assert "secret-lock.toml" in cfg_data["forbidden"]
+
+    r_attached = subprocess.run([str(SCRIPT), f"-C{other}", "home"], cwd=repo, capture_output=True, text=True)
+    assert r_attached.returncode == 0, r_attached.stderr
+    assert r_attached.stdout.strip() == r_space.stdout.strip()
+
+    # 2. Все три формы -C перед epic ... -- --continue
+    bindir = tmp_path / "fake-claude-c"
+    bindir.mkdir()
+    log = tmp_path / "claude-c.log"
+    exe = bindir / "claude"
+    exe.write_text(f'#!/bin/sh\n{{ pwd; printf "%s\\n" "$@"; }} > {log}\n')
+    exe.chmod(0o755)
+    run_env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "LLM_LOOP_EPIC_AUTOCOMPACT")}
+    run_env["PATH"] = f"{bindir}:{os.environ['PATH']}"
+
+    for flag_args in (["-C", str(other)], [f"-C={other}"], [f"-C{other}"]):
+        log.unlink(missing_ok=True)
+        p = subprocess.run(
+            [str(SCRIPT), *flag_args, "epic", "задание", "--", "--continue"],
+            cwd=repo, env=run_env, capture_output=True, text=True,
+        )
+        assert p.returncode == 0, (flag_args, p.stderr)
+        lines = log.read_text().splitlines()
+        assert Path(lines[0]).resolve() == other.resolve()
+        assert "--continue" in lines[1:]
+
+    # 3. Несуществующий каталог -> код 64
+    r_missing = subprocess.run([str(SCRIPT), "-C", str(tmp_path / "no-such-dir"), "home"],
+                               cwd=repo, capture_output=True, text=True)
+    assert r_missing.returncode == 64
+    assert r_missing.stderr.strip()
+
+    # 4. Каталог вне git-репозитория -> код 64
+    non_git = tmp_path_factory.mktemp("plain-dir")
+    r_nongit = subprocess.run([str(SCRIPT), "-C", str(non_git), "home"],
+                              cwd=repo, capture_output=True, text=True)
+    assert r_nongit.returncode == 64
+    assert "git" in r_nongit.stderr.lower()
+
+
+def test_usage_parser_returns_exit_64(repo):
+    for argv in (
+        ["run", "--unknown-flag"],
+        ["--unknown-global"],
+        ["commit"],
+        ["run", "--rounds", "not-an-int"],
+    ):
+        r = subprocess.run([str(SCRIPT), *argv], cwd=repo, capture_output=True, text=True)
+        assert r.returncode == 64, (argv, r.returncode, r.stderr)
+
+
+def test_task_file_alias_matches_dash_f(dl, repo, tmp_path_factory, monkeypatch):
+    tf = tmp_path_factory.mktemp("tasks") / "my-task.md"
+    tf.write_text("Задача из --task-file\n")
+    monkeypatch.setenv("LLM_LOOP_CHECK_CMD", "true")
+    stub(dl, monkeypatch, executor=edit_a(repo), reviewer=lambda tag: APPROVE)
+    monkeypatch.setattr("sys.argv", ["llm-loop", "run", "--task-file", str(tf)])
+    with pytest.raises(SystemExit) as exc:
+        dl.main()
+    assert exc.value.code == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["task"] == "Задача из --task-file"
+    assert (Path(res["run_dir"]) / "task.md").read_text() == "Задача из --task-file\n"
+
+
+def test_after_base_inferred_and_missing_gives_64(dl, repo, monkeypatch):
+    base_sha = dl.git("rev-parse", "HEAD").strip()
+    (repo / "a.txt").write_text("c1\n")
+    sh(repo, "git", "commit", "-am", "c1")
+    prev_head = dl.git("rev-parse", "HEAD").strip()
+    prev_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    base_tree = dl.git("rev-parse", f"{base_sha}^{{tree}}").strip()
+
+    (repo / "a.txt").write_text("c2\n")
+    sh(repo, "git", "commit", "-am", "c2")
+
+    pdir = dl.RUNS / "prev-gate"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "review-1.md").write_text("F1 minor\nCOVERAGE: full\nNONBLOCKING: F1\nVERDICT: APPROVE\n")
+    (pdir / "result.json").write_text(json.dumps({
+        "run_dir": str(pdir),
+        "review_only": True,
+        "base_tree": base_tree,
+        "tree": prev_tree,
+        "head": prev_head,
+        "args": {"base": base_sha, "scope": [], "unlock": [], "rounds": 0},
+        "verdicts": [{"step": "review-1", "verdict": "APPROVE", "coverage": "full"}],
+    }))
+
+    monkeypatch.setattr(dl, "claude", lambda prompt, od, tag: APPROVE)
+    assert dl.run(ns(review_only=True, after="prev-gate", base=None)) == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["args"]["base"] == base_sha
+
+    # Без сохранённой базы в result.json -> код 64
+    pdir2 = dl.RUNS / "prev-gate-nobase"
+    pdir2.mkdir(parents=True, exist_ok=True)
+    (pdir2 / "review-1.md").write_text(APPROVE + "\n")
+    (pdir2 / "result.json").write_text(json.dumps({
+        "run_dir": str(pdir2),
+        "review_only": True,
+        "base_tree": base_tree,
+        "tree": prev_tree,
+        "head": prev_head,
+        "args": {},
+        "verdicts": [{"step": "review-1", "verdict": "APPROVE", "coverage": "full"}],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(review_only=True, after="prev-gate-nobase", base=None))
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_cmd_show_main_root_worktree_numeric_validate_and_json(dl, repo, capsys):
+    # 1. Запуск в MAIN_ROOT с validate-2.md, validate-10.md, validate-10-a.md, validate-10-fmt.md и leftover
+    rdir = dl.RUNS / "20260101-100000"
+    rdir.mkdir(parents=True, exist_ok=True)
+    (rdir / "review-1.md").write_text(
+        "**F1 (major) — a.txt:1**: починено\n"
+        "**F2 (minor) — a.txt:2**: мелкое замечание в ревью\n"
+        "COVERAGE: full\nNONBLOCKING: F2\nVERDICT: CHANGES_REQUESTED\n"
+    )
+    (rdir / "validate-2.md").write_text("OPEN_FINDINGS: F1\nVERDICT: FAIL\n")
+    (rdir / "validate-10.md").write_text(
+        "**F2 (minor) — a.txt:2**: актуальный текст из validate-10\n"
+        "NONBLOCKING: F2\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+    )
+    (rdir / "validate-10-a.md").write_text("side a\n")
+    (rdir / "validate-10-fmt.md").write_text("fmt\n")
+    (rdir / "checks-0.log").write_text("ok\n")
+    res_data = {
+        "status": "PASS",
+        "reason": "все проверки и ревью пройдены",
+        "run_dir": str(rdir),
+        "head": "1234567890abcdef",
+        "tree": "fedcba0987654321",
+        "checks_rc": 0,
+        "checks_log": "checks-0.log",
+        "diff_bytes": 512,
+        "files": [f"f{i}.py" for i in range(12)],
+        "open_findings": [],
+        "leftover_findings": ["F2"],
+        "tokens": {"input": 1000, "output": 200, "reasoning": 50, "cache_read": 300, "cache_write": 10},
+        "cost_usd": 0.123,
+        "executor_cost_usd": 0.05,
+        "review_cost_usd": 0.073,
+        "timings": {"total": 42.5},
+        "review_only": False,
+        "worktree": None,
+        "worktree_name": None,
+        "commit": None,
+    }
+    (rdir / "result.json").write_text(json.dumps(res_data))
+
+    assert dl.show(types.SimpleNamespace(run=None, as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "PASS" in out
+    assert str(rdir) in out
+    assert str(rdir / "review-1.md") in out
+    assert str(rdir / "validate-10.md") in out
+    assert "validate-2.md" not in out
+    assert "validate-10-a.md" not in out
+    assert "validate-10-fmt.md" not in out
+    assert str(rdir / "checks-0.log") in out
+    assert "F2" in out and "актуальный текст из validate-10" in out
+    assert "f0.py" in out and "f9.py" in out and "f10.py" not in out
+    assert "commit" in out
+
+    # --json по ID
+    assert dl.show(types.SimpleNamespace(run="20260101-100000", as_json=True)) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["status"] == "PASS" and parsed["run_dir"] == str(rdir)
+
+    # 2. Слот --worktree (короткое имя pkt-1)
+    wt_dir = dl.RUNS / "wt" / "pkt-1" / "20260101-110000-pkt-1"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    wt_res = {
+        **res_data,
+        "status": "OPEN",
+        "reason": "открыты F1",
+        "run_dir": str(wt_dir),
+        "open_findings": ["F1"],
+        "leftover_findings": [],
+        "worktree": "/tmp/fake-wt/pkt-1/repo",
+        "worktree_name": "pkt-1",
+    }
+    (wt_dir / "result.json").write_text(json.dumps(wt_res))
+
+    assert dl.show(types.SimpleNamespace(run="pkt-1", as_json=False)) == 0
+    wt_out = capsys.readouterr().out
+    assert "OPEN" in wt_out
+    assert "pkt-1" in wt_out
+    assert "F1" in wt_out
+    assert "llm-loop run --continue pkt-1" in wt_out
+
+
+def test_cmd_show_red_checks_fallback_log(dl, repo, tmp_path, capsys):
+    rdir = dl.RUNS / "20260101-120000"
+    rdir.mkdir(parents=True, exist_ok=True)
+    log0 = rdir / "checks-0.log"
+    log1 = rdir / "checks-0-fix1.log"
+    log0.write_text("fail 0\n")
+    log1.write_text("fail 1\n")
+    os.utime(log0, (1000, 1000))
+    os.utime(log1, (2000, 2000))
+    ext = tmp_path / "outside.log"
+    ext.write_text("secret\n")
+    (rdir / "checks-9.log").symlink_to(ext)
+    (rdir / "result.json").write_text(json.dumps({
+        "status": "OPEN",
+        "reason": "проверки упали",
+        "run_dir": str(rdir),
+        "checks_rc": 1,
+        "checks_log": None,
+        "files": ["a.txt"],
+        "diff_bytes": 10,
+        "worktree": None,
+        "worktree_name": None,
+    }))
+
+    assert dl.show(types.SimpleNamespace(run="20260101-120000", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert str(log1) in out
+    assert "checks-9.log" not in out
+
+
+def test_cmd_show_incomplete_state_json_after_sigkill(dl, repo, capsys):
+    # 1. MAIN_ROOT только со state.json (находится и без аргументов через latest_run(allow_state=True))
+    sdir = dl.RUNS / "20260101-130000"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "checks-0.log").write_text("partial\n")
+    state_data = {
+        "run_dir": str(sdir),
+        "head": "abcdef1234567890",
+        "base_tree": "1111111111111111",
+        "args": {"scope": [], "unlock": [], "base": None, "rounds": 2},
+        "review_only": False,
+        "rounds": 0,
+        "worktree": None,
+        "worktree_name": None,
+    }
+    (sdir / "state.json").write_text(json.dumps(state_data))
+
+    assert dl.show(types.SimpleNamespace(run=None, as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "INCOMPLETE" in out and "state.json" in out
+    assert str(sdir / "checks-0.log") in out
+    assert "llm-loop run --continue" in out
+
+    assert dl.show(types.SimpleNamespace(run=None, as_json=True)) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed == state_data
+
+    # 2. Слот worktree только со state.json по имени слота
+    wt_sdir = dl.RUNS / "wt" / "pkt-sig" / "20260101-130500-pkt-sig"
+    wt_sdir.mkdir(parents=True, exist_ok=True)
+    (wt_sdir / "state.json").write_text(json.dumps({
+        **state_data,
+        "run_dir": str(wt_sdir),
+        "worktree": "/tmp/fake-wt/pkt-sig/repo",
+        "worktree_name": "pkt-sig",
+    }))
+    assert dl.show(types.SimpleNamespace(run="pkt-sig", as_json=False)) == 0
+    wt_out = capsys.readouterr().out
+    assert "INCOMPLETE" in wt_out and "pkt-sig" in wt_out
+    assert "llm-loop run --continue pkt-sig" in wt_out
+
+
+def test_cmd_show_symlinks_exit_safety(dl, repo, tmp_path):
+    real_dir = tmp_path / "real-run"
+    real_dir.mkdir()
+    real_json = real_dir / "result.json"
+    real_json.write_text(json.dumps({"status": "PASS", "run_dir": str(real_dir)}))
+
+    # 1. Симлинк на каталог запуска по пути
+    sym_dir = tmp_path / "sym-run"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run=str(sym_dir), as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # 2. Симлинк на каталог запуска по имени в RUNS
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    (dl.RUNS / "sym-in-runs").symlink_to(real_dir)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="sym-in-runs", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # 3. Симлинк на result.json (в обоих режимах)
+    bad_res = dl.RUNS / "20260101-140000"
+    bad_res.mkdir(parents=True, exist_ok=True)
+    (bad_res / "result.json").symlink_to(real_json)
+    for as_json in (False, True):
+        with pytest.raises(SystemExit) as exc:
+            dl.show(types.SimpleNamespace(run="20260101-140000", as_json=as_json))
+        assert exc.value.code == dl.EXIT_SAFETY
+
+    # 4. Симлинк на state.json при отсутствии result.json
+    bad_st = dl.RUNS / "20260101-140100"
+    bad_st.mkdir(parents=True, exist_ok=True)
+    (bad_st / "state.json").symlink_to(real_json)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-140100", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # 5. Симлинк на артефакт review-1.md / validate-1.md
+    bad_art = dl.RUNS / "20260101-140200"
+    bad_art.mkdir(parents=True, exist_ok=True)
+    (bad_art / "result.json").write_text(json.dumps({"status": "PASS", "run_dir": str(bad_art)}))
+    (bad_art / "review-1.md").symlink_to(real_json)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-140200", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+
+def test_cmd_config_merged_no_secrets_and_missing_extra_read_path(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "python3 -m pytest -q"\n'
+        'forbidden_extra = ["infra/*.tf"]\n'
+        'extra_read_paths = ["/definitely/missing/path/for-config-test"]\n'
+        'executor_mcp_allow = ["context7"]\n'
+        'impl_model = "agy:gemini-neon-high"\n'
+    )
+    env = {
+        **os.environ,
+        "TOKEN_PLAN_API_KEY": "sk-super-secret-token-plan",
+        "ANTHROPIC_AUTH_TOKEN": "tok-super-secret-anthropic",
+    }
+    r_json = subprocess.run([str(SCRIPT), "config", "--json"], cwd=repo, env=env, capture_output=True, text=True)
+    assert r_json.returncode == 0, r_json.stderr
+    data = json.loads(r_json.stdout)
+    assert data["check_cmd"] == "python3 -m pytest -q"
+    assert "infra/*.tf" in data["forbidden"] and "Cargo.toml" in data["forbidden"]
+    assert data["extra_read_paths"] == ["/definitely/missing/path/for-config-test"]
+    assert data["executor_mcp_allow"] == ["context7"]
+    assert data["impl_model"] == "agy:gemini-neon-high"
+    for key in ("root", "main_root", "runs", "config_file", "global_config", "forbidden_ignore",
+                "escalate_model", "review_transport", "review_model", "review_models", "gate_review_models",
+                "serialize_checks", "worktree_setup_cmd", "agy_sandbox", "claude_sandbox",
+                "reuse_green_checks", "epic_transport", "epic_model", "epic_endpoint"):
+        assert key in data
+    assert "sk-super-secret-token-plan" not in r_json.stdout + r_json.stderr
+    assert "tok-super-secret-anthropic" not in r_json.stdout + r_json.stderr
+
+    r_txt = subprocess.run([str(SCRIPT), "config"], cwd=repo, env=env, capture_output=True, text=True)
+    assert r_txt.returncode == 0, r_txt.stderr
+    assert "check_cmd: python3 -m pytest -q" in r_txt.stdout
+    assert "infra/*.tf" in r_txt.stdout
+    assert "/definitely/missing/path/for-config-test" in r_txt.stdout
+    assert "sk-super-secret-token-plan" not in r_txt.stdout + r_txt.stderr
+    assert "tok-super-secret-anthropic" not in r_txt.stdout + r_txt.stderr
+
+
+
 
 
 

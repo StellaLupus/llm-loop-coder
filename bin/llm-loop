@@ -62,6 +62,7 @@ import argparse
 import atexit
 import collections
 import contextlib
+import errno
 try:
     import fcntl
 except ImportError:
@@ -441,15 +442,6 @@ def usage(msg):
 def die(code, msg):
     print(msg, file=sys.stderr)
     sys.exit(code)
-
-
-_IN_GIT_REPO = True
-try:
-    ROOT = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True,
-                                        stderr=subprocess.DEVNULL).strip())
-except (subprocess.CalledProcessError, FileNotFoundError):
-    _IN_GIT_REPO = False
-    ROOT = Path.cwd()
 
 
 def main_repo_root():
@@ -1057,15 +1049,29 @@ def _external_locked_paths(protected=None):
     return items
 
 
-MAIN_ROOT = main_repo_root()
-# Журнал вне проекта: артефакты не попадают в снимки дерева и diff, исполнитель не листает чужие ревью,
-# а worktree одного репозитория делят ledger (stats, --after и повтор зелёных проверок видят все запуски).
-RUNS = state_home() / repo_slug()
-LEGACY_RUNS = MAIN_ROOT / ".llm-loop"
-# Настройки могут лежать вне git (в worktree их тогда нет): берём из основного репозитория, если нет локального.
-CONFIG_FILE = ROOT / ".llm-loop.toml"
-if not CONFIG_FILE.exists() and (MAIN_ROOT / ".llm-loop.toml").exists():
-    CONFIG_FILE = MAIN_ROOT / ".llm-loop.toml"
+def _init_repo_context():
+    """Вычисляет репо-глобали относительно текущего рабочего каталога.
+    Вызывается при импорте модуля и в main() строго при переданном -C <dir>."""
+    global _IN_GIT_REPO, ROOT, MAIN_ROOT, RUNS, LEGACY_RUNS, CONFIG_FILE
+    _IN_GIT_REPO = True
+    try:
+        ROOT = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True,
+                                            stderr=subprocess.DEVNULL).strip())
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        _IN_GIT_REPO = False
+        ROOT = Path.cwd()
+    MAIN_ROOT = main_repo_root()
+    # Журнал вне проекта: артефакты не попадают в снимки дерева и diff, исполнитель не листает чужие ревью,
+    # а worktree одного репозитория делят ledger (stats, --after и повтор зелёных проверок видят все запуски).
+    RUNS = state_home() / repo_slug()
+    LEGACY_RUNS = MAIN_ROOT / ".llm-loop"
+    # Настройки могут лежать вне git (в worktree их тогда нет): берём из основного репозитория, если нет локального.
+    CONFIG_FILE = ROOT / ".llm-loop.toml"
+    if not CONFIG_FILE.exists() and (MAIN_ROOT / ".llm-loop.toml").exists():
+        CONFIG_FILE = MAIN_ROOT / ".llm-loop.toml"
+
+
+_init_repo_context()
 # Глобальный конфиг пользователя: подписочная настройка (ревьюер/исполнитель/эндпоинт) один раз на машину,
 # в репо остаётся только проектный check_cmd. Приоритет: DEFAULTS < глобальный < репо < LLM_LOOP_<КЛЮЧ>.
 GLOBAL_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "llm-loop.toml"
@@ -6508,6 +6514,11 @@ def run(args):
         usage("--worktree несовместим с --continue и --review-only")
     if args.review_only:
         args.skip_impl, args.rounds = True, 0
+        if not args.base and args.after and not args.cont:
+            _, after_prev = read_result(args.after)
+            saved_base = (after_prev.get("args") or {}).get("base")
+            if isinstance(saved_base, str) and saved_base.strip():
+                args.base = saved_base.strip()
         if not args.base:
             usage("--review-only требует --base (например, merge-base с main)")
     if args.rounds < 0:
@@ -7451,19 +7462,25 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None, extra_read_paths=())
     return finish(out_dir, task, EXIT_PASS, reason)
 
 
-def latest_run(empty_hint=""):
+def latest_run(empty_hint="", allow_state=False):
     cur_root = ROOT.resolve()
     slug = worktree_slug()
     is_main = (slug is None)
     runs_resolved = RUNS.resolve()
     own_slot_dir = (RUNS / "wt" / slug).resolve() if slug is not None else None
+    markers = ("result.json", "state.json") if allow_state else ("result.json",)
     matched = []
-    for d in iter_run_dirs(require_result=True):
-        try:
-            r = json.loads(_read_text_nofollow(d / "result.json"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(r, dict):
+    for d in iter_run_dirs(require_result=True, allow_state=allow_state):
+        r = None
+        for marker in markers:
+            try:
+                data = json.loads(_read_text_nofollow(d / marker))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict):
+                r = data
+                break
+        if r is None:
             continue
         w = r.get("worktree")
         if is_main:
@@ -7480,7 +7497,8 @@ def latest_run(empty_hint=""):
             elif own_slot_dir is not None and d.parent.resolve() == own_slot_dir:
                 matched.append(d)
     if not matched:
-        die(EXIT_USAGE, f"нет запусков с result.json{empty_hint}")
+        marker_desc = "result.json/state.json" if allow_state else "result.json"
+        die(EXIT_USAGE, f"нет запусков с {marker_desc}{empty_hint}")
     return matched[-1]
 
 
@@ -8459,6 +8477,276 @@ def leftovers(args):
     return 0
 
 
+def _check_show_target_symlinks(raw_run):
+    """Проверяет, что переданная цель show (путь или имя в RUNS/RUNS/wt) не является симлинком (EXIT_SAFETY)."""
+    raw_p = Path(raw_run)
+    if raw_p.is_symlink():
+        die(EXIT_SAFETY, f"SAFETY: каталог запуска {raw_p} является симлинком")
+    if raw_p.parts[:-1] == () and raw_p.name not in ("", ".", "..", "wt"):
+        name = raw_p.name
+        if (RUNS / name).is_symlink():
+            die(EXIT_SAFETY, f"SAFETY: каталог запуска {RUNS / name} является симлинком")
+        wt_root = RUNS / "wt"
+        if (wt_root / name).is_symlink():
+            die(EXIT_SAFETY, f"SAFETY: каталог слота {wt_root / name} является симлинком")
+        if wt_root.is_dir() and not wt_root.is_symlink():
+            try:
+                for slot in wt_root.iterdir():
+                    if not slot.is_symlink() and slot.is_dir() and (slot / name).is_symlink():
+                        die(EXIT_SAFETY, f"SAFETY: каталог запуска {slot / name} является симлинком")
+            except OSError:
+                pass
+
+
+def _read_show_json(path):
+    """Читает result.json или state.json без перехода по симлинкам; симлинк/ELOOP → EXIT_SAFETY."""
+    if path.is_symlink():
+        die(EXIT_SAFETY, f"SAFETY: {path} является симлинком")
+    try:
+        raw = _read_text_nofollow(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            die(EXIT_SAFETY, f"SAFETY: {path} является симлинком")
+        usage(f"{path.parent}: не удалось прочитать {path.name} ({e.strerror or e})")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        usage(f"{path.parent}: повреждён {path.name}")
+    if not isinstance(data, dict) or data.get("run_dir") != str(path.parent):
+        usage(f"{path.parent}: {path.name} не принадлежит этому каталогу запуска")
+    return data
+
+
+def show(args):
+    """Компактная сводка запуска (~15 строк) или сырой JSON result.json/state.json (--json)."""
+    target = getattr(args, "run", None)
+    if target:
+        _check_show_target_symlinks(target)
+        out_dir = resolve_run_dir(target, allow_state=True)
+    else:
+        out_dir = latest_run(allow_state=True)
+    if out_dir.is_symlink():
+        die(EXIT_SAFETY, f"SAFETY: каталог запуска {out_dir} является симлинком")
+
+    from_state = False
+    res = _read_show_json(out_dir / "result.json")
+    if res is None:
+        res = _read_show_json(out_dir / "state.json")
+        from_state = True
+    if res is None:
+        usage(f"{target or out_dir}: нет result.json — это не каталог запуска")
+
+    if getattr(args, "as_json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    review_path = out_dir / "review-1.md"
+    if review_path.is_symlink():
+        die(EXIT_SAFETY, f"SAFETY: артефакт {review_path} является симлинком")
+    review_art = review_path if review_path.is_file() else None
+
+    validate_arts = []
+    try:
+        entries = list(out_dir.iterdir())
+    except OSError as e:
+        usage(f"{out_dir}: не удалось прочитать каталог запуска ({e.strerror or e})")
+    for entry in entries:
+        m = re.fullmatch(r"validate-(\d+)\.md", entry.name)
+        if m:
+            if entry.is_symlink():
+                die(EXIT_SAFETY, f"SAFETY: артефакт {entry} является симлинком")
+            if entry.is_file():
+                validate_arts.append((int(m.group(1)), entry))
+    validate_arts.sort(key=lambda x: x[0])
+    validate_art = validate_arts[-1][1] if validate_arts else None
+
+    checks_art = None
+    cl = res.get("checks_log")
+    if isinstance(cl, str) and cl:
+        cand = (out_dir / cl) if _is_safe_simple_name(cl) else Path(cl)
+        if cand.is_symlink():
+            die(EXIT_SAFETY, f"SAFETY: артефакт {cand} является симлинком")
+        if cand.is_file():
+            checks_art = cand
+    if checks_art is None:
+        fallback_logs = []
+        for entry in entries:
+            if entry.name.startswith("checks-") and entry.name.endswith(".log"):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                fallback_logs.append((mtime, entry.name, entry))
+        if fallback_logs:
+            fallback_logs.sort(key=lambda x: (x[0], x[1]))
+            checks_art = fallback_logs[-1][2]
+
+    if from_state:
+        status_s = "INCOMPLETE (state.json)"
+    else:
+        st = res.get("status", "?")
+        commit_sha = res.get("commit")
+        status_s = f"{st} (committed {commit_sha[:9]})" if isinstance(commit_sha, str) and commit_sha else str(st)
+    reason = res.get("reason") or ("запуск прерван аварийно без result.json" if from_state else "")
+    lines = [
+        f"status: {status_s}" + (f" — {reason}" if reason else ""),
+        f"run_dir: {out_dir}",
+    ]
+
+    wt = res.get("worktree")
+    wt_name = res.get("worktree_name")
+    if wt or wt_name:
+        lines.append(f"worktree: {wt or '-'}" + (f" ({wt_name})" if wt_name else ""))
+
+    ht_parts = []
+    head, tree = res.get("head"), res.get("tree")
+    if isinstance(head, str) and head:
+        ht_parts.append(f"head={head[:9]}")
+    if isinstance(tree, str) and tree:
+        ht_parts.append(f"tree={tree[:9]}")
+    if ht_parts:
+        lines.append("git: " + "  ".join(ht_parts))
+
+    cd_parts = []
+    if res.get("checks_rc") is not None:
+        cd_parts.append(f"checks_rc={res['checks_rc']}")
+    if res.get("diff_bytes") is not None:
+        cd_parts.append(f"diff_bytes={res['diff_bytes']}")
+    if cd_parts:
+        lines.append("checks: " + "  ".join(cd_parts))
+
+    files = res.get("files") if isinstance(res.get("files"), list) else []
+    if files:
+        shown_f = ", ".join(str(x) for x in files[:10])
+        extra_f = f" (+{len(files) - 10} ещё)" if len(files) > 10 else ""
+        lines.append(f"files ({len(files)}): {shown_f}{extra_f}")
+
+    open_f = res.get("open_findings") if isinstance(res.get("open_findings"), list) else []
+    if open_f:
+        lines.append("open_findings: " + ", ".join(str(x) for x in open_f))
+
+    left_f = res.get("leftover_findings") if isinstance(res.get("leftover_findings"), list) else []
+    if left_f:
+        src_texts = []
+        for art in (validate_art, review_art):
+            if art is not None:
+                try:
+                    src_texts.append(_read_text_nofollow(art))
+                except OSError as e:
+                    if e.errno == errno.ELOOP:
+                        die(EXIT_SAFETY, f"SAFETY: артефакт {art} является симлинком")
+        lines.append("leftover_findings:")
+        for fid in left_f:
+            body = next((t for t in (finding_text(x, fid) for x in src_texts) if t), "")
+            first_line = body.splitlines()[0].strip() if body else ""
+            lines.append(f"  {fid}: {first_line}" if first_line else f"  {fid}")
+
+    toks = res.get("tokens") if isinstance(res.get("tokens"), dict) else None
+    if toks:
+        lines.append(
+            f"tokens: in={toks.get('input', 0)} out={toks.get('output', 0)} "
+            f"reason={toks.get('reasoning', 0)} cache_r={toks.get('cache_read', 0)} "
+            f"cache_w={toks.get('cache_write', 0)}"
+        )
+
+    usage_parts = []
+    if res.get("cost_usd") is not None:
+        c_tot = res.get("cost_usd", 0.0)
+        c_ex = res.get("executor_cost_usd")
+        c_rv = res.get("review_cost_usd")
+        if c_ex is not None and c_rv is not None:
+            usage_parts.append(f"cost=${c_tot:.3f} (exec=${c_ex:.3f}, review=${c_rv:.3f})")
+        else:
+            usage_parts.append(f"cost=${c_tot:.3f}")
+    timings = res.get("timings") if isinstance(res.get("timings"), dict) else None
+    if timings and timings.get("total") is not None:
+        usage_parts.append(f"time={timings['total']}s")
+    if usage_parts:
+        lines.append("usage: " + "  ".join(usage_parts))
+
+    if review_art:
+        lines.append(f"review: {review_art}")
+    if validate_art:
+        lines.append(f"validate: {validate_art}")
+    if checks_art:
+        lines.append(f"checks_log: {checks_art}")
+
+    if wt_name:
+        next_cmd = _slot_next_cmd(
+            wt_name,
+            res.get("status"),
+            review_only=bool(res.get("review_only")),
+            committed=bool(res.get("commit")),
+            from_state=from_state,
+            has_run=True,
+        )
+    else:
+        q_run = shlex.quote(out_dir.name)
+        if from_state:
+            next_cmd = f"llm-loop run --continue {q_run}"
+        elif res.get("commit"):
+            next_cmd = None
+        elif res.get("review_only"):
+            next_cmd = None if res.get("status") == "PASS" else f"llm-loop run --review-only --after {q_run}"
+        elif res.get("status") == "PASS":
+            next_cmd = f'llm-loop commit {q_run} -m "..."'
+        else:
+            next_cmd = f"llm-loop run --continue {q_run}"
+    if next_cmd:
+        lines.append(f"next: {next_cmd}")
+
+    print("\n".join(lines))
+    return 0
+
+
+def config_cmd(args):
+    """Печатает итоговую слитую конфигурацию текущего репозитория без секретов и без валидации extra_read_paths."""
+    data = {
+        "root": str(ROOT),
+        "main_root": str(MAIN_ROOT),
+        "runs": str(RUNS),
+        "config_file": str(CONFIG_FILE),
+        "global_config": str(GLOBAL_CONFIG),
+        "check_cmd": CHECK_CMD,
+        "forbidden": list(FORBIDDEN),
+        "forbidden_ignore": list(FORBIDDEN_IGNORE),
+        "extra_read_paths": list(EXTRA_READ_PATHS),
+        "impl_model": IMPL_MODEL,
+        "escalate_model": ESCALATE_MODEL,
+        "review_transport": REVIEW_TRANSPORT,
+        "review_model": REVIEW_MODEL,
+        "review_models": list(REVIEW_MODELS),
+        "gate_review_models": list(GATE_REVIEW_MODELS),
+        "serialize_checks": SERIALIZE_CHECKS,
+        "worktree_setup_cmd": WORKTREE_SETUP_CMD,
+        "executor_mcp_allow": sorted(EXECUTOR_MCP_ALLOW),
+        "agy_sandbox": AGY_SANDBOX,
+        "claude_sandbox": CLAUDE_SANDBOX,
+        "reuse_green_checks": REUSE_GREEN_CHECKS,
+        "epic_transport": EPIC_TRANSPORT,
+        "epic_model": EPIC_MODEL,
+        "epic_endpoint": EPIC_ENDPOINT,
+    }
+    if getattr(args, "as_json", False):
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    for k, v in data.items():
+        if isinstance(v, list):
+            val_s = ", ".join(v) if v else "(пусто)"
+        elif isinstance(v, bool):
+            val_s = "true" if v else "false"
+        elif v == "":
+            val_s = "(пусто)"
+        else:
+            val_s = str(v)
+        print(f"{k}: {val_s}")
+    return 0
+
+
 def detect_check_cmd():
     """Подсказка для init: самая очевидная команда проверок по файлам проекта. Пусто — не угадали."""
     if (ROOT / "scripts" / "check.sh").is_file():
@@ -8893,10 +9181,35 @@ def update(args):
     return 0
 
 
+class _UsageArgumentParser(argparse.ArgumentParser):
+    """Ошибки разбора аргументов CLI возвращают EXIT_USAGE (64), а не argparse-код 2 (= EXIT_INFRA)."""
+    def error(self, message):
+        usage(message)
+
+
+def _split_epic_passthrough(argv):
+    """Отделяет аргументы после `--` для подкоманды `epic`, пропуская ведущие `-C <dir>`, `-C=<dir>`, `-C<dir>`."""
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "-C":
+            i += 2
+        elif tok.startswith("-C") and len(tok) > 2:
+            i += 1
+        else:
+            break
+    if i < len(argv) and argv[i] == "epic" and "--" in argv[i + 1:]:
+        cut = argv.index("--", i + 1)
+        return argv[:cut], argv[cut + 1:]
+    return argv, []
+
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = _UsageArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("-V", "--version", action="version", version=f"llm-loop {VERSION}")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument("-C", dest="chdir", metavar="DIR",
+                   help="перейти в каталог репозитория до выполнения команды (как git -C)")
+    sub = p.add_subparsers(dest="cmd", required=True, parser_class=_UsageArgumentParser)
     u = sub.add_parser("update", help="проверить и установить обновление llm-loop из GitHub Releases")
     u.add_argument("--check", action="store_true", help="только проверить последнюю версию без установки")
     u.add_argument("--version", dest="target_version", metavar="TAG",
@@ -8907,7 +9220,7 @@ def main():
     i.set_defaults(fn=init)
     r = sub.add_parser("run")
     r.add_argument("task", nargs="?", help="текст задачи")
-    r.add_argument("-f", "--file", help="файл с задачей")
+    r.add_argument("-f", "--file", "--task-file", dest="file", help="файл с задачей")
     r.add_argument("--rounds", type=int, default=2, help="максимум раундов ответа на ревью (по умолчанию 2)")
     r.add_argument("--skip-impl", action="store_true", help="пропустить реализацию: ревьюить текущий diff")
     r.add_argument("--review-only", action="store_true",
@@ -8935,7 +9248,7 @@ def main():
                    help="создать/использовать управляемый detached git worktree <name> для параллельного запуска")
     r.set_defaults(fn=run)
     w = sub.add_parser("worktree", help="список и удаление управляемых worktree")
-    w_sub = w.add_subparsers(dest="wt_cmd")
+    w_sub = w.add_subparsers(dest="wt_cmd", parser_class=_UsageArgumentParser)
     w_sub.add_parser("list", help="список управляемых worktree и их статус")
     w_rm = w_sub.add_parser("rm", help="удалить неактивный управляемый worktree")
     w_rm.add_argument("target", metavar="NAME|RUN", help="имя слота или каталог/ID запуска")
@@ -8949,6 +9262,15 @@ def main():
     c.set_defaults(fn=commit)
     h = sub.add_parser("home", help="каталог журнала этого репозитория")
     h.set_defaults(fn=home)
+    sh_p = sub.add_parser("show", help="компактная сводка запуска или сырой JSON result.json/state.json")
+    sh_p.add_argument("run", nargs="?", metavar="RUN|NAME",
+                      help="каталог/ID запуска или имя слота worktree (по умолчанию последний)")
+    sh_p.add_argument("--json", dest="as_json", action="store_true",
+                      help="вывести содержимое result.json (или state.json) в формате JSON")
+    sh_p.set_defaults(fn=show)
+    cfg_p = sub.add_parser("config", help="итоговая слитая конфигурация текущего репозитория (без секретов)")
+    cfg_p.add_argument("--json", dest="as_json", action="store_true", help="вывести конфигурацию в формате JSON")
+    cfg_p.set_defaults(fn=config_cmd)
     mg = sub.add_parser("migrate", help="перенести запуски и ledger из .llm-loop/ проекта в журнал вне проекта")
     mg.set_defaults(fn=migrate)
     s = sub.add_parser("spent", help="расходы и токены по ledger (исполнитель и ревьюер раздельно)")
@@ -8975,12 +9297,17 @@ def main():
                                     "с epic_endpoint=token-plan — qwen4-max)")
     e.add_argument("--transport", help="клиент оркестратора: claude | opencode | agy (по умолчанию epic_transport)")
     e.set_defaults(fn=epic)
-    argv, claude_args = sys.argv[1:], []
-    if argv[:1] == ["epic"] and "--" in argv:
-        cut = argv.index("--")
-        argv, claude_args = argv[:cut], argv[cut + 1:]
+    argv, claude_args = _split_epic_passthrough(sys.argv[1:])
     args = p.parse_args(argv)
     args.claude_args = claude_args
+    if args.chdir is not None:
+        if not args.chdir:
+            usage("-C: пустой путь к каталогу")
+        try:
+            os.chdir(Path(args.chdir).expanduser())
+        except OSError as e:
+            usage(f"-C {args.chdir}: {e.strerror or e}")
+        _init_repo_context()
     if args.cmd != "update" and not _IN_GIT_REPO:
         usage("запускайте из git-репозитория")
     if args.cmd not in ("init", "update"):
