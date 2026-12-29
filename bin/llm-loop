@@ -160,6 +160,8 @@ DEFAULTS = {
     "protected": ["opencode.json", "opencode.jsonc", ".opencode", ".llm-loop.toml", ".git/config", ".git/hooks",
                   ".git/info", ".env*", ".claude", ".agents", ".mcp.json"],
     "protected_extra": [],
+    # Дополнительные внешние пути только для чтения (относительные — от MAIN_ROOT, наследуются в worktree).
+    "extra_read_paths": [],
     # Инструменты opencode, запрещённые исполнителю (имя или шаблон, как в permission). execute — Code Mode:
     # из него вызываются любые MCP; opencode_worktree_*/opencode_session_* — управление worktree и сессиями.
     "executor_deny": ["execute", "opencode_worktree_*", "opencode_session_*"],
@@ -1262,7 +1264,119 @@ def _ignore_pattern_variants(pat):
     return out
 
 
-def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidden_ignore=(), out_dir=None):
+def _extra_read_entries(extra_read_paths):
+    """Разворачивает валидированные read-only пути в [(variants, is_dir), ...], где variants — [p_norm, p_res]."""
+    out = []
+    for item in extra_read_paths or ():
+        p_norm = Path(os.path.abspath(Path(item).expanduser()))
+        try:
+            p_res = p_norm.resolve()
+        except (OSError, RuntimeError):
+            p_res = p_norm
+        variants = [p_norm] + ([p_res] if p_res != p_norm else [])
+        out.append((variants, p_norm.is_dir() or not p_norm.exists()))
+    return out
+
+
+def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
+    """Нормализует и проверяет внешние read-only пути из конфига (extra_read_paths) и CLI (--read-path).
+    Вызывается строго в run() (не в load_config()). Возвращает дедуплицированный кортеж Path (p_norm)."""
+    cfg_items = list(EXTRA_READ_PATHS if cfg_paths is None else cfg_paths)
+    cli_items = list(cli_paths or ())
+    if not cfg_items and not cli_items:
+        return ()
+
+    home_norm = Path(os.path.abspath(Path.home()))
+    try:
+        home_res = Path.home().resolve()
+    except (OSError, RuntimeError):
+        home_res = home_norm
+    one_sided_banned = [Path("/"), home_norm]
+    if home_res != home_norm:
+        one_sided_banned.append(home_res)
+
+    nested_wts, external_wts = _sibling_worktrees()
+    wt_git = _worktree_git_dir(ROOT)
+    protected_raw = [
+        *builtin_protected(),
+        *(p for p, _ in _relative_protected_paths(ROOT, PROTECTED)),
+        *(p for p, _ in _relative_protected_paths(MAIN_ROOT, PROTECTED)),
+        *(Path(entry).expanduser() for entry in PROTECTED if Path(entry).expanduser().is_absolute()),
+        RUNS,
+        ROOT / ".git",
+        MAIN_ROOT / ".git",
+        git_common_dir(),
+        *([wt_git] if wt_git is not None else []),
+        *nested_wts,
+        *external_wts,
+        home_norm / ".ssh",
+        home_norm / ".aws",
+        home_norm / ".gnupg",
+    ]
+    if home_res != home_norm:
+        protected_raw.extend([home_res / ".ssh", home_res / ".aws", home_res / ".gnupg"])
+
+    protected_cands = []
+    seen_prot = set()
+    for b in protected_raw:
+        bn = Path(os.path.abspath(Path(b).expanduser()))
+        if bn not in seen_prot:
+            seen_prot.add(bn)
+            protected_cands.append(bn)
+        try:
+            br = bn.resolve()
+        except (OSError, RuntimeError):
+            br = bn
+        if br not in seen_prot:
+            seen_prot.add(br)
+            protected_cands.append(br)
+
+    resolved = []
+    seen = set()
+    tagged = [(raw, False) for raw in cfg_items] + [(raw, True) for raw in cli_items]
+    for raw, is_cli in tagged:
+        raw_s = str(raw).strip()
+        if not raw_s:
+            usage("extra_read_paths/--read-path: пустой путь")
+        p = Path(raw_s).expanduser()
+        if not p.is_absolute():
+            p = MAIN_ROOT / p
+        p_norm = Path(os.path.abspath(p))
+        try:
+            p_res = p_norm.resolve()
+        except (OSError, RuntimeError) as e:
+            usage(f"extra_read_paths/--read-path {raw_s!r}: не удалось разрешить путь ({e})")
+
+        cands = [p_norm] + ([p_res] if p_res != p_norm else [])
+        for cand in cands:
+            if ".git" in cand.parts:
+                usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
+                      "нельзя открывать каталог или файлы внутри .git")
+            for banned in one_sided_banned:
+                if cand == banned or banned.is_relative_to(cand):
+                    usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
+                          f"нельзя открывать корень или домашний каталог ({banned})")
+            for b in protected_cands:
+                if cand.is_relative_to(b) or b.is_relative_to(cand):
+                    usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
+                          f"пересекается с защищённым путём {b}")
+
+        if not p_norm.exists():
+            if is_cli:
+                usage(f"--read-path: путь не существует: {raw_s} ({p_norm})")
+            if warn:
+                print(f"llm-loop: предупреждение: extra_read_paths: путь не существует, пропускаю: {raw_s} ({p_norm})",
+                      file=sys.stderr, flush=True)
+            continue
+
+        if p_norm not in seen:
+            seen.add(p_norm)
+            resolved.append(p_norm)
+    return tuple(resolved)
+
+
+def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidden_ignore=(),
+                    out_dir=None, extra_read_paths=()):
     """Запреты opencode (только в --standalone, где конфиг можно задать с клиента). В opencode побеждает
     последнее совпавшее правило, а `*` захватывает и `/`: поэтому порядок — anywhere-запреты forbidden,
     исключения forbidden_ignore, путевые запреты forbidden, снятое --unlock, защищённое по шаблону (.env*),
@@ -1314,6 +1428,26 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
         if rel and rel != ".":
             rule(rel, "deny")
             rule(f"{rel}/**", "deny")
+    extra_entries = _extra_read_entries(extra_read_paths)
+    for variants, is_dir in extra_entries:
+        for p in variants:
+            rule(str(p), "deny")
+            if is_dir:
+                rule(f"{p}/**", "deny")
+                rule(str(p / ".git"), "deny")
+                rule(f"{p / '.git'}/**", "deny")
+            for base_r in (ROOT, root_r):
+                try:
+                    rel = str(p.relative_to(base_r))
+                except ValueError:
+                    continue
+                if rel and rel != ".":
+                    rule(rel, "deny")
+                    if is_dir:
+                        rule(f"{rel}/**", "deny")
+                        rule(f"{rel}/.git", "deny")
+                        rule(f"{rel}/.git/**", "deny")
+                    break
     rule(".git/**", "deny")
     rule(".llm-loop/**", "deny")
 
@@ -1410,6 +1544,27 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
                 if any(bp.is_relative_to(c) for c in cands):
                     _emit_ext_deny(bp, bp_is_dir)
 
+    allowed_extra = []
+    for variants, is_dir in extra_entries:
+        if any(c.is_relative_to(bp) for c in variants for bp in blocked_dirs):
+            continue
+        for p in variants:
+            ext_dir.pop(str(p), None)
+            ext_dir[str(p)] = "allow"
+            if is_dir:
+                pat = f"{p}/**"
+                ext_dir.pop(pat, None)
+                ext_dir[pat] = "allow"
+        allowed_extra.append((variants, is_dir))
+    for variants, is_dir in allowed_extra:
+        if is_dir:
+            for p in variants:
+                _emit_ext_deny(p / ".git", True)
+        for _, bp_is_dir, bp_cands in blocked_entries:
+            for bp in bp_cands:
+                if any(bp.is_relative_to(c) for c in variants):
+                    _emit_ext_deny(bp, bp_is_dir)
+
     perm = {"bash": {"git push*": "deny", "git commit*": "deny", "git tag*": "deny", "git config*": "deny",
                      "git worktree*": "deny", "git -c*": "deny", "git --config-env*": "deny", "gh *": "deny"},
             "edit": edit,
@@ -1421,7 +1576,7 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
     return {"permission": perm}
 
 
-def executor_agy_settings(out_dir, unlock=()):
+def executor_agy_settings(out_dir, unlock=(), extra_read_paths=()):
     """Сессионный профиль исполнителя agy 1.6.1 (`Deny > Ask > Allow`, без `--dangerously-skip-permissions`
     и без устаревшего `unsandboxed(*)`):
     - при `AGY_SANDBOX=True`: `agentMode: ""`, `enableTerminalSandbox: True`, `toolPermission: "proceed-in-sandbox"`,
@@ -1430,17 +1585,28 @@ def executor_agy_settings(out_dir, unlock=()):
       с `command(*)` в `allow` (явно перекрывает глобальный `enableTerminalSandbox: true`);
     плюс запись в `ROOT` (`write_file(ROOT)` — иначе в headless-режиме при `agentMode: ""` agy отклоняет
     `edit_file`/`write_file` как требующие подтверждения; запреты `locked_write_paths` в `deny` имеют приоритет
-    по `Deny > Ask > Allow`), чтение out_dir и глобальных skills, точечные запреты
-    git commit/push/tag/config/-c/--config-env и gh, сеть, строгий MCP-deny и запрет записи в locked_write_paths."""
-    allow = [
+    по `Deny > Ask > Allow`), чтение out_dir, глобальных skills и extra_read_paths (строго read-only),
+    точечные запреты git commit/push/tag/config/-c/--config-env и gh, сеть, строгий MCP-deny и запрет записи
+    в locked_write_paths."""
+    extra_allow = []
+    extra_deny = []
+    for variants, is_dir in _extra_read_entries(extra_read_paths):
+        for p in variants:
+            extra_allow.append(f"read_file({p})")
+            extra_deny.append(f"write_file({p})")
+            if is_dir:
+                extra_deny.append(f"read_file({p / '.git'})")
+                extra_deny.append(f"write_file({p / '.git'})")
+    allow = list(dict.fromkeys([
         *([] if AGY_SANDBOX else ["command(*)"]),
         f"write_file({ROOT})",
         f"read_file({out_dir})",
         *(f"read_file({d})" for d in global_skill_dirs()),
+        *extra_allow,
         *(f"mcp({s}/*)" for s in sorted(EXECUTOR_MCP_ALLOW)),
-    ]
+    ]))
     mcp_deny = agy_mcp_deny(EXECUTOR_MCP_ALLOW) if EXECUTOR_MCP_ALLOW else ["mcp(*)"]
-    deny = [
+    deny = list(dict.fromkeys([
         "command(git commit)",
         "command(git push)",
         "command(git tag)",
@@ -1455,7 +1621,8 @@ def executor_agy_settings(out_dir, unlock=()):
         "download_url(*)",
         *mcp_deny,
         *(f"write_file({p})" for p, _ in locked_write_paths(unlock)),
-    ]
+        *extra_deny,
+    ]))
     return {
         "agentMode": "",
         "enableTerminalSandbox": bool(AGY_SANDBOX),
@@ -1491,15 +1658,28 @@ def claude_tool_patterns(abs_path, is_dir_like):
     return _fmt(str(rel))
 
 
-def executor_claude_tools(out_dir, unlock=()):
+def executor_claude_tools(out_dir, unlock=(), extra_read_paths=()):
     """Полные списки --allowedTools и --disallowedTools для исполнителя claude."""
-    allowed = [
+    extra_allowed = []
+    extra_disallowed = []
+    for variants, is_dir in _extra_read_entries(extra_read_paths):
+        for p in variants:
+            pat = "//" + str(p).lstrip("/")
+            extra_allowed.append(f"Read({pat}/**)" if is_dir else f"Read({pat})")
+            extra_disallowed.extend(claude_tool_patterns(p, is_dir))
+            if is_dir:
+                git_pat = "//" + str(p / ".git").lstrip("/")
+                extra_disallowed.append(f"Read({git_pat})")
+                extra_disallowed.append(f"Read({git_pat}/**)")
+                extra_disallowed.extend(claude_tool_patterns(p / ".git", True))
+    allowed = list(dict.fromkeys([
         "Read", "Edit", "Write", "Bash", "Glob", "Grep", "Skill",
         f"Read(//{str(out_dir).lstrip('/')}/**)",
         *(f"Read(//{str(d).lstrip('/')}/**)" for d in global_skill_dirs()),
+        *extra_allowed,
         *(f"mcp__{s}__*" for s in sorted(EXECUTOR_MCP_ALLOW)),
-    ]
-    disallowed = [
+    ]))
+    disallowed = list(dict.fromkeys([
         "Bash(git commit:*)",
         "Bash(git push:*)",
         "Bash(git tag:*)",
@@ -1512,14 +1692,15 @@ def executor_claude_tools(out_dir, unlock=()):
         "WebSearch",
         "NotebookEdit",
         *[pat for p, is_dir in locked_write_paths(unlock) for pat in claude_tool_patterns(p, is_dir)],
+        *extra_disallowed,
         *EXECUTOR_DENY,
-    ]
+    ]))
     return allowed, disallowed
 
 
-def executor_claude_args(out_dir, unlock=(), model="", session=None, mcp_config_path=None):
+def executor_claude_args(out_dir, unlock=(), model="", session=None, mcp_config_path=None, extra_read_paths=()):
     """Аргументы запуска `claude -p` для хода исполнителя: строгий MCP, песочница, бюджет и правила инструментов."""
-    allowed, disallowed = executor_claude_tools(out_dir, unlock=unlock)
+    allowed, disallowed = executor_claude_tools(out_dir, unlock=unlock, extra_read_paths=extra_read_paths)
     args = [
         "claude", "-p", "--input-format", "text", "--output-format", "stream-json",
         "--verbose", "--permission-mode", "dontAsk", "--setting-sources", "user",
@@ -1600,7 +1781,7 @@ def apply_config(cfg, discover_mcp=True):
     global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, WORKTREE_SETUP_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global REUSE_GREEN_CHECKS, SERIALIZE_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
-    global FORBIDDEN, FORBIDDEN_IGNORE, PROTECTED, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
+    global FORBIDDEN, FORBIDDEN_IGNORE, PROTECTED, EXTRA_READ_PATHS, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
     global REVIEW_MODELS, GATE_REVIEW_MODELS, REVIEW_TIMEOUT, EPIC_TRANSPORT
     global AGY_SANDBOX, CLAUDE_SANDBOX, IMPL_BUDGET_USD, EXECUTOR_MCP_ALLOW
     global DIFF_COLLAPSE, DIFF_COLLAPSE_MIN_BYTES
@@ -1622,6 +1803,7 @@ def apply_config(cfg, discover_mcp=True):
     FORBIDDEN = cfg["forbidden"] + cfg["forbidden_extra"]
     FORBIDDEN_IGNORE = list(cfg["forbidden_ignore"])
     PROTECTED = cfg["protected"] + cfg["protected_extra"]
+    EXTRA_READ_PATHS = list(cfg["extra_read_paths"])
     EXECUTOR_MCP_ALLOW = set(cfg["executor_mcp_allow"])
     EXECUTOR_DENY = list(cfg["executor_deny"])
     REVIEW_TRANSPORT = cfg["review_transport"]
@@ -1721,7 +1903,7 @@ def load_config():
             cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
         except ValueError:
             usage(f"LLM_LOOP_{key.upper()}={env!r}: ожидается {type(default).__name__}")
-    for list_key in ("review_models", "gate_review_models"):
+    for list_key in ("review_models", "gate_review_models", "extra_read_paths"):
         env_name = "LLM_LOOP_" + list_key.upper()
         if env_name not in os.environ:
             continue
@@ -1791,7 +1973,7 @@ _CONFIG_GLOBALS = (
     "CHECK_TIMEOUT", "CHECK_FIX_TURNS", "REUSE_GREEN_CHECKS", "SERIALIZE_CHECKS",
     "CHECK_TIMEOUT_RETRIES", "SHARED_SERVICE", "IMPL_RULES",
     "EPIC_COMPACT_WINDOW", "EPIC_MODEL", "EPIC_ENDPOINT", "EPIC_TRANSPORT",
-    "FORBIDDEN", "FORBIDDEN_IGNORE", "PROTECTED",
+    "FORBIDDEN", "FORBIDDEN_IGNORE", "PROTECTED", "EXTRA_READ_PATHS",
     "EXECUTOR_MCP_ALLOW", "EXECUTOR_MCP", "EXECUTOR_DENY", "EXECUTOR_CONFIG",
     "REVIEW_TRANSPORT", "REVIEW_MODELS", "GATE_REVIEW_MODELS",
     "DIFF_COLLAPSE", "DIFF_COLLAPSE_MIN_BYTES", "REVIEWER_CONFIG",
@@ -2322,7 +2504,7 @@ def merge_reviews(a, b, mode="review"):
     return f"{a_marked}\n\n{b_renum}\n\n{coverage}\nNONBLOCKING: {','.join(nb) or 'none'}\nVERDICT: {verdict}"
 
 
-def limits_text(args):
+def limits_text(args, extra_read_paths=()):
     """Что исполнителю нельзя менять — словами в промпте: иначе он узнаёт об этом только из SAFETY после хода
     (на tasklerq так остановились Makefile, .github/workflows и .env.example)."""
     # Вычитаем только точное совпадение: --unlock crates/a/Cargo.toml снимает один файл, а не весь Cargo.toml.
@@ -2334,7 +2516,9 @@ def limits_text(args):
              "(например, не собирается), сделай её минимальной и назови в отчёте." if args.scope else "",
              "- Не трогай защищённое: " + ", ".join(p for p in PROTECTED if not Path(p).expanduser().is_absolute())
              + f" (отслеживаемые шаблоны {', '.join('*' + s for s in TEMPLATE_SUFFIXES)}, например .env.example, "
-               "править можно)."]
+               "править можно).",
+             f"- Внешние пути только для чтения (read-only): {', '.join(str(p) for p in extra_read_paths)} "
+             "(запись в них и чтение их `.git` запрещены)." if extra_read_paths else ""]
     return "".join(line + "\n" for line in lines if line)
 
 
@@ -3377,13 +3561,13 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
     return sid, list(texts.values())[-1]
 
 
-def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
+def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read_paths=()):
     """Потоковый ход исполнителя через `agy --input-format stream-json --output-format stream-json`.
     Возвращает (conversation_id, текст ответа). Сырой поток — в <tag>.jsonl."""
     cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
     if AGY_SANDBOX:
         cmd.append("--sandbox")
-    cmd += ["--settings", json.dumps(executor_agy_settings(out_dir, unlock))]
+    cmd += ["--settings", json.dumps(executor_agy_settings(out_dir, unlock, extra_read_paths=extra_read_paths))]
     if model:
         cmd += ["--model", model]
     if session:
@@ -3527,7 +3711,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=()):
     return sid, text
 
 
-def exec_claude(prompt, out_dir, tag, model="", session=None, unlock=()):
+def exec_claude(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read_paths=()):
     """Потоковый ход исполнителя через `claude -p --output-format stream-json --verbose`.
     Возвращает (session_id, текст ответа). Сырой поток — в <tag>.jsonl."""
     seen, pending_bash, shells = set(), {}, {}
@@ -3600,7 +3784,8 @@ def exec_claude(prompt, out_dir, tag, model="", session=None, unlock=()):
 
     with claude_mcp_config_file() as mcp_cfg_path:
         cmd = executor_claude_args(
-            out_dir, unlock=unlock, model=model, session=session, mcp_config_path=mcp_cfg_path
+            out_dir, unlock=unlock, model=model, session=session, mcp_config_path=mcp_cfg_path,
+            extra_read_paths=extra_read_paths,
         )
         rc, stderr_text, is_timed_out = _stream_ndjson_turn(
             cmd, prompt, out_dir, tag, "claude", kind, turn_timeout, shells, on_event
@@ -3647,7 +3832,7 @@ def exec_claude(prompt, out_dir, tag, model="", session=None, unlock=()):
     return sid, text
 
 
-def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None):
+def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None, extra_read_paths=()):
     """Ход исполнителя под охраной: --auto одобряет всё, что явно не запрещено, поэтому «без commit» и
     «не трогать защищённое» держим проверкой после хода, а не доверием к промпту."""
     head, before = git("rev-parse", "HEAD").strip(), protected_state(skip=out_dir)
@@ -3658,16 +3843,19 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None):
     if impl_label not in RUN["impl_models"]:
         RUN["impl_models"].append(impl_label)  # какая модель реально работала: в конфиге её меняют между эпиками
 
+    extra_kw = {"extra_read_paths": extra_read_paths} if extra_read_paths else {}
+
     def invoke(p, t, s, ttl=None):
         if transport == "opencode":
             global EXECUTOR_CONFIG
             EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN,
-                                              resolved_unlock, FORBIDDEN_IGNORE, out_dir=out_dir)
+                                              resolved_unlock, FORBIDDEN_IGNORE, out_dir=out_dir,
+                                              extra_read_paths=extra_read_paths)
             return opencode(p, out_dir, t, resolved_model, session=s, title=ttl)
         if transport == "agy":
-            return exec_agy(p, out_dir, t, resolved_model, session=s, unlock=resolved_unlock)
+            return exec_agy(p, out_dir, t, resolved_model, session=s, unlock=resolved_unlock, **extra_kw)
         if transport == "claude":
-            return exec_claude(p, out_dir, t, resolved_model, session=s, unlock=resolved_unlock)
+            return exec_claude(p, out_dir, t, resolved_model, session=s, unlock=resolved_unlock, **extra_kw)
         raise Stop(EXIT_INFRA, f"неподдерживаемый транспорт исполнителя: {transport!r}")
 
     def attempt(prompt, tag, session, title=None):
@@ -4795,9 +4983,9 @@ def continue_reports_head(prev_dir, base):
     return ("\n\n".join(parts) + "\n\n") if parts else ""
 
 
-def build_handoff_head(task, args, base, out_dir, upto_round):
+def build_handoff_head(task, args, base, out_dir, upto_round, extra_read_paths=()):
     """Полный контекст задачи, ограничений, diff и отчётов для бессессионного входа в respond/fix-ход."""
-    limits = limits_text(args)
+    limits = limits_text(args, extra_read_paths=extra_read_paths)
     rules = "".join(f"- {r}\n" for r in IMPL_RULES)
     stat = _diff_stat(base) or "(изменений нет)"
     reports = _collect_reports(out_dir, upto_round=upto_round)
@@ -4819,7 +5007,7 @@ def build_handoff_head(task, args, base, out_dir, upto_round):
     return "\n\n".join(parts) + "\n\n"
 
 
-def green_checks(args, base, out_dir, tag, session_state, model, can_fix=True, handoff_ctx=""):
+def green_checks(args, base, out_dir, tag, session_state, model, can_fix=True, handoff_ctx="", extra_read_paths=()):
     """Проверки и, пока они красные, ходы исполнителя с их логом (в живой или новой сессии) — без вызова ревьюера.
     Идут до ревью (can_fix=not args.skip_impl and not args.review_only) и после ответа на ревью (can_fix=True).
     Возвращает (rc, хвост лога, (session_transport, session_id), отчёты исполнителя об исправлениях)."""
@@ -4853,7 +5041,8 @@ def green_checks(args, base, out_dir, tag, session_state, model, can_fix=True, h
         name = f"{tag}-fix{n}"
         before_fix = snapshot_tree()
         new_sid, text = turn(prompt, out_dir, name, model, session=active_session,
-                             title="llm-loop: проверки", unlock=args.unlock)
+                             title="llm-loop: проверки", unlock=args.unlock,
+                             **({"extra_read_paths": extra_read_paths} if extra_read_paths else {}))
         session_transport, session_id = target_transport, new_sid
         notes.append(write(out_dir, f"{name}.md", text))
         check_scope(base, args)
@@ -5997,6 +6186,7 @@ def run(args):
         usage(f"нет файла задачи: {args.file}")
     if args.note and not (args.cont or args.review_only):
         usage("--note — пояснение к --continue или решения по находкам для --review-only")
+    cli_read_paths = list(getattr(args, "read_path", []) or [])
     prev_dir = prev = continue_ctx = None
     if args.cont:
         prev_dir, prev = _load_continue_meta(args)
@@ -6005,6 +6195,8 @@ def run(args):
         # Область и снятые запреты прежнего запуска остаются в силе; новые добавляются к ним.
         args.scope = list(dict.fromkeys(prev["args"].get("scope", []) + args.scope))
         args.unlock = list(dict.fromkeys(prev["args"].get("unlock", []) + args.unlock))
+        cli_read_paths = list(dict.fromkeys(list(prev["args"].get("read_paths", [])) + cli_read_paths))
+        args.read_path = cli_read_paths
         try:
             task = _read_text_nofollow(prev_dir / "task.md")
         except OSError as e:
@@ -6021,9 +6213,13 @@ def run(args):
         task = (f"Финальный гейт: ревью ветки относительно {args.base}" if args.review_only
                 else "(реализация уже сделана, нужно только ревью текущего diff)")
 
+    # Fail-fast до создания/входа в --worktree (предупреждения по отсутствующим путям конфига — один раз внутри).
+    resolve_extra_read_paths(EXTRA_READ_PATHS, cli_read_paths, warn=False)
+
     with _enter_run_worktree(args, continue_ctx=continue_ctx) as (locks, early_code):
         if early_code is not None:
             return early_code
+        extra_read_paths = resolve_extra_read_paths(EXTRA_READ_PATHS, cli_read_paths)
         old = {}
         try:
             stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
@@ -6049,11 +6245,13 @@ def run(args):
             _write_run_locks(locks, out_dir)
             RUN.clear()
             RUN.update(fresh_run(), review_only=bool(args.review_only),
-                       args={"scope": args.scope, "unlock": args.unlock, "base": args.base, "rounds": args.rounds})
+                       args={"scope": args.scope, "unlock": args.unlock, "base": args.base,
+                             "rounds": args.rounds, "read_paths": list(cli_read_paths)})
             old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
             try:
                 write(out_dir, "task.md", task)
-                return pipeline(args, task, out_dir, prev_dir, prev)
+                return pipeline(args, task, out_dir, prev_dir, prev,
+                                **({"extra_read_paths": extra_read_paths} if extra_read_paths else {}))
             except Stop as e:
                 return finish(out_dir, task, e.code, e.reason)
             except Interrupted as e:
@@ -6615,7 +6813,7 @@ def can_skip_impl_on_continue(prev_dir, prev, args, cur_tree):
     return False
 
 
-def pipeline(args, task, out_dir, prev_dir=None, prev=None):
+def pipeline(args, task, out_dir, prev_dir=None, prev=None, extra_read_paths=()):
     """prev_dir/prev — прежний запуск: продолжаемый (--continue) или прошлый гейт (--after)."""
     cont = prev if args.cont else None
     RUN["head"] = git("rev-parse", "HEAD").strip()  # здесь, а не в run(): сбой git должен дать INFRA с result.json
@@ -6642,9 +6840,10 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     session_state, report = (None, None), "(исполнитель отчёта не давал)"
     skills = dict(review_skill=REVIEW_SKILL, respond_skill=RESPOND_SKILL)
 
+    extra_kw = {"extra_read_paths": extra_read_paths} if extra_read_paths else {}
     global EXECUTOR_CONFIG
     EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN, args.unlock,
-                                      FORBIDDEN_IGNORE, out_dir=out_dir)
+                                      FORBIDDEN_IGNORE, out_dir=out_dir, extra_read_paths=extra_read_paths)
 
     def fixed(notes):  # ревьюеру и валидатору — что исполнитель менял уже после своего отчёта
         return "".join(f"\n\nИсправление красных проверок, ход {i}:\n{n}" for i, n in enumerate(notes, 1))
@@ -6694,9 +6893,12 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
             log(f"реализация в {target_transport} ({IMPL_MODEL})")
             rules = "".join(f"- {r}\n" for r in IMPL_RULES)
             new_sid, report = turn(
-                IMPL_PROMPT.format(task=prompt_task, rules=rules, limits=limits_text(args), check_cmd=CHECK_CMD),
+                IMPL_PROMPT.format(task=prompt_task, rules=rules,
+                                   limits=limits_text(args, extra_read_paths=extra_read_paths),
+                                   check_cmd=CHECK_CMD),
                 out_dir, "impl", IMPL_MODEL, session=restored,
                 title="llm-loop: " + task.strip().splitlines()[0][:60], unlock=args.unlock,
+                **extra_kw,
             )
             session_state = (target_transport, new_sid)
             write(out_dir, "impl.md", report)
@@ -6732,10 +6934,13 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
     if reused:
         (rc, tail), notes = reuse_checks(out_dir, *reused), []
     else:
-        handoff0 = (lambda: build_handoff_head(task, args, base, out_dir, upto_round=0)) if can_fix else ""
+        handoff0 = (
+            (lambda: build_handoff_head(task, args, base, out_dir, upto_round=0, **extra_kw))
+            if can_fix else ""
+        )
         rc, tail, session_state, notes = green_checks(
             args, base, out_dir, "checks-0", session_state, IMPL_MODEL,
-            can_fix=can_fix, handoff_ctx=handoff0,
+            can_fix=can_fix, handoff_ctx=handoff0, **extra_kw,
         )
     report += fixed(notes)
     if rc != 0 and can_fix:
@@ -6812,16 +7017,16 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         write_state(out_dir)
         prompt = RESPOND_PROMPT.format(review=review, **skills)
         if active_sid is None:
-            prompt = build_handoff_head(task, args, base, out_dir, upto_round=rnd - 1) + prompt
+            prompt = build_handoff_head(task, args, base, out_dir, upto_round=rnd - 1, **extra_kw) + prompt
         new_sid, report = turn(prompt, out_dir, f"respond-{rnd}", model, session=active_sid,
-                               title="llm-loop: ревью", unlock=args.unlock)
+                               title="llm-loop: ревью", unlock=args.unlock, **extra_kw)
         session_state = (target_transport, new_sid)
         if not parse_responses(report) and re.search(r"\bF\d+\b", review):
             # Без списка FINDING валидатор и оркестратор не видят, что исправлено, а что отклонено
             # (на tasklerq ход кончался фразой «дождусь make load…»): один ход за списком.
             log(f"  {target_transport}: в ответе нет списка FINDING, прошу итог")
             new_sid, listing = turn(FINDINGS_NUDGE, out_dir, f"respond-{rnd}-fmt", model,
-                                    session=new_sid, unlock=args.unlock)
+                                    session=new_sid, unlock=args.unlock, **extra_kw)
             session_state = (target_transport, new_sid)
             report = f"{report}\n\n{listing}"  # разбор находок — в первом ответе, список — во втором
         write(out_dir, f"respond-{rnd}.md", report)
@@ -6855,10 +7060,10 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None):
         if cur_tree == prev_tree and rc == 0 and RUN["checks_tree"] == cur_tree and REUSE_GREEN_CHECKS:
             notes = []
         else:
-            handoff_fix = lambda r=rnd: build_handoff_head(task, args, base, out_dir, upto_round=r)
+            handoff_fix = lambda r=rnd: build_handoff_head(task, args, base, out_dir, upto_round=r, **extra_kw)
             rc, tail, session_state, notes = green_checks(
                 args, base, out_dir, f"checks-{rnd}", session_state, model,
-                can_fix=True, handoff_ctx=handoff_fix,
+                can_fix=True, handoff_ctx=handoff_fix, **extra_kw,
             )
         report += fixed(notes)
         if rc != 0:
@@ -8374,6 +8579,8 @@ def main():
                    help="разрешённые пути (повторяемый); без него — любые, кроме запрещённых")
     r.add_argument("--unlock", action="append", default=[], metavar="GLOB",
                    help="снять запрет с пути из списка forbidden (Cargo.toml, migrations/* ...)")
+    r.add_argument("--read-path", action="append", default=[], metavar="PATH",
+                   help="внешний путь только для чтения (повторяемый; относительный — от корня репозитория)")
     r.add_argument("--allow-dirty", action="store_true",
                    help="стартовать при грязном дереве (обязателен --base, обычно HEAD)")
     r.add_argument("--continue", dest="cont", metavar="RUN|NAME",

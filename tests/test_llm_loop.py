@@ -11206,3 +11206,355 @@ def test_commit_managed_worktree_edge_cases_and_continue_mismatch(dl, repo, tmp_
     with pytest.raises(SystemExit) as e8:
         dl._resolve_continue_worktree(run_open, bad_mismatch)
     assert e8.value.code == dl.EXIT_USAGE
+
+
+def test_extra_read_paths_config_and_env(dl, repo, monkeypatch):
+    assert dl.DEFAULTS["extra_read_paths"] == []
+    assert "EXTRA_READ_PATHS" in dl._CONFIG_GLOBALS
+
+    # TOML-слой + отсутствие падения load_config() на несуществующем пути
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\nextra_read_paths = ["../nonexistent-plans", "~/docs"]\n'
+    )
+    cfg = dl.load_config()
+    assert cfg["extra_read_paths"] == ["../nonexistent-plans", "~/docs"]
+    dl.apply_config(cfg, discover_mcp=False)
+    assert dl.EXTRA_READ_PATHS == ["../nonexistent-plans", "~/docs"]
+
+    # Env: JSON-массив
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", '["../a", "/tmp/b"]')
+    assert dl.load_config()["extra_read_paths"] == ["../a", "/tmp/b"]
+
+    # Env: список через запятую
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", " ../c , /tmp/d ")
+    assert dl.load_config()["extra_read_paths"] == ["../c", "/tmp/d"]
+
+    # Env: пустая строка сбрасывает в []
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", "")
+    assert dl.load_config()["extra_read_paths"] == []
+
+    # Env: битый JSON -> 64
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", "[broken")
+    with pytest.raises(SystemExit) as e_bad:
+        dl.load_config()
+    assert e_bad.value.code == dl.EXIT_USAGE
+
+    # Env: не-строки в JSON-массиве -> 64
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", "[123]")
+    with pytest.raises(SystemExit) as e_type:
+        dl.load_config()
+    assert e_type.value.code == dl.EXIT_USAGE
+
+
+def test_resolve_extra_read_paths_normalization_and_missing(dl, repo, tmp_path_factory, monkeypatch, capsys):
+    ext_base = tmp_path_factory.mktemp("ext-read-norm")
+    plans = repo.parent / f"{repo.name}-plans"
+    plans.mkdir()
+    (plans / "p.md").write_text("plan\n")
+    (plans / ".git").mkdir()
+
+    # Путь внутри HOME разрешён (не сам HOME)
+    home_plans = Path.home() / "work_home" / "plant-plans"
+    home_plans.mkdir(parents=True)
+
+    # Симлинк на валидный внешний каталог: лексическая нормализация не разыменовывает симлинк
+    real_dir = ext_base / "real-dir"
+    real_dir.mkdir()
+    link_dir = ext_base / "link-dir"
+    link_dir.symlink_to(real_dir)
+
+    # Относительный путь с .. разрешается от MAIN_ROOT даже из linked worktree
+    wt = ext_base / "wt-rel"
+    dl.git("worktree", "add", "-b", "br-rel", str(wt))
+    monkeypatch.setattr(dl, "ROOT", wt)
+
+    got = dl.resolve_extra_read_paths(
+        cfg_paths=[f"../{plans.name}", "~/work_home/plant-plans", "../missing-from-cfg"],
+        cli_paths=[str(link_dir / ".." / "link-dir"), str(plans)],
+    )
+    err = capsys.readouterr().err
+    assert "missing-from-cfg" in err
+    assert isinstance(got, tuple)
+    assert plans in got
+    assert home_plans in got
+    assert link_dir in got
+    assert len(got) == 3  # дедупликация str(plans) и ../<plans.name>
+
+    # Несуществующий --read-path -> код 64
+    with pytest.raises(SystemExit) as e_miss:
+        dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=["../definitely-missing"])
+    assert e_miss.value.code == dl.EXIT_USAGE
+
+    # Симлинк, ведущий в защищённый путь (~/.ssh), -> код 64
+    ssh_dir = Path.home() / ".ssh"
+    ssh_dir.mkdir(exist_ok=True)
+    evil_link = ext_base / "evil-ssh-link"
+    evil_link.symlink_to(ssh_dir)
+    with pytest.raises(SystemExit) as e_sym:
+        dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[str(evil_link)])
+    assert e_sym.value.code == dl.EXIT_USAGE
+
+
+def test_resolve_extra_read_paths_boundary_guards(dl, repo, tmp_path_factory, monkeypatch):
+    ext_base = tmp_path_factory.mktemp("ext-read-guards")
+    monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
+
+    abs_prot = ext_base / "secret-dir"
+    abs_prot.mkdir()
+    (abs_prot / "nested.txt").write_text("x")
+    monkeypatch.setattr(dl, "PROTECTED", [*dl.PROTECTED, str(abs_prot)])
+
+    # Внешний каталог со своим .git не блокируется
+    plans = ext_base / "plant-plans"
+    plans.mkdir()
+    (plans / ".git").mkdir()
+    (plans / ".git" / "config").write_text("[core]\n")
+    assert dl.resolve_extra_read_paths(cfg_paths=[str(plans)], cli_paths=[]) == (plans,)
+
+    # Симлинки на / и ~, а также соседний worktree
+    link_root = ext_base / "link-root"
+    link_root.symlink_to("/")
+    link_home = ext_base / "link-home"
+    link_home.symlink_to(Path.home())
+    wt2 = ext_base / "wt-sibling"
+    dl.git("worktree", "add", "-b", "br-sib", str(wt2))
+
+    # Односторонний запрет /, ~, предка ~, симлинков на них, пустых строк, чужого .git, соседнего worktree
+    # и двусторонний запрет пересечения с защищёнными/секретными путями
+    forbidden_cases = [
+        "",
+        "   ",
+        "/",
+        "~",
+        str(Path.home()),
+        str(Path.home().parent),
+        str(link_root),
+        str(link_home),
+        str(plans / ".git"),
+        str(plans / ".git" / "config"),
+        str(wt2),
+        str(Path.home() / ".ssh"),
+        str(Path.home() / ".aws"),
+        str(Path.home() / ".gnupg"),
+        str(Path.home() / ".gemini" / "config" / "hooks.json"),
+        str(repo / ".git"),
+        str(repo / ".git" / "config"),
+        str(dl.git_common_dir()),
+        str(dl.RUNS),
+        str(dl.RUNS / "sub"),
+        str(repo / ".claude"),
+        str(repo / ".env"),
+        str(abs_prot),
+        str(abs_prot / "nested.txt"),
+        str(ext_base),  # родитель abs_prot (двустороннее пересечение)
+    ]
+    for bad in forbidden_cases:
+        with pytest.raises(SystemExit, match=str(dl.EXIT_USAGE)) as exc_cli:
+            dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[bad])
+        assert exc_cli.value.code == dl.EXIT_USAGE, f"cli must reject {bad}"
+        with pytest.raises(SystemExit, match=str(dl.EXIT_USAGE)) as exc_cfg:
+            dl.resolve_extra_read_paths(cfg_paths=[bad], cli_paths=[])
+        assert exc_cfg.value.code == dl.EXIT_USAGE, f"cfg must reject {bad}"
+
+
+def test_extra_read_paths_three_transports_and_protected_state(dl, repo, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("ext-transports")
+    real_plans = ext_base / "real-plans"
+    real_plans.mkdir()
+    (real_plans / ".git").mkdir()
+    (real_plans / "plan.md").write_text("v1\n")
+    link_plans = ext_base / "link-plans"
+    link_plans.symlink_to(real_plans)
+
+    real_api = ext_base / "openapi.yaml"
+    real_api.write_text("openapi: 3.1.0\n")
+    link_api = ext_base / "api-link.yaml"
+    link_api.symlink_to(real_api)
+
+    out_dir = dl.RUNS / "20260301-120000"
+    out_dir.mkdir(parents=True)
+    extra = (link_plans, link_api)
+
+    # 1. agy: без allowNonWorkspaceAccess, read_file в allow, write_file в deny, <dir>/.git read+write в deny
+    agy = dl.executor_agy_settings(out_dir, extra_read_paths=extra)
+    assert "allowNonWorkspaceAccess" not in agy
+    agy_allow = agy["permissions"]["allow"]
+    agy_deny = agy["permissions"]["deny"]
+    for p in (link_plans, real_plans.resolve()):
+        assert f"read_file({p})" in agy_allow
+        assert f"write_file({p})" in agy_deny
+        assert f"read_file({p / '.git'})" in agy_deny
+        assert f"write_file({p / '.git'})" in agy_deny
+    for p in (link_api, real_api.resolve()):
+        assert f"read_file({p})" in agy_allow
+        assert f"write_file({p})" in agy_deny
+        assert f"read_file({p / '.git'})" not in agy_deny
+
+    # 2. claude: Read(//<dir>/**) vs Read(//<file>), Edit/Write deny для p_norm и resolve(), <dir>/.git read+write deny
+    allowed, disallowed = dl.executor_claude_tools(out_dir, extra_read_paths=extra)
+    for p in (link_plans, real_plans.resolve()):
+        pat = "//" + str(p).lstrip("/")
+        assert f"Read({pat}/**)" in allowed
+        assert f"Edit({pat})" in disallowed
+        assert f"Write({pat})" in disallowed
+        assert f"Edit({pat}/**)" in disallowed
+        assert f"Write({pat}/**)" in disallowed
+        assert f"Read({pat}/.git)" in disallowed
+        assert f"Read({pat}/.git/**)" in disallowed
+        assert f"Edit({pat}/.git)" in disallowed
+        assert f"Write({pat}/.git/**)" in disallowed
+    for p in (link_api, real_api.resolve()):
+        pat = "//" + str(p).lstrip("/")
+        assert f"Read({pat})" in allowed
+        assert f"Read({pat}/**)" not in allowed
+        assert f"Edit({pat})" in disallowed
+        assert f"Write({pat})" in disallowed
+
+    # 3. opencode: различие файл/каталог в external_directory, <dir>/.git deny после allow, edit deny ДО .git/**/.llm-loop/**
+    oc = dl.executor_config(dl.PROTECTED, out_dir=out_dir, extra_read_paths=extra)["permission"]
+    edit_keys = list(oc["edit"])
+    assert edit_keys[-2:] == [".git/**", ".llm-loop/**"]
+    ext_dir = oc["external_directory"]
+    ext_keys = list(ext_dir)
+    for p in (link_plans, real_plans.resolve()):
+        assert oc["edit"][str(p)] == "deny"
+        assert oc["edit"][f"{p}/**"] == "deny"
+        assert oc["edit"][str(p / ".git")] == "deny"
+        assert oc["edit"][f"{p / '.git'}/**"] == "deny"
+        assert ext_dir[str(p)] == "allow"
+        assert ext_dir[f"{p}/**"] == "allow"
+        assert ext_dir[str(p / ".git")] == "deny"
+        assert ext_dir[f"{p / '.git'}/**"] == "deny"
+        assert ext_keys.index(f"{p / '.git'}/**") > ext_keys.index(f"{p}/**")
+    for p in (link_api, real_api.resolve()):
+        assert oc["edit"][str(p)] == "deny"
+        assert f"{p}/**" not in oc["edit"]
+        assert ext_dir[str(p)] == "allow"
+        assert f"{p}/**" not in ext_dir
+
+    # 4. Перекрывающиеся extra_read_paths (child перед parent), соседний worktree, путь внутри ROOT и исчезнувший путь
+    parent_ext = ext_base / "parent-ext"
+    child_repo = parent_ext / "child-repo"
+    (child_repo / ".git").mkdir(parents=True)
+    wt_sib = ext_base / "wt-sib-ext"
+    dl.git("worktree", "add", "-b", "br-sib-ext", str(wt_sib))
+    docs_in_root = repo / "docs"
+    docs_in_root.mkdir()
+    vanished = ext_base / "vanished-dir"
+    oc_edge = dl.executor_config(
+        dl.PROTECTED,
+        out_dir=out_dir,
+        extra_read_paths=(child_repo, parent_ext, wt_sib, docs_in_root, vanished),
+    )["permission"]
+    assert list(oc_edge["edit"])[-2:] == [".git/**", ".llm-loop/**"]
+    edge_ext = oc_edge["external_directory"]
+    edge_ext_keys = list(edge_ext)
+    # child_repo/.git остаётся deny ПОСЛЕ parent_ext/** allow (F1)
+    assert edge_ext[f"{parent_ext}/**"] == "allow"
+    assert edge_ext[str(child_repo / ".git")] == "deny"
+    assert edge_ext[f"{child_repo / '.git'}/**"] == "deny"
+    assert edge_ext_keys.index(f"{child_repo / '.git'}/**") > edge_ext_keys.index(f"{parent_ext}/**")
+    # соседний worktree не переоткрывается через extra_read_paths (F2)
+    assert edge_ext[f"{wt_sib.resolve()}/**"] == "deny"
+    # путь внутри ROOT получает относительный edit-deny (F3)
+    assert oc_edge["edit"]["docs"] == "deny"
+    assert oc_edge["edit"]["docs/**"] == "deny"
+    # исчезнувший путь консервативно трактуется как каталог (F4)
+    assert oc_edge["edit"][f"{vanished}/**"] == "deny"
+    assert edge_ext[f"{vanished / '.git'}/**"] == "deny"
+
+    # 5. extra_read_paths НЕ попадают в protected_state()
+    before = dl.protected_state(skip=out_dir)
+    (real_plans / "plan.md").write_text("v2 edited by human\n")
+    after = dl.protected_state(skip=out_dir)
+    assert before == after
+
+
+def test_extra_read_paths_limits_text_continue_and_worktree(dl, repo, tmp_path_factory, monkeypatch):
+    plans = repo.parent / f"{repo.name}-ext-plans"
+    plans.mkdir()
+    (plans / "p.md").write_text("plan\n")
+    api_file = repo.parent / f"{repo.name}-api.yaml"
+    api_file.write_text("openapi: 3.1.0\n")
+
+    # limits_text: обратная совместимость без 2-го аргумента и вывод при непустом extra_read_paths
+    base_limits = dl.limits_text(ns())
+    assert "read-only" not in base_limits
+    ext_limits = dl.limits_text(ns(), extra_read_paths=(plans,))
+    assert str(plans) in ext_limits
+    assert "read-only" in ext_limits
+    assert ".git" in ext_limits
+
+    # Fail-fast до создания --worktree при отсутствующем --read-path -> код 64, слот не создан
+    with pytest.raises(SystemExit) as e_wt:
+        dl.run(ns(worktree="pkt-bad-rp", task="t", read_path=["../no-such-path"]))
+    assert e_wt.value.code == dl.EXIT_USAGE
+    assert not (dl.worktrees_root() / "pkt-bad-rp").exists()
+
+    # Наследование относительных extra_read_paths и --read-path в --worktree + проброс в limits и настройки
+    monkeypatch.setattr(dl, "EXTRA_READ_PATHS", [f"../{plans.name}"])
+    seen_prompts = []
+    seen_configs = []
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        seen_prompts.append(prompt)
+        seen_configs.append(dl.EXECUTOR_CONFIG)
+        (dl.ROOT / "a.txt").write_text("wt-changed\n")
+        return "ses_wt", "готово"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+    rc = dl.run(ns(worktree="pkt-rp", task="сделай", read_path=[f"../{api_file.name}"]))
+    assert rc == dl.EXIT_PASS
+    assert seen_prompts and str(plans) in seen_prompts[0] and str(api_file) in seen_prompts[0]
+    ext_dir = seen_configs[0]["permission"]["external_directory"]
+    assert ext_dir[f"{plans}/**"] == "allow"
+    assert ext_dir[str(api_file)] == "allow"
+
+    # Сохранение read_paths в state.json и result.json и объединение при --continue
+    monkeypatch.setattr(dl, "EXTRA_READ_PATHS", [])
+    seen_state_read_paths = []
+
+    def exec_check_state(tag):
+        run_dirs = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")
+        st = json.loads((run_dirs[-1] / "state.json").read_text())
+        seen_state_read_paths.append(st["args"]["read_paths"])
+        (dl.ROOT / "a.txt").write_text(f"cont-{tag}\n")
+
+    stub(dl, monkeypatch, exec_check_state, lambda tag: CHANGES)
+    rc1 = dl.run(ns(task="шаг 1", rounds=0, read_path=[str(plans)]))
+    assert rc1 == dl.EXIT_OPEN
+    assert seen_state_read_paths == [[str(plans)]]
+    res1 = result_of(dl)
+    assert res1["args"]["read_paths"] == [str(plans)]
+    run1_name = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1].name
+
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"cont2-{tag}\n"), lambda tag: APPROVE)
+    rc2 = dl.run(ns(cont=run1_name, task=None, read_path=[str(api_file), str(plans)]))
+    assert rc2 == dl.EXIT_PASS
+    res2 = result_of(dl)
+    assert res2["args"]["read_paths"] == [str(plans), str(api_file)]
+
+    # Проброс extra_read_paths из turn() в exec_agy и exec_claude
+    out_dir = dl.RUNS / "turn-wire"
+    out_dir.mkdir(parents=True)
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    got_agy, got_claude = [], []
+    monkeypatch.setattr(dl, "exec_agy", lambda *a, **kw: (got_agy.append(kw.get("extra_read_paths")), ("s1", "ok"))[1])
+    monkeypatch.setattr(dl, "exec_claude", lambda *a, **kw: (got_claude.append(kw.get("extra_read_paths")), ("s2", "ok"))[1])
+    dl.turn("p", out_dir, "impl", "agy:model", extra_read_paths=(plans,))
+    dl.turn("p", out_dir, "impl", "claude:sonnet", extra_read_paths=(api_file,))
+    assert got_agy == [(plans,)]
+    assert got_claude == [(api_file,)]
+
+    # CLI-парсер run принимает повторяемый --read-path
+    captured = {}
+    monkeypatch.setattr(dl, "run", lambda a: (captured.setdefault("args", a), 0)[1])
+    monkeypatch.setattr(dl.sys, "argv", ["llm-loop", "run", "--read-path", str(plans), "--read-path", str(api_file), "задача"])
+    with pytest.raises(SystemExit) as e_cli:
+        dl.main()
+    assert e_cli.value.code == 0
+    assert captured["args"].read_path == [str(plans), str(api_file)]
+
+
