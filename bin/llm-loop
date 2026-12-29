@@ -2615,10 +2615,16 @@ def check_scope(base, args):
     он же и решает, нужны ли они (на tasklerq SAFETY за три строки в литералах, без которых пункт не собирался,
     стоил ночи ожидания человека). Такие файлы видит ревьюер, а запуск с ними не бывает PASS — только OPEN."""
     bad, outside = [], []
+    scope_patterns = list(args.scope) + [
+        re.sub(r"([\[\]])", r"[\1]", p) for p in args.scope if "[" in p or "]" in p
+    ]
     for f in changed_files(base, snapshot_tree()):
         if is_forbidden_path(f, FORBIDDEN, args.unlock, FORBIDDEN_IGNORE):
             bad.append(f"{f} (запрещено без --unlock)")
-        elif args.scope and not matches(f, args.scope):
+        elif args.scope and not (
+            matches(f, scope_patterns)
+            or (args.unlock and matches(f, args.unlock, anywhere=False))
+        ):
             outside.append(f)
     if bad:
         raise Stop(EXIT_SAFETY, "правки вне разрешённой области: " + "; ".join(bad))
@@ -6516,7 +6522,8 @@ def run(args):
         args.skip_impl, args.rounds = True, 0
         if not args.base and args.after and not args.cont:
             _, after_prev = read_result(args.after)
-            saved_base = (after_prev.get("args") or {}).get("base")
+            after_args = after_prev.get("args")
+            saved_base = after_args.get("base") if isinstance(after_args, dict) else None
             if isinstance(saved_base, str) and saved_base.strip():
                 args.base = saved_base.strip()
         if not args.base:
@@ -8482,11 +8489,17 @@ def _check_show_target_symlinks(raw_run):
     raw_p = Path(raw_run)
     if raw_p.is_symlink():
         die(EXIT_SAFETY, f"SAFETY: каталог запуска {raw_p} является симлинком")
+    if raw_p.parts[:-1] == (".llm-loop",) and raw_p.parent.is_symlink():
+        die(EXIT_SAFETY, f"SAFETY: каталог {raw_p.parent} является симлинком")
     if raw_p.parts[:-1] == () and raw_p.name not in ("", ".", "..", "wt"):
         name = raw_p.name
+        if RUNS.is_symlink():
+            die(EXIT_SAFETY, f"SAFETY: каталог запусков {RUNS} является симлинком")
         if (RUNS / name).is_symlink():
             die(EXIT_SAFETY, f"SAFETY: каталог запуска {RUNS / name} является симлинком")
         wt_root = RUNS / "wt"
+        if wt_root.is_symlink():
+            die(EXIT_SAFETY, f"SAFETY: каталог слотов {wt_root} является симлинком")
         if (wt_root / name).is_symlink():
             die(EXIT_SAFETY, f"SAFETY: каталог слота {wt_root / name} является симлинком")
         if wt_root.is_dir() and not wt_root.is_symlink():
@@ -8516,6 +8529,10 @@ def _read_show_json(path):
         usage(f"{path.parent}: повреждён {path.name}")
     if not isinstance(data, dict) or data.get("run_dir") != str(path.parent):
         usage(f"{path.parent}: {path.name} не принадлежит этому каталогу запуска")
+    for fld in ("worktree", "worktree_name"):
+        val = data.get(fld)
+        if val is not None and not isinstance(val, str):
+            usage(f"{path.parent}: {path.name} повреждён ({fld} не строка и не null)")
     return data
 
 
@@ -8527,6 +8544,9 @@ def show(args):
         out_dir = resolve_run_dir(target, allow_state=True)
     else:
         out_dir = latest_run(allow_state=True)
+        if out_dir.is_symlink():
+            die(EXIT_SAFETY, f"SAFETY: каталог запуска {out_dir} является симлинком")
+        out_dir = out_dir.resolve()
     if out_dir.is_symlink():
         die(EXIT_SAFETY, f"SAFETY: каталог запуска {out_dir} является симлинком")
 
@@ -8564,8 +8584,8 @@ def show(args):
 
     checks_art = None
     cl = res.get("checks_log")
-    if isinstance(cl, str) and cl:
-        cand = (out_dir / cl) if _is_safe_simple_name(cl) else Path(cl)
+    if isinstance(cl, str) and cl and _is_safe_simple_name(cl):
+        cand = out_dir / cl
         if cand.is_symlink():
             die(EXIT_SAFETY, f"SAFETY: артефакт {cand} является симлинком")
         if cand.is_file():
@@ -8577,7 +8597,7 @@ def show(args):
                 if entry.is_symlink() or not entry.is_file():
                     continue
                 try:
-                    mtime = entry.stat().st_mtime
+                    mtime = entry.stat().st_mtime_ns
                 except OSError:
                     continue
                 fallback_logs.append((mtime, entry.name, entry))
@@ -8686,12 +8706,25 @@ def show(args):
         )
     else:
         q_run = shlex.quote(out_dir.name)
-        if from_state:
+        if res.get("review_only"):
+            if res.get("commit") or (not from_state and res.get("status") == "PASS"):
+                next_cmd = None
+            else:
+                verdicts = res.get("verdicts")
+                first_v = verdicts[0] if isinstance(verdicts, list) and verdicts and isinstance(verdicts[0], dict) else {}
+                if not from_state and review_art is not None and first_v.get("coverage") == "full":
+                    next_cmd = f"llm-loop run --review-only --after {q_run}"
+                else:
+                    res_args = res.get("args")
+                    saved_base = res_args.get("base") if isinstance(res_args, dict) else None
+                    if isinstance(saved_base, str) and saved_base.strip():
+                        next_cmd = f"llm-loop run --review-only --base {shlex.quote(saved_base.strip())}"
+                    else:
+                        next_cmd = None
+        elif from_state:
             next_cmd = f"llm-loop run --continue {q_run}"
         elif res.get("commit"):
             next_cmd = None
-        elif res.get("review_only"):
-            next_cmd = None if res.get("status") == "PASS" else f"llm-loop run --review-only --after {q_run}"
         elif res.get("status") == "PASS":
             next_cmd = f'llm-loop commit {q_run} -m "..."'
         else:

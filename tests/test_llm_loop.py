@@ -252,10 +252,48 @@ def test_check_scope(dl, repo):
     assert e.value.code == dl.EXIT_SAFETY and "migrations/1.sql" in e.value.reason
     dl.check_scope(base, ns(unlock=["migrations/*"]))
     assert dl.RUN["out_of_scope"] == []
-    dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))  # вне --scope — не SAFETY, а пометка
-    assert dl.RUN["out_of_scope"] == ["migrations/1.sql"]
-    (repo / "migrations" / "1.sql").unlink()  # исполнитель вернул правку — пометка уходит
+    # --unlock с anywhere=False входит в область --scope
     dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))
+    assert dl.RUN["out_of_scope"] == []
+    # не-unlocked файл вне --scope — не SAFETY, а пометка out_of_scope
+    (repo / "b.txt").write_text("outside\n")
+    dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))
+    assert dl.RUN["out_of_scope"] == ["b.txt"]
+    (repo / "b.txt").unlink()  # исполнитель вернул правку — пометка уходит
+    dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))
+    assert dl.RUN["out_of_scope"] == []
+
+
+def test_check_scope_unlock_anywhere_false_and_brackets(dl, repo):
+    base = sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    route_dir = repo / "src" / "routes" / "[bot_id]"
+    route_dir.mkdir(parents=True)
+    (route_dir / "page.svelte").write_text("<h1>bot</h1>\n")
+    (repo / "Cargo.toml").write_text("[package]\nname = 'root'\n")
+
+    # Новый маршрут с [...] и корневой Cargo.toml (разблокированный через --unlock Cargo.toml) в области
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/**"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == []
+
+    # Посторонний crates/other/Cargo.toml не попадает под --unlock Cargo.toml с anywhere=False
+    other_crate = repo / "crates" / "other"
+    other_crate.mkdir(parents=True)
+    (other_crate / "Cargo.toml").write_text("[package]\nname = 'other'\n")
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/**"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == ["crates/other/Cargo.toml"]
+    (other_crate / "Cargo.toml").unlink()
+
+    # Буквальный путь файла с [...] и сохранение */? рядом со скобками
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/page.svelte"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == []
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/page.svelt?"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == []
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/*.svelte"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == []
+
+    # Обычный glob-класс символа *.[ch] по-прежнему работает
+    (repo / "foo.c").write_text("int main(){return 0;}\n")
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/**", "*.[ch]"], unlock=["Cargo.toml"]))
     assert dl.RUN["out_of_scope"] == []
 
 
@@ -13452,6 +13490,231 @@ def test_cmd_config_merged_no_secrets_and_missing_extra_read_path(repo, tmp_path
     assert "/definitely/missing/path/for-config-test" in r_txt.stdout
     assert "sk-super-secret-token-plan" not in r_txt.stdout + r_txt.stderr
     assert "tok-super-secret-anthropic" not in r_txt.stdout + r_txt.stderr
+
+
+def test_show_unsafe_checks_log_ignored_and_mtime_ns_fallback(dl, repo, tmp_path, capsys):
+    # F1: небезопасный путь в checks_log игнорируется и откатывается к checks-*.log в out_dir
+    # F6: сортировка fallback-логов по st_mtime_ns (субсекундная разница)
+    ext = tmp_path / "outside.log"
+    ext.write_text("outside secret\n")
+    rdir = dl.RUNS / "20260101-150000"
+    rdir.mkdir(parents=True, exist_ok=True)
+    log_a = rdir / "checks-b.log"
+    log_b = rdir / "checks-a.log"
+    log_a.write_text("older\n")
+    log_b.write_text("newer\n")
+    base_ns = 1_700_000_000_000_000_000
+    os.utime(log_a, ns=(base_ns + 100_000, base_ns + 100_000))
+    os.utime(log_b, ns=(base_ns + 900_000, base_ns + 900_000))
+    (rdir / "result.json").write_text(json.dumps({
+        "status": "OPEN",
+        "reason": "проверки упали",
+        "run_dir": str(rdir),
+        "checks_rc": 1,
+        "checks_log": str(ext),
+        "worktree": None,
+        "worktree_name": None,
+    }))
+
+    assert dl.show(types.SimpleNamespace(run="20260101-150000", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert str(ext) not in out
+    assert str(log_b) in out
+
+
+def test_show_no_args_with_symlinked_runs_parent(dl, repo, tmp_path, monkeypatch, capsys):
+    # F2: show без аргументов работает, если путь к RUNS проходит через симлинк
+    real_home = tmp_path / "real-home"
+    real_runs = real_home / "runs"
+    real_runs.mkdir(parents=True)
+    sym_home = tmp_path / "sym-home"
+    sym_home.symlink_to(real_home)
+    monkeypatch.setattr(dl, "RUNS", sym_home / "runs")
+
+    rdir_real = (real_runs / "20260101-151000").resolve()
+    rdir_real.mkdir(parents=True)
+    (rdir_real / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "reason": "ok",
+        "run_dir": str(rdir_real),
+        "worktree": None,
+        "worktree_name": None,
+    }))
+
+    assert dl.show(types.SimpleNamespace(run=None, as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "PASS" in out and str(rdir_real) in out
+
+
+def test_show_next_cmd_review_only_edge_cases(dl, repo, capsys):
+    # F3: review_only обрабатывается раньше from_state; --after только при review-1.md и coverage == "full"
+    # 1. Прерванный review_only (state.json) с сохранённым base -> --review-only --base <base>
+    sdir = dl.RUNS / "20260101-152000"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "state.json").write_text(json.dumps({
+        "run_dir": str(sdir),
+        "review_only": True,
+        "args": {"base": "main", "scope": [], "unlock": [], "rounds": 0},
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-152000", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "next: llm-loop run --review-only --base main" in out
+    assert "--continue" not in out
+
+    # 2. Завершённый review_only с partial coverage -> --review-only --base <base>, не --after
+    pdir = dl.RUNS / "20260101-152100"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "review-1.md").write_text("COVERAGE: partial\nVERDICT: CHANGES_REQUESTED\n")
+    (pdir / "result.json").write_text(json.dumps({
+        "status": "OPEN",
+        "run_dir": str(pdir),
+        "review_only": True,
+        "args": {"base": "abc123"},
+        "verdicts": [{"step": "review-1", "verdict": "CHANGES_REQUESTED", "coverage": "partial"}],
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-152100", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "next: llm-loop run --review-only --base abc123" in out
+    assert "--after" not in out
+
+    # 3. Завершённый review_only без review-1.md -> --review-only --base <base>
+    ndir = dl.RUNS / "20260101-152200"
+    ndir.mkdir(parents=True, exist_ok=True)
+    (ndir / "result.json").write_text(json.dumps({
+        "status": "INFRA",
+        "run_dir": str(ndir),
+        "review_only": True,
+        "args": {"base": "def456"},
+        "verdicts": [{"step": "review-1", "verdict": "CHANGES_REQUESTED", "coverage": "full"}],
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-152200", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "next: llm-loop run --review-only --base def456" in out
+    assert "--after" not in out
+
+    # 4. Завершённый review_only с review-1.md и coverage == "full" -> --after
+    fdir = dl.RUNS / "20260101-152300"
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "review-1.md").write_text("COVERAGE: full\nVERDICT: CHANGES_REQUESTED\n")
+    (fdir / "result.json").write_text(json.dumps({
+        "status": "OPEN",
+        "run_dir": str(fdir),
+        "review_only": True,
+        "args": {"base": "abc123"},
+        "verdicts": [{"step": "review-1", "verdict": "CHANGES_REQUESTED", "coverage": "full"}],
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-152300", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "next: llm-loop run --review-only --after 20260101-152300" in out
+
+
+def test_show_extra_symlinks_and_bad_worktree_types(dl, repo, tmp_path, monkeypatch):
+    # F4: RUNS.is_symlink(), (RUNS / "wt").is_symlink(), .llm-loop/<name> с симлинком .llm-loop -> EXIT_SAFETY
+    real_runs = tmp_path / "real-runs"
+    real_runs.mkdir()
+    real_art = tmp_path / "real.txt"
+    real_art.write_text("secret\n")
+
+    # validate-1.md и checks_log симлинки -> EXIT_SAFETY (F7)
+    vdir = dl.RUNS / "20260101-153000"
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "result.json").write_text(json.dumps({"status": "PASS", "run_dir": str(vdir)}))
+    (vdir / "validate-1.md").symlink_to(real_art)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153000", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    cdir = dl.RUNS / "20260101-153100"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "checks-0.log").symlink_to(real_art)
+    (cdir / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "run_dir": str(cdir),
+        "checks_log": "checks-0.log",
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153100", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # F6: невалидные типы worktree / worktree_name -> EXIT_USAGE (64)
+    bdir = dl.RUNS / "20260101-153200"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "run_dir": str(bdir),
+        "worktree": 123,
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153200", as_json=False))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    (bdir / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "run_dir": str(bdir),
+        "worktree_name": ["bad"],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153200", as_json=False))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # F4: .llm-loop — симлинк
+    monkeypatch.chdir(repo)
+    (repo / ".llm-loop").symlink_to(real_runs)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run=".llm-loop/20260101-153000", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+    (repo / ".llm-loop").unlink()
+
+    # F4: RUNS / "wt" — симлинк
+    (dl.RUNS / "wt").symlink_to(real_runs)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="pkt-1", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+    (dl.RUNS / "wt").unlink()
+
+    # F4: RUNS — симлинк
+    sym_runs = tmp_path / "sym-runs"
+    sym_runs.symlink_to(real_runs)
+    monkeypatch.setattr(dl, "RUNS", sym_runs)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153000", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+
+def test_after_base_non_dict_args_returns_usage(dl, repo):
+    # F5: повреждённый result.json с не-dict args не падает с AttributeError, а даёт код 64
+    pdir = dl.RUNS / "prev-gate-bad-args"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "result.json").write_text(json.dumps({
+        "run_dir": str(pdir),
+        "review_only": True,
+        "args": ["not-a-dict"],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(review_only=True, after="prev-gate-bad-args", base=None))
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_latest_run_default_ignores_state_only_dir(dl, repo):
+    # F7: latest_run() с дефолтным allow_state=False игнорирует каталог с одним state.json -> код 64
+    sdir = dl.RUNS / "20260101-154000"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "state.json").write_text(json.dumps({
+        "run_dir": str(sdir),
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.latest_run()
+    assert exc.value.code == dl.EXIT_USAGE
 
 
 
