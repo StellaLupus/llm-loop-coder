@@ -1309,6 +1309,8 @@ def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
         RUNS,
         ROOT / ".git",
         MAIN_ROOT / ".git",
+        ROOT / ".llm-loop",
+        MAIN_ROOT / ".llm-loop",
         git_common_dir(),
         *([wt_git] if wt_git is not None else []),
         *nested_wts,
@@ -1335,11 +1337,16 @@ def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
             seen_prot.add(br)
             protected_cands.append(br)
 
+    forbidden_chars_re = re.compile(r"[\x00\n\r,()*?\[\]]")
     resolved = []
     seen = set()
     tagged = [(raw, False) for raw in cfg_items] + [(raw, True) for raw in cli_items]
     for raw, is_cli in tagged:
-        raw_s = str(raw).strip()
+        raw_orig = str(raw)
+        if forbidden_chars_re.search(raw_orig):
+            usage(f"запрещённый read-only путь {raw_orig!r}: "
+                  "содержит недопустимые метасимволы или управляющие символы")
+        raw_s = raw_orig.strip()
         if not raw_s:
             usage("extra_read_paths/--read-path: пустой путь")
         p = Path(raw_s).expanduser()
@@ -1353,6 +1360,9 @@ def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
 
         cands = [p_norm] + ([p_res] if p_res != p_norm else [])
         for cand in cands:
+            if forbidden_chars_re.search(str(cand)):
+                usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
+                      "содержит недопустимые метасимволы или управляющие символы")
             if ".git" in cand.parts:
                 usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
                       "нельзя открывать каталог или файлы внутри .git")
@@ -1548,9 +1558,35 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
                 if any(bp.is_relative_to(c) for c in cands):
                     _emit_ext_deny(bp, bp_is_dir)
 
+    main_r = MAIN_ROOT.resolve()
+    main_cands = {MAIN_ROOT}
+    if main_r != MAIN_ROOT:
+        main_cands.add(main_r)
+    extra_blocked_entries = []
+    extra_blocked_paths = []
+    for p, is_dir_like, p_cands in blocked_entries:
+        filtered = [c for c in p_cands if c not in main_cands]
+        if not filtered:
+            continue
+        extra_blocked_entries.append((p, is_dir_like, filtered))
+        extra_blocked_paths.extend(filtered)
+    if main_r != root_r and not root_r.is_relative_to(main_r):
+        for p, is_dir_like in [(MAIN_ROOT / ".llm-loop", True), *_relative_protected_paths(MAIN_ROOT, protected)]:
+            p_cands = [p]
+            try:
+                p_r = p.resolve()
+                if p_r != p:
+                    p_cands.append(p_r)
+            except (OSError, RuntimeError):
+                pass
+            extra_blocked_entries.append((p, is_dir_like, p_cands))
+            extra_blocked_paths.extend(p_cands)
+
     allowed_extra = []
     for variants, is_dir in extra_entries:
-        if any(c.is_relative_to(bp) for c in variants for bp in blocked_dirs):
+        if main_r != root_r and not root_r.is_relative_to(main_r) and any(c in main_cands for c in variants):
+            continue
+        if any(c.is_relative_to(bp) for c in variants for bp in extra_blocked_paths):
             continue
         for p in variants:
             ext_dir.pop(str(p), None)
@@ -1564,7 +1600,7 @@ def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidd
         if is_dir:
             for p in variants:
                 _emit_ext_deny(p / ".git", True)
-        for _, bp_is_dir, bp_cands in blocked_entries:
+        for _, bp_is_dir, bp_cands in extra_blocked_entries:
             for bp in bp_cands:
                 if any(bp.is_relative_to(c) for c in variants):
                     _emit_ext_deny(bp, bp_is_dir)
@@ -1664,6 +1700,7 @@ def claude_tool_patterns(abs_path, is_dir_like):
 
 def executor_claude_tools(out_dir, unlock=(), extra_read_paths=()):
     """Полные списки --allowedTools и --disallowedTools для исполнителя claude."""
+    root_r = ROOT.resolve()
     extra_allowed = []
     extra_disallowed = []
     for variants, is_dir in _extra_read_entries(extra_read_paths):
@@ -1675,6 +1712,15 @@ def executor_claude_tools(out_dir, unlock=(), extra_read_paths=()):
                 git_pat = "//" + str(p / ".git").lstrip("/")
                 extra_disallowed.append(f"Read({git_pat})")
                 extra_disallowed.append(f"Read({git_pat}/**)")
+                for base_r in (ROOT, root_r):
+                    try:
+                        rel = str(p.relative_to(base_r))
+                    except ValueError:
+                        continue
+                    if rel and rel != ".":
+                        extra_disallowed.append(f"Read({rel}/.git)")
+                        extra_disallowed.append(f"Read({rel}/.git/**)")
+                        break
                 extra_disallowed.extend(claude_tool_patterns(p / ".git", True))
     allowed = list(dict.fromkeys([
         "Read", "Edit", "Write", "Bash", "Glob", "Grep", "Skill",
@@ -2520,16 +2566,21 @@ def merge_reviews(a, b, mode="review"):
     b_renum = "".join(p if p.startswith("```") else re.sub(r"\bF(\d+)\b", lambda m: f"F{int(m.group(1)) + shift}", p)
                       for p in re.split(r"(```.*?```)", b, flags=re.S))
     b_blocks = {f: file_lines(finding_text(b, f)) for f in finding_ids(b)}
-    a_marked = a
+    a_lines = a.splitlines(keepends=True)
     for fa in a_ids:
         loc_a = file_lines(finding_text(a, fa))
         if not loc_a:
             continue
         for fb, loc_b in b_blocks.items():
             if loc_a & loc_b:
-                a_marked = re.sub(rf"^({F_HEAD_DECOR}{fa}\b[^\n]*)",
-                                  rf"\1 — подтверждено двумя ({fa}≈{shifted(fb)})", a_marked, count=1, flags=re.M)
+                mark = f" — подтверждено двумя ({fa}≈{shifted(fb)})"
+                for i, line in enumerate(a_lines):
+                    body = line.rstrip("\r\n")
+                    if _finding_head_id(body) == fa:
+                        a_lines[i] = body + mark + line[len(body):]
+                        break
                 break
+    a_marked = "".join(a_lines)
     nb = list(dict.fromkeys(parse_ids(a, "NONBLOCKING") + [shifted(x) for x in parse_ids(b, "NONBLOCKING")]))
     return f"{a_marked}\n\n{b_renum}\n\n{coverage}\nNONBLOCKING: {','.join(nb) or 'none'}\nVERDICT: {verdict}"
 
@@ -4128,6 +4179,8 @@ def _agy_transient_model_error(text, *, num_turns=None):
     if _agy_degraded_model_catalog(s):
         return True
     if re.search(r"(?i)available models:", s):
+        return False
+    if not re.search(r"(?i)(invalid model|\bmodel\b.*not recognized)", s):
         return False
     return num_turns == 0 and not isinstance(num_turns, bool)
 
@@ -6363,7 +6416,7 @@ def run(args):
         # Область и снятые запреты прежнего запуска остаются в силе; новые добавляются к ним.
         args.scope = list(dict.fromkeys(prev["args"].get("scope", []) + args.scope))
         args.unlock = list(dict.fromkeys(prev["args"].get("unlock", []) + args.unlock))
-        cli_read_paths = list(dict.fromkeys(list(prev["args"].get("read_paths", [])) + cli_read_paths))
+        cli_read_paths = list(dict.fromkeys(list(prev["args"].get("read_paths") or []) + cli_read_paths))
         args.read_path = cli_read_paths
         try:
             task = _read_text_nofollow(prev_dir / "task.md")

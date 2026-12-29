@@ -11342,6 +11342,8 @@ def test_resolve_extra_read_paths_boundary_guards(dl, repo, tmp_path_factory, mo
         str(dl.git_common_dir()),
         str(dl.RUNS),
         str(dl.RUNS / "sub"),
+        str(repo / ".llm-loop"),
+        ".llm-loop",
         str(repo / ".claude"),
         str(repo / ".env"),
         str(abs_prot),
@@ -11355,6 +11357,50 @@ def test_resolve_extra_read_paths_boundary_guards(dl, repo, tmp_path_factory, mo
         with pytest.raises(SystemExit, match=str(dl.EXIT_USAGE)) as exc_cfg:
             dl.resolve_extra_read_paths(cfg_paths=[bad], cli_paths=[])
         assert exc_cfg.value.code == dl.EXIT_USAGE, f"cfg must reject {bad}"
+
+
+def test_resolve_extra_read_paths_rejects_metachars_and_control_chars(dl, repo, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("ext-read-meta")
+    bad_names = [
+        "dir*star",
+        "dir?q",
+        "dir[v1]",
+        "dir,comma",
+        "dir(open",
+        "dir)close",
+        "dir\nnewline",
+        "dir\rcr",
+    ]
+    for i, name in enumerate(bad_names):
+        target = ext_base / name
+        target.mkdir()
+        # Прямой путь с запрещённым символом
+        for is_cli in (True, False):
+            with pytest.raises(SystemExit) as exc:
+                dl.resolve_extra_read_paths(
+                    cfg_paths=[] if is_cli else [str(target)],
+                    cli_paths=[str(target)] if is_cli else [],
+                )
+            assert exc.value.code == dl.EXIT_USAGE, f"direct path must reject {name!r}"
+        # Симлинк с безопасным именем, ведущий на цель с запрещённым символом
+        link = ext_base / f"safe-link-{i}"
+        link.symlink_to(target)
+        for is_cli in (True, False):
+            with pytest.raises(SystemExit) as exc:
+                dl.resolve_extra_read_paths(
+                    cfg_paths=[] if is_cli else [str(link)],
+                    cli_paths=[str(link)] if is_cli else [],
+                )
+            assert exc.value.code == dl.EXIT_USAGE, f"symlink target must reject {name!r}"
+
+    # raw_s с нулевым байтом \x00 -> SystemExit(64), без необработанного ValueError
+    nul_path = str(ext_base) + "/bad\x00path"
+    with pytest.raises(SystemExit) as exc_nul_cli:
+        dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[nul_path])
+    assert exc_nul_cli.value.code == dl.EXIT_USAGE
+    with pytest.raises(SystemExit) as exc_nul_cfg:
+        dl.resolve_extra_read_paths(cfg_paths=[nul_path], cli_paths=[])
+    assert exc_nul_cfg.value.code == dl.EXIT_USAGE
 
 
 def test_extra_read_paths_three_transports_and_protected_state(dl, repo, tmp_path_factory):
@@ -11470,6 +11516,58 @@ def test_extra_read_paths_three_transports_and_protected_state(dl, repo, tmp_pat
     assert before == after
 
 
+def test_extra_read_paths_worktree_main_root_and_claude_rel_git_deny(dl, repo, tmp_path_factory, monkeypatch):
+    ext_base = tmp_path_factory.mktemp("ext-wt-main")
+    docs_dir = repo / "docs"
+    docs_dir.mkdir()
+    api_yaml = docs_dir / "api.yaml"
+    api_yaml.write_text("openapi: 3.1.0\n")
+
+    # 1. Каталог внутри ROOT получает относительные Read(<rel>/.git) и Read(<rel>/.git/**) в executor_claude_tools
+    out_dir = dl.RUNS / "20260301-120001"
+    out_dir.mkdir(parents=True)
+    _, disallowed_root = dl.executor_claude_tools(out_dir, extra_read_paths=(docs_dir,))
+    assert "Read(docs/.git)" in disallowed_root
+    assert "Read(docs/.git/**)" in disallowed_root
+    pat_docs = "//" + str(docs_dir).lstrip("/")
+    assert f"Read({pat_docs}/.git)" in disallowed_root
+    assert f"Read({pat_docs}/.git/**)" in disallowed_root
+
+    # 2. Внешний linked worktree (ROOT != MAIN_ROOT): --read-path docs/api.yaml открыт read-only во всех 3 транспортах
+    wt = ext_base / "wt-ext"
+    dl.git("worktree", "add", "-b", "br-wt-ext", str(wt))
+    monkeypatch.setattr(dl, "ROOT", wt)
+
+    resolved = dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=["docs/api.yaml"])
+    assert resolved == (api_yaml,)
+
+    # opencode: external_directory allow для docs/api.yaml, edit deny для docs/api.yaml, защищённые подпути MAIN_ROOT остаются deny
+    oc = dl.executor_config(
+        dl.PROTECTED,
+        out_dir=out_dir,
+        extra_read_paths=(api_yaml, repo / ".claude", repo / ".llm-loop", repo / ".git", repo / ".env"),
+    )["permission"]
+    ext_dir = oc["external_directory"]
+    assert ext_dir[str(api_yaml)] == "allow"
+    assert oc["edit"][str(api_yaml)] == "deny"
+    assert ext_dir.get(str(repo / ".claude")) != "allow"
+    assert ext_dir.get(str(repo / ".llm-loop")) != "allow"
+    assert ext_dir.get(str(repo / ".git")) != "allow"
+    assert ext_dir.get(str(repo / ".env")) != "allow"
+
+    # agy: read_file allow + write_file deny
+    agy = dl.executor_agy_settings(out_dir, extra_read_paths=resolved)
+    assert f"read_file({api_yaml})" in agy["permissions"]["allow"]
+    assert f"write_file({api_yaml})" in agy["permissions"]["deny"]
+
+    # claude: Read allow + Edit/Write deny
+    allowed_wt, disallowed_wt = dl.executor_claude_tools(out_dir, extra_read_paths=resolved)
+    pat_api = "//" + str(api_yaml).lstrip("/")
+    assert f"Read({pat_api})" in allowed_wt
+    assert f"Edit({pat_api})" in disallowed_wt
+    assert f"Write({pat_api})" in disallowed_wt
+
+
 def test_extra_read_paths_limits_text_continue_and_worktree(dl, repo, tmp_path_factory, monkeypatch):
     plans = repo.parent / f"{repo.name}-ext-plans"
     plans.mkdir()
@@ -11556,6 +11654,22 @@ def test_extra_read_paths_limits_text_continue_and_worktree(dl, repo, tmp_path_f
         dl.main()
     assert e_cli.value.code == 0
     assert captured["args"].read_path == [str(plans), str(api_file)]
+
+
+def test_extra_read_paths_continue_null_read_paths(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"null-rp-{tag}\n"), lambda tag: CHANGES)
+    rc1 = dl.run(ns(task="шаг 1", rounds=0))
+    assert rc1 == dl.EXIT_OPEN
+    run1_dir = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1]
+    res_path = run1_dir / "result.json"
+    meta = json.loads(res_path.read_text())
+    meta["args"]["read_paths"] = None
+    res_path.write_text(json.dumps(meta))
+
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"null-rp2-{tag}\n"), lambda tag: APPROVE)
+    rc2 = dl.run(ns(cont=run1_dir.name, task=None))
+    assert rc2 == dl.EXIT_PASS
+    assert result_of(dl)["args"]["read_paths"] == []
 
 
 @pytest.mark.parametrize("done_state", ["done", "DONE"])
@@ -11770,8 +11884,12 @@ def test_agy_transient_model_error_cases(dl):
         "model 'x' not recognized. Available models: Model A, Model B",
         num_turns=1,
     )
-    # Нет Available models: и строго num_turns == 0 -> True
+    # Нет Available models: и строго num_turns == 0 -> True для модельных ошибок
     assert dl._agy_transient_model_error("invalid model selection 'x'", num_turns=0)
+    assert dl._agy_transient_model_error("model 'x' not recognized", num_turns=0)
+    # Нет Available models: и num_turns == 0, но ошибка не про модель -> False
+    assert not dl._agy_transient_model_error("flag --sandbox not recognized", num_turns=0)
+    assert not dl._agy_transient_model_error("command not recognized", num_turns=0)
     # Нет Available models: и num_turns is None / bool / > 0 -> False
     assert not dl._agy_transient_model_error("invalid model selection 'x'", num_turns=None)
     assert not dl._agy_transient_model_error("invalid model selection 'x'", num_turns=False)
@@ -12324,6 +12442,23 @@ def test_merge_reviews_review_mode_does_not_crash_on_non_f_ids(dl):
     merged = dl.merge_reviews(a, b)
     assert "находка стороны B" in dl.finding_text(merged, "F2")
     assert "нестандартный id NF1" in dl.finding_text(merged, "NF1")
+
+
+def test_merge_reviews_confirmed_by_both_matches_exact_heading(dl):
+    a = side(
+        findings=[
+            "**F1 (major) — src/a.rs:1**: первая находка\n- N1 упоминается ниже в контексте другой находки",
+            "**N1 (major) — src/b.rs:10**: дубликат N1",
+        ],
+        verdict="VERDICT: CHANGES_REQUESTED",
+    )
+    b = side(
+        findings=["**F1 (major) — src/b.rs:10**: совпадающая находка стороны B"],
+        verdict="VERDICT: CHANGES_REQUESTED",
+    )
+    merged = dl.merge_reviews(a, b)
+    assert "- N1 упоминается ниже в контексте другой находки — подтверждено двумя" not in merged
+    assert "**N1 (major) — src/b.rs:10**: дубликат N1 — подтверждено двумя (N1≈F2)" in merged
 
 
 def test_pipeline_non_f_finding_id_response_and_fmt_nudge(dl, repo, monkeypatch):
