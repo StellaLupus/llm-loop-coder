@@ -405,17 +405,20 @@ VALIDATE_PROMPT = """Ты независимый валидатор. Загру�
 class Stop(Exception):
     """Останов с кодом возврата и причиной; run() превращает его в result.json."""
 
-    def __init__(self, code, reason):
+    def __init__(self, code, reason, num_turns=None):
         super().__init__(reason)
         self.code, self.reason = code, reason
+        self.num_turns = num_turns
 
 
 class Transient(Stop):
     """Сбой связи с моделью посреди хода (событие error в потоке opencode). Сессия цела: ход можно продолжить."""
 
-    def __init__(self, reason, sid):
+    def __init__(self, reason, sid, resend_prompt=False, retry_prompt=None):
         super().__init__(EXIT_INFRA, reason)
         self.sid = sid
+        self.resend_prompt = resend_prompt
+        self.retry_prompt = retry_prompt
 
 
 class Interrupted(KeyboardInterrupt):
@@ -3561,9 +3564,29 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
     return sid, list(texts.values())[-1]
 
 
-def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read_paths=()):
-    """Потоковый ход исполнителя через `agy --input-format stream-json --output-format stream-json`.
-    Возвращает (conversation_id, текст ответа). Сырой поток — в <tag>.jsonl."""
+AGY_DENIED_READ_RECOVERIES = 2  # макс. догонов в той же беседе agy после denied_actions по read_file
+AGY_READ_DENIED_NUDGE = """Предыдущий вызов `read_file`{path_part} отклонён правилами доступа (отказ `read_file` прерывает ход в headless agy).
+Не повторяй чтение этого пути и НЕ пытайся обойти запрет через shell-команды (`cat`, `head`, `tail`, `python`, `sed` и т.п.).
+Продолжи задачу без чтения этого пути, либо — если без него задачу не решить — остановись и сообщи «нужно решение» с указанием этого пути.
+"""
+
+
+def _only_denied_action(denied, action):
+    """True, если список denied_actions непустой и все его элементы относятся строго к указанному action."""
+    return bool(denied) and all(
+        (isinstance(a, dict) and a.get("action") == action) or a == action
+        for a in denied
+    )
+
+
+def _is_read_file_only_denied(denied):
+    """True, если список denied_actions непустой и все его элементы относятся строго к read_file."""
+    return _only_denied_action(denied, "read_file")
+
+
+def _exec_agy_once(prompt, out_dir, run_tag, outer_tag, model="", session=None, unlock=(), extra_read_paths=()):
+    """Один потоковый ход исполнителя через `agy --input-format stream-json --output-format stream-json`.
+    Возвращает (conversation_id, response_text, denied_actions, diag). Сырой поток — в <run_tag>.jsonl."""
     cmd = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
     if AGY_SANDBOX:
         cmd.append("--sandbox")
@@ -3575,14 +3598,23 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
     payload = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
 
     seen, seen_err, shells = set(), set(), {}
-    state = {"sid": session, "got_init": False, "result": None, "tool_seq": 0, "last_tool_err": None}
+    state = {
+        "sid": session, "got_init": False, "result": None, "tool_seq": 0,
+        "last_tool_err": None, "last_denied_path": None, "last_denied_cmd": None,
+    }
     def set_agy_session(cid):
         if _set_executor_session(out_dir, "agy", cid):
             state["sid"] = cid
 
+    def raise_transient_model(reason, resend):
+        if resend and RUN.get("session") != session:
+            RUN["session"] = session
+            write_state(out_dir)
+        raise Transient(reason, session if resend else state["sid"], resend_prompt=resend)
+
     if session:
         set_agy_session(session)
-    kind = "fix" if "-fix" in tag else tag.split("-")[0]
+    kind = "fix" if "-fix" in outer_tag else outer_tag.split("-")[0]
     turn_timeout = TURN_TIMEOUT
 
     def on_event(ev, timed_out):
@@ -3596,7 +3628,11 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
             su = ev.get("step_update") if isinstance(ev.get("step_update"), dict) else {}
             cid = ev.get("conversation_id") or su.get("conversation_id")
             set_agy_session(cid)
-            if su.get("step_type") == "tool":
+            stype = su.get("step_type")
+            if stype == "agent_response":
+                state["last_denied_path"] = None
+                state["last_denied_cmd"] = None
+            elif stype == "tool":
                 idx = su.get("step_index")
                 if idx is None:
                     idx = su.get("call_id")
@@ -3606,13 +3642,32 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
                 tname = su.get("tool_name") or ""
                 tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
                 params = tinfo.get("parameters") if isinstance(tinfo.get("parameters"), dict) else {}
-                is_err = str(su.get("state") or "").lower() == "error"
+                st_low = str(su.get("state") or "").lower()
+                is_err = st_low == "error"
+                is_done = st_low == "done"
+                path_s = (
+                    str(next((params.get(k) for k in ("Path", "path", "AbsolutePath", "file_path", "TargetFile", "DirectoryPath") if params.get(k)), "")).strip()
+                    if tname == "read_file" else ""
+                )
+                cmd_s = (
+                    str(params.get("CommandLine") or params.get("command") or "").strip()
+                    if tname in ("run_command", "shell", "bash") else ""
+                )
                 if is_err:
                     terr = tinfo.get("error")
                     if isinstance(terr, dict) and terr.get("type") == "TOOL_ERROR":
                         tmsg = str(terr.get("message") or "").strip()
                         if tmsg:
                             state["last_tool_err"] = tmsg
+                    if path_s:
+                        state["last_denied_path"] = path_s
+                    if cmd_s:
+                        state["last_denied_cmd"] = cmd_s
+                elif is_done and "output" not in tinfo:
+                    if path_s and state["last_denied_path"] is None:
+                        state["last_denied_path"] = path_s
+                    if cmd_s and state["last_denied_cmd"] is None:
+                        state["last_denied_cmd"] = cmd_s
                 if idx not in seen:
                     seen.add(idx)
                     if is_err:
@@ -3624,12 +3679,11 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
                 if tname in ("run_command", "shell", "bash"):
                     out_txt = str(tinfo.get("output", "")).lstrip()
                     if params.get("IsDaemon") is True or out_txt.startswith("Tool is running as a background task"):
-                        if tag not in RUN["background"]:
-                            RUN["background"].append(tag)
+                        if outer_tag not in RUN["background"]:
+                            RUN["background"].append(outer_tag)
                     dur = su.get("duration_seconds")
                     if isinstance(dur, (int, float)) and not isinstance(dur, bool):
-                        cmd_str = str(params.get("CommandLine") or params.get("command") or "")
-                        shells[idx] = (cmd_str, float(dur))
+                        shells[idx] = (cmd_s, float(dur))
         elif ev_type == "error":
             set_agy_session(ev.get("conversation_id"))
             if timed_out:
@@ -3638,6 +3692,8 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
             if err is None:
                 err = ev.get("message")
             msg = str(err.get("message") or err.get("error") or err) if isinstance(err, dict) else str(err or "")
+            if _agy_transient_model_error(msg, num_turns=None):
+                raise_transient_model(f"agy: {msg}", not state["got_init"])
             if is_transient_error(msg):
                 raise Transient(f"agy: {msg}", state["sid"])
             raise Stop(EXIT_INFRA, f"agy: {msg}")
@@ -3651,15 +3707,20 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
         return True
 
     rc, stderr_text, is_timed_out = _stream_ndjson_turn(
-        cmd, payload, out_dir, tag, "agy", kind, turn_timeout, shells, on_event
+        cmd, payload, out_dir, run_tag, "agy", kind, turn_timeout, shells, on_event
     )
     sid, got_init, result = state["sid"], state["got_init"], state["result"]
     if is_timed_out:
         raise Stop(EXIT_INFRA, f"agy: ход не уложился в {turn_timeout} с (turn_timeout), процесс убит")
+    clean_stderr = _clean_agy_stderr(stderr_text)
     if result is None:
         if got_init and sid:
             raise Transient(f"agy: поток оборвался без result (rc={rc})", sid)
-        raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc}: {_clean_agy_stderr(stderr_text)[:300]} (см. {tag}.jsonl)")
+        if _agy_transient_model_error(clean_stderr, num_turns=None):
+            raise_transient_model(
+                f"agy завершился с кодом {rc}: {clean_stderr[:300]} (см. {run_tag}.jsonl)", True,
+            )
+        raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc}: {clean_stderr[:300]} (см. {run_tag}.jsonl)")
 
     usage_raw = result.get("usage")
     if isinstance(usage_raw, dict) and usage_raw:
@@ -3680,35 +3741,90 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
         err_part = (err_val.get("message") or json.dumps(err_val, ensure_ascii=False)
                     if isinstance(err_val, dict) else (str(err_val) if err_val else ""))
         resp_part = result.get("response") if isinstance(result.get("response"), str) else ""
-        parts = [p.strip() for p in (err_part, resp_part, stderr_text) if p and p.strip()]
+        parts = [p.strip() for p in (err_part, resp_part, clean_stderr) if p and p.strip()]
         err_msg = "; ".join(parts) if parts else f"status={result.get('status')!r}"
+        num_turns = result.get("num_turns")
+        is_zero_turns = num_turns == 0 and not isinstance(num_turns, bool)
+        if _agy_transient_model_error(err_msg, num_turns=num_turns):
+            raise_transient_model(f"agy: {err_msg}", is_zero_turns or not got_init)
         if is_transient_error(err_msg):
             raise Transient(f"agy: {err_msg}", sid)
         raise Stop(EXIT_INFRA, f"agy: {err_msg}")
     if rc != 0:
-        raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc} (см. {tag}.jsonl)")
-    text = result.get("response")
-    if not isinstance(text, str) or not text.strip():
-        raw_denied = result.get("denied_actions")
-        denied = raw_denied if isinstance(raw_denied, list) else ([raw_denied] if raw_denied else [])
-        actions = [
-            (a.get("action") or a.get("display_name") or str(a)) if isinstance(a, dict) else str(a)
-            for a in denied
-        ]
-        has_cmd_denied = any(isinstance(a, dict) and a.get("action") == "command" for a in denied)
-        parts = []
-        if actions:
-            parts.append(f"denied_actions={', '.join(actions)}")
-        if state["last_tool_err"]:
-            parts.append(f"TOOL_ERROR: {state['last_tool_err'][:300]}")
-        clean_err = _clean_agy_stderr(stderr_text).strip()
-        if clean_err:
-            parts.append(f"stderr: {clean_err[:300]}")
-        hint = " (на хосте без user namespaces попробуйте LLM_LOOP_AGY_SANDBOX=0)" if AGY_SANDBOX and has_cmd_denied else ""
-        if parts:
-            raise Stop(EXIT_INFRA, f"agy не вернул текст ответа: {'; '.join(parts)}{hint} (см. {tag}.jsonl)")
-        raise Stop(EXIT_INFRA, "agy не вернул текст ответа (см. сырой лог)")
-    return sid, text
+        raise Stop(EXIT_INFRA, f"agy завершился с кодом {rc} (см. {run_tag}.jsonl)")
+    raw_denied = result.get("denied_actions")
+    denied = raw_denied if isinstance(raw_denied, list) else ([raw_denied] if raw_denied else [])
+    diag = {
+        "denied_path": state["last_denied_path"],
+        "denied_cmd": state["last_denied_cmd"],
+        "tool_err": state["last_tool_err"],
+        "stderr": stderr_text,
+    }
+    return sid, result.get("response"), denied, diag
+
+
+def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read_paths=()):
+    """Потоковый ход исполнителя через `agy --input-format stream-json --output-format stream-json`.
+    Возвращает (conversation_id, текст ответа). Сырой поток — в <tag>.jsonl.
+    При `denied_actions` строго по `read_file` и известном `conversation_id` выполняет до
+    AGY_DENIED_READ_RECOVERIES догонов в той же беседе (`<tag>-recover-N.jsonl`)."""
+    cur_prompt, cur_tag, cur_session = prompt, tag, session
+    rec_idx = 0
+    while True:
+        try:
+            sid, text, denied, diag = _exec_agy_once(
+                cur_prompt, out_dir, cur_tag, tag, model=model, session=cur_session,
+                unlock=unlock, extra_read_paths=extra_read_paths,
+            )
+        except Transient as e:
+            if rec_idx > 0 and e.resend_prompt:
+                raise Transient(e.reason, cur_session, resend_prompt=True, retry_prompt=cur_prompt)
+            raise
+        if denied:
+            if (_is_read_file_only_denied(denied)
+                    and isinstance(sid, str) and sid.strip()
+                    and rec_idx < AGY_DENIED_READ_RECOVERIES):
+                rec_idx += 1
+                path_s = diag.get("denied_path") or ""
+                path_part = f" (`{path_s[:200]}`)" if path_s else ""
+                path_log = f": {path_s[:120]}" if path_s else ""
+                log(f"  agy: {tag} прерван по denied_actions (read_file{path_log}), "
+                    f"продолжаю беседу {sid} (попытка {rec_idx}/{AGY_DENIED_READ_RECOVERIES})")
+                cur_prompt = AGY_READ_DENIED_NUDGE.format(path_part=path_part)
+                cur_tag = f"{tag}-recover-{rec_idx}"
+                cur_session = sid
+                continue
+            actions = [
+                (a.get("action") or a.get("display_name") or str(a)) if isinstance(a, dict) else str(a)
+                for a in denied
+            ]
+            has_cmd_denied = any((isinstance(a, dict) and a.get("action") == "command") or a == "command" for a in denied)
+            parts = [f"denied_actions={', '.join(actions)}"]
+            if diag.get("denied_path"):
+                parts.append(f"path={diag['denied_path'][:200]!r}")
+            if diag.get("denied_cmd"):
+                parts.append(f"command={diag['denied_cmd'][:200]!r}")
+            if diag.get("tool_err"):
+                parts.append(f"TOOL_ERROR: {diag['tool_err'][:300]}")
+            clean_err = _clean_agy_stderr(diag.get("stderr") or "").strip()
+            if clean_err:
+                parts.append(f"stderr: {clean_err[:300]}")
+            hint = " (на хосте без user namespaces попробуйте LLM_LOOP_AGY_SANDBOX=0)" if AGY_SANDBOX and has_cmd_denied else ""
+            prefix = ("agy прерван из-за запрещённого действия"
+                      if (isinstance(text, str) and text.strip())
+                      else "agy не вернул текст ответа")
+            raise Stop(EXIT_INFRA, f"{prefix}: {'; '.join(parts)}{hint} (см. {cur_tag}.jsonl)")
+        if not isinstance(text, str) or not text.strip():
+            parts = []
+            if diag.get("tool_err"):
+                parts.append(f"TOOL_ERROR: {diag['tool_err'][:300]}")
+            clean_err = _clean_agy_stderr(diag.get("stderr") or "").strip()
+            if clean_err:
+                parts.append(f"stderr: {clean_err[:300]}")
+            if parts:
+                raise Stop(EXIT_INFRA, f"agy не вернул текст ответа: {'; '.join(parts)} (см. {cur_tag}.jsonl)")
+            raise Stop(EXIT_INFRA, "agy не вернул текст ответа (см. сырой лог)")
+        return sid, text
 
 
 def exec_claude(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read_paths=()):
@@ -3864,13 +3980,16 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None, ext
             return *invoke(prompt, tag, session, ttl=title), tag
         except Transient as e:
             # Обрыв потока провайдера («stream ended without finish_reason») — не повод терять ход и контекст:
-            # один повтор в той же сессии. Сессии ещё нет (сбой до первого события) — тот же промпт заново.
-            again = e.sid or session
+            # один повтор в той же сессии. Сессии ещё нет (сбой до первого события) или ход не стартовал
+            # (e.resend_prompt) — отправляем исходный prompt заново.
+            again = e.sid if e.resend_prompt else (e.sid or session)
+            resend_prompt = e.resend_prompt or not again
+            next_prompt = (e.retry_prompt if e.retry_prompt is not None else prompt) if resend_prompt else RETRY_NUDGE
             log(f"  {e.reason}; повтор хода через {RETRY_PAUSE} с" + (" в той же сессии" if again else ""))
             RUN["retries"] += 1
             try:
                 time.sleep(RETRY_PAUSE)
-                return *invoke(RETRY_NUDGE if again else prompt, f"{tag}-retry", again,
+                return *invoke(next_prompt, f"{tag}-retry", again,
                                ttl=None if again else title), f"{tag}-retry"
             except Transient as e2:
                 if transport == "opencode" and e2.sid:
@@ -3959,7 +4078,22 @@ def _agy_degraded_model_catalog(text):
     return 0 < len(models) <= 2
 
 
-def is_transient_review_error(msg, agent):
+def _agy_transient_model_error(text, *, num_turns=None):
+    """True для транзиентной деградации каталога моделей agy (`invalid model` / `not recognized`):
+    либо `Available models:` содержит <= 2 моделей, либо `Available models:` отсутствует и строго `num_turns == 0`."""
+    s = str(text or "")
+    if OTHER_NON_TRANSIENT_ERR_RE.search(s):
+        return False
+    if not re.search(r"(?i)(invalid model|not recognized)", s):
+        return False
+    if _agy_degraded_model_catalog(s):
+        return True
+    if re.search(r"(?i)available models:", s):
+        return False
+    return num_turns == 0 and not isinstance(num_turns, bool)
+
+
+def is_transient_review_error(msg, agent, *, num_turns=None):
     """Классифицирует сбой первичного вызова ревьюера: допускает 1 повтор только на транзиентных ошибках."""
     text = str(msg or "")
     low = text.lower()
@@ -3967,7 +4101,7 @@ def is_transient_review_error(msg, agent):
         return False
     if OTHER_NON_TRANSIENT_ERR_RE.search(text):
         return False
-    if agent == "agy" and _agy_degraded_model_catalog(text):
+    if agent == "agy" and _agy_transient_model_error(text, num_turns=num_turns):
         return True
     if NON_TRANSIENT_ERR_RE.search(text):
         return False
@@ -4004,7 +4138,7 @@ def _with_review_retry(agent, tag, sink, fn):
     try:
         return fn(tag)
     except Stop as e:
-        if e.code != EXIT_INFRA or not is_transient_review_error(e.reason, agent):
+        if e.code != EXIT_INFRA or not is_transient_review_error(e.reason, agent, num_turns=e.num_turns):
             raise
         if sink is not None and sink.get("cancelled"):
             raise
@@ -4109,12 +4243,7 @@ def _is_command_only_denied(data):
         return False
     raw = data.get("denied_actions")
     denied = raw if isinstance(raw, list) else ([raw] if raw else [])
-    if not denied:
-        return False
-    return all(
-        (isinstance(a, dict) and a.get("action") == "command") or a == "command"
-        for a in denied
-    )
+    return _only_denied_action(denied, "command")
 
 
 def _agy_raw(prompt, out_dir, tag, model, extra, sink, diag=None):
@@ -4241,7 +4370,7 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
                     parts.append(f"command={diag['denied_cmd'][:200]!r}")
                 if diag.get("tool_err"):
                     parts.append(f"TOOL_ERROR={diag['tool_err'][:300]!r}")
-            raise Stop(EXIT_INFRA, f"agy: {cur_tag}: " + ", ".join(parts))
+            raise Stop(EXIT_INFRA, f"agy: {cur_tag}: " + ", ".join(parts), num_turns=data.get("num_turns"))
         return text
 
     def primary(cur_tag):

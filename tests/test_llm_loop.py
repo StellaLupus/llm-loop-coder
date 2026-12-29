@@ -11558,3 +11558,564 @@ def test_extra_read_paths_limits_text_continue_and_worktree(dl, repo, tmp_path_f
     assert captured["args"].read_path == [str(plans), str(api_file)]
 
 
+@pytest.mark.parametrize("done_state", ["done", "DONE"])
+def test_exec_agy_read_file_denied_recovers_with_nonempty_response_and_delta_tokens(
+    dl, repo, tmp_path, monkeypatch, done_state
+):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-read-rec"}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 1, "step_type": "tool", "state": {done_state!r},
+        "tool_name": "read_file",
+        "tool_info": {{"parameters": {{"Path": "/outside/secret-plan.md"}}}}
+    }}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-read-rec", "status": "SUCCESS",
+        "response": "промежуточный текст до отказа",
+        "usage": {{"input_tokens": 100, "output_tokens": 20, "thinking_tokens": 5, "cache_read_tokens": 10}},
+        "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-read-rec"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-read-rec", "status": "SUCCESS",
+        "response": "итоговый отчёт без чтения внешнего файла",
+        "usage": {{"input_tokens": 150, "output_tokens": 45, "thinking_tokens": 15, "cache_read_tokens": 70}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / f"run-agy-read-rec-{done_state}"
+    run_dir.mkdir(parents=True)
+
+    sid, text = dl.exec_agy("реализуй задачу", run_dir, "impl")
+    assert (sid, text) == ("conv-read-rec", "итоговый отчёт без чтения внешнего файла")
+    assert counter.read_text() == "2"
+    assert dl.RUN["retries"] == 0
+    assert (run_dir / "impl.jsonl").is_file()
+    assert (run_dir / "impl-recover-1.jsonl").is_file()
+
+    # Токены учтены строго по дельте (без двойного счёта)
+    assert dl.RUN["executor_tokens"] == {
+        "input": 150, "output": 45, "reasoning": 15, "cache_read": 70, "cache_write": 0,
+    }
+    assert dl.RUN["tokens"] == dl.RUN["executor_tokens"]
+
+    args_calls = [blk.strip().splitlines() for blk in args_file.read_text().split("---\n") if blk.strip()]
+    assert "--conversation" not in args_calls[0]
+    assert "--conversation" in args_calls[1] and "conv-read-rec" in args_calls[1]
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert "/outside/secret-plan.md" in stdin_calls[1]
+    assert "shell" in stdin_calls[1].lower() or "cat" in stdin_calls[1].lower()
+
+
+def test_exec_agy_resets_last_denied_path_on_agent_response_and_records_outer_tag_background(
+    dl, repo, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-bg-rec"}}))
+    # Первый отклонённый read_file, затем agent_response должен его сбросить, затем новый отклонённый read_file
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 1, "step_type": "tool", "state": "DONE",
+        "tool_name": "read_file",
+        "tool_info": {{"parameters": {{"Path": "/stale/old-path.md"}}}}
+    }}}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 2, "step_type": "agent_response", "state": "DONE"
+    }}}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 3, "step_type": "tool", "state": "DONE",
+        "tool_name": "read_file",
+        "tool_info": {{"parameters": {{"AbsolutePath": "/fresh/real-denied.md"}}}}
+    }}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-bg-rec", "status": "SUCCESS", "response": "",
+        "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+    }}}}))
+elif c == 2:
+    # В догоне recover-1 запускается фоновая команда -> в RUN['background'] должен попасть внешний tag 'impl'
+    print(json.dumps({{"event": "init", "conversation_id": "conv-bg-rec"}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 4, "step_type": "tool", "state": "DONE",
+        "tool_name": "run_command",
+        "tool_info": {{
+            "parameters": {{"CommandLine": "pytest", "IsDaemon": True}},
+            "output": "Tool is running as a background task"
+        }}
+    }}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-bg-rec", "status": "SUCCESS", "response": "запустил в фоне",
+    }}}}))
+else:
+    # BACKGROUND_NUDGE из turn() -> impl-bg
+    print(json.dumps({{"event": "init", "conversation_id": "conv-bg-rec"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-bg-rec", "status": "SUCCESS", "response": "перезапустил в переднем плане",
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-bg-rec"
+    run_dir.mkdir(parents=True)
+
+    sid, text = dl.turn("задача", run_dir, "impl", "agy")
+    assert (sid, text) == ("conv-bg-rec", "перезапустил в переднем плане")
+    assert counter.read_text() == "3"
+    assert "impl" in dl.RUN["background"]
+    assert "impl-recover-1" not in dl.RUN["background"]
+    assert (run_dir / "impl-recover-1.jsonl").is_file()
+    assert (run_dir / "impl-bg.jsonl").is_file()
+
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert "/fresh/real-denied.md" in stdin_calls[1]
+    assert "/stale/old-path.md" not in stdin_calls[1]
+
+
+def test_exec_agy_read_file_denied_exhausts_two_recoveries_and_fails_infra(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+print(json.dumps({{"event": "init", "conversation_id": "conv-exhaust-rf"}}))
+print(json.dumps({{"event": "step_update", "step_update": {{
+    "step_index": c, "step_type": "tool", "state": "DONE",
+    "tool_name": "read_file",
+    "tool_info": {{"parameters": {{"path": f"/forbidden/file-{{c}}.txt"}}}}
+}}}}))
+print(json.dumps({{"event": "result", "result": {{
+    "conversation_id": "conv-exhaust-rf", "status": "SUCCESS", "response": "пробую снова",
+    "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-rf-exhaust"
+    run_dir.mkdir(parents=True)
+
+    with pytest.raises(dl.Stop) as exc:
+        dl.exec_agy("задача", run_dir, "impl")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert counter.read_text() == str(1 + dl.AGY_DENIED_READ_RECOVERIES)
+    assert dl.RUN["retries"] == 0
+    assert (run_dir / "impl-recover-1.jsonl").is_file()
+    assert (run_dir / "impl-recover-2.jsonl").is_file()
+    assert "denied_actions=read_file" in exc.value.reason
+    assert "/forbidden/file-3.txt" in exc.value.reason
+
+
+@pytest.mark.parametrize("action,sandbox,expect_hint", [
+    ("write_file", False, False),
+    ("command", True, True),
+])
+def test_exec_agy_non_read_denied_with_nonempty_response_is_immediate_infra(
+    dl, repo, tmp_path, monkeypatch, action, sandbox, expect_hint
+):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "AGY_SANDBOX", sandbox)
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    tool_name = "run_command" if action == "command" else "write_file"
+    params = {"CommandLine": "git commit -m x"} if action == "command" else {"Path": ".env"}
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+print(json.dumps({{"event": "init", "conversation_id": "conv-non-rf"}}))
+print(json.dumps({{"event": "step_update", "step_update": {{
+    "step_index": 1, "step_type": "tool", "state": "DONE",
+    "tool_name": {tool_name!r},
+    "tool_info": {{"parameters": {params!r}}}
+}}}}))
+print(json.dumps({{"event": "result", "result": {{
+    "conversation_id": "conv-non-rf", "status": "SUCCESS",
+    "response": "непустой промежуточный текст, который нельзя принимать за готовый отчёт",
+    "denied_actions": [{{"action": {action!r}, "display_name": "Tool"}}],
+}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / f"run-agy-non-rf-{action}"
+    run_dir.mkdir(parents=True)
+
+    with pytest.raises(dl.Stop) as exc:
+        dl.exec_agy("задача", run_dir, "impl")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert counter.read_text() == "1"
+    assert dl.RUN["retries"] == 0
+    assert not (run_dir / "impl-recover-1.jsonl").exists()
+    assert f"denied_actions={action}" in exc.value.reason
+    if expect_hint:
+        assert "LLM_LOOP_AGY_SANDBOX=0" in exc.value.reason
+        assert "git commit -m x" in exc.value.reason
+    else:
+        assert "LLM_LOOP_AGY_SANDBOX=0" not in exc.value.reason
+
+
+def test_agy_transient_model_error_cases(dl):
+    # Деградированный каталог (<= 2 моделей) -> True независимо от num_turns
+    assert dl._agy_transient_model_error(
+        "invalid model selection 'x'\nAvailable models:\n  Gemini 4 Hydrogen (High)",
+        num_turns=None,
+    )
+    assert dl._agy_transient_model_error(
+        "model 'x' not recognized. Available models: Model A, Model B",
+        num_turns=1,
+    )
+    # Нет Available models: и строго num_turns == 0 -> True
+    assert dl._agy_transient_model_error("invalid model selection 'x'", num_turns=0)
+    # Нет Available models: и num_turns is None / bool / > 0 -> False
+    assert not dl._agy_transient_model_error("invalid model selection 'x'", num_turns=None)
+    assert not dl._agy_transient_model_error("invalid model selection 'x'", num_turns=False)
+    assert not dl._agy_transient_model_error("invalid model selection 'x'", num_turns=1)
+    # Полный каталог (> 2 моделей) -> False даже при num_turns == 0
+    assert not dl._agy_transient_model_error(
+        "invalid model selection 'x'\nAvailable models: A, B, C",
+        num_turns=0,
+    )
+    # Не модельная ошибка -> False
+    assert not dl._agy_transient_model_error("quota exceeded", num_turns=0)
+
+
+def test_exec_agy_transient_model_error_num_turns_zero_resends_prompt_and_rolls_back_session(
+    dl, repo, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-dead-0"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "ERROR", "num_turns": 0,
+        "error": "invalid model selection 'gemini-neon-high'",
+    }}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-alive-1"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "SUCCESS", "response": "выполнено со второй попытки",
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-nt0"
+    run_dir.mkdir(parents=True)
+
+    # Сначала проверим напрямую exec_agy: откат RUN["session"] и Transient.resend_prompt=True
+    with pytest.raises(dl.Transient) as t_exc:
+        dl.exec_agy("исходная задача", run_dir, "impl-direct")
+    assert t_exc.value.resend_prompt is True
+    assert t_exc.value.sid is None
+    assert dl.RUN["session"] is None
+
+    # Сбросим счётчик и проверим полный цикл через turn()
+    counter.unlink()
+    args_file.unlink()
+    stdin_file.unlink()
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    sid, text = dl.turn("исходная задача", run_dir, "impl", "agy")
+    assert (sid, text) == ("conv-alive-1", "выполнено со второй попытки")
+    assert dl.RUN["retries"] == 1
+    assert dl.RUN["session"] == "conv-alive-1"
+
+    args_calls = [blk.strip().splitlines() for blk in args_file.read_text().split("---\n") if blk.strip()]
+    assert "--conversation" not in args_calls[0]
+    assert "--conversation" not in args_calls[1]
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert stdin_calls[1] == "исходная задача"
+    assert "сбоя связи" not in stdin_calls[1]
+
+
+@pytest.mark.parametrize("stderr_msg,should_retry", [
+    ("error: invalid model selection 'x'\nAvailable models:\n  Gemini 4 Hydrogen (High)\n", True),
+    ("error: invalid model selection 'typo-model'\n", False),
+])
+def test_exec_agy_no_result_no_init_model_error_retry_only_on_degraded_catalog(
+    dl, repo, tmp_path, monkeypatch, stderr_msg, should_retry
+):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    sys.stderr.write({stderr_msg!r})
+    sys.exit(1)
+print(json.dumps({{"event": "init", "conversation_id": "conv-ok"}}))
+print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "ок"}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / f"run-agy-noinit-{should_retry}"
+    run_dir.mkdir(parents=True)
+
+    if should_retry:
+        sid, text = dl.turn("задача с нуля", run_dir, "impl", "agy")
+        assert (sid, text) == ("conv-ok", "ок")
+        assert dl.RUN["retries"] == 1
+        stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+        assert stdin_calls[1] == "задача с нуля"
+    else:
+        with pytest.raises(dl.Stop) as exc:
+            dl.turn("задача с нуля", run_dir, "impl", "agy")
+        assert exc.value.code == dl.EXIT_INFRA
+        assert dl.RUN["retries"] == 0
+        assert counter.read_text() == "1"
+
+
+@pytest.mark.parametrize("err_msg,should_retry", [
+    ("invalid model selection 'x'", True),
+    ("invalid model selection 'x'\nAvailable models: A, B, C", False),
+])
+def test_review_agy_num_turns_zero_model_error_retry_vs_full_catalog(
+    dl, repo, tmp_path, monkeypatch, err_msg, should_retry
+):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "ERROR", "num_turns": 0, "error": {err_msg!r},
+    }}}}))
+else:
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "SUCCESS", "conversation_id": "conv-rev-ok",
+        "response": {REVIEW_OK!r},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = repo / ".llm-loop" / f"r-agy-nt0-{should_retry}"
+    run_dir.mkdir(parents=True)
+
+    if should_retry:
+        text = dl.review_agy("ревью", run_dir, "review-1")
+        assert text.endswith("VERDICT: APPROVE")
+        assert dl.RUN["retries"] == 1
+        assert (run_dir / "review-1-retry.raw.json").is_file()
+    else:
+        with pytest.raises(dl.Stop) as exc:
+            dl.review_agy("ревью", run_dir, "review-1")
+        assert exc.value.code == dl.EXIT_INFRA
+        assert exc.value.num_turns == 0
+        assert dl.RUN["retries"] == 0
+        assert counter.read_text() == "1"
+        assert not (run_dir / "review-1-retry.raw.json").exists()
+
+
+def test_exec_agy_transient_model_error_during_read_file_recovery_resends_nudge_not_task_prompt(
+    dl, repo, tmp_path, monkeypatch
+):
+    """F1: Transient с num_turns == 0 на impl-recover-1 повторяет AGY_READ_DENIED_NUDGE, а не исходный prompt."""
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rec-tr"}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 1, "step_type": "tool", "state": "ERROR",
+        "tool_name": "read_file",
+        "tool_info": {{"parameters": {{"Path": "/blocked/plan.md"}},
+                      "error": {{"type": "TOOL_ERROR", "message": "read denied"}}}}
+    }}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-tr", "status": "SUCCESS", "response": "",
+        "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+    }}}}))
+elif c == 2:
+    # На догоне impl-recover-1 падает каталог моделей с num_turns=0
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rec-tr"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-tr", "status": "ERROR", "num_turns": 0,
+        "error": "invalid model selection 'gemini-neon-high'",
+    }}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rec-tr"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-tr", "status": "SUCCESS",
+        "response": "догон успешен после повтора",
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-rec-transient"
+    run_dir.mkdir(parents=True)
+
+    sid, text = dl.turn("ПОЛНЫЙ ИСХОДНЫЙ ПРОМПТ ЗАДАЧИ", run_dir, "impl", "agy")
+    assert (sid, text) == ("conv-rec-tr", "догон успешен после повтора")
+    assert dl.RUN["retries"] == 1
+    assert counter.read_text() == "3"
+
+    args_calls = [blk.strip().splitlines() for blk in args_file.read_text().split("---\n") if blk.strip()]
+    assert "--conversation" in args_calls[2] and "conv-rec-tr" in args_calls[2]
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert "/blocked/plan.md" in stdin_calls[2]
+    assert "ПОЛНЫЙ ИСХОДНЫЙ ПРОМПТ ЗАДАЧИ" not in stdin_calls[2]
+
+
+def test_exec_agy_quota_with_warning_not_recognized_and_warning_catalog_do_not_retry(
+    dl, repo, tmp_path, monkeypatch
+):
+    """F2: квота + warning 'not recognized' при num_turns=0 и warning с Available models не ретраятся."""
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    assert not dl._agy_transient_model_error("quota exceeded; warning: flag not recognized", num_turns=0)
+    assert not dl._agy_transient_model_error("unauthorized; invalid model 'x'\nAvailable models: A", num_turns=0)
+
+    # 1) status=ERROR, num_turns=0, error="quota exceeded", stderr="warning: flag not recognized"
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    counter1 = tmp_path / "cnt1.txt"
+    beh1 = f"""
+c = int(open({str(counter1)!r}).read()) + 1 if os.path.exists({str(counter1)!r}) else 1
+open({str(counter1)!r}, 'w').write(str(c))
+sys.stderr.write("warning: flag not recognized\\n")
+print(json.dumps({{"event": "init", "conversation_id": "conv-q"}}))
+print(json.dumps({{"event": "result", "result": {{
+    "status": "ERROR", "num_turns": 0, "error": "quota exceeded",
+}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "a1.txt", tmp_path / "s1.txt", beh1))
+    run_dir1 = dl.RUNS / "run-agy-quota-warn"
+    run_dir1.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc1:
+        dl.turn("задача", run_dir1, "impl", "agy")
+    assert exc1.value.code == dl.EXIT_INFRA
+    assert dl.RUN["retries"] == 0
+    assert counter1.read_text() == "1"
+
+    # 2) result is None, stderr имеет warning-блок с Available models: A, но реальная ошибка — опечатка без каталога
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    counter2 = tmp_path / "cnt2.txt"
+    beh2 = f"""
+c = int(open({str(counter2)!r}).read()) + 1 if os.path.exists({str(counter2)!r}) else 1
+open({str(counter2)!r}, 'w').write(str(c))
+sys.stderr.write("warning: deprecated\\n  Available models: A\\nFix: update\\nerror: invalid model selection 'typo'\\n")
+sys.exit(1)
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "a2.txt", tmp_path / "s2.txt", beh2))
+    run_dir2 = dl.RUNS / "run-agy-warn-cat"
+    run_dir2.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc2:
+        dl.turn("задача", run_dir2, "impl", "agy")
+    assert exc2.value.code == dl.EXIT_INFRA
+    assert dl.RUN["retries"] == 0
+    assert counter2.read_text() == "1"
+
+
+def test_exec_agy_preserves_tool_error_across_agent_response_and_rollback_state_json(
+    dl, repo, tmp_path, monkeypatch
+):
+    """F3, F4, F5: сохранение TOOL_ERROR после agent_response; откат RUN['session'] и state.json (None и conv-old);
+    ev_type='error' с деградированным каталогом; смешанный denied_actions и пустой sid."""
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+
+    # F3: write_file TOOL_ERROR -> agent_response -> result с denied_actions сохраняет TOOL_ERROR
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    beh_f3 = (
+        'print(json.dumps({"event": "init", "conversation_id": "conv-f3"}))\n'
+        'print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", '
+        '"tool_name": "write_file", "state": "ERROR", '
+        '"tool_info": {"error": {"type": "TOOL_ERROR", "message": "policy blocked write"}}}}))\n'
+        'print(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "state": "DONE"}}))\n'
+        'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "пытался записать", '
+        '"denied_actions": [{"action": "write_file", "display_name": "Edit"}]}}))\n'
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "a3.txt", tmp_path / "s3.txt", beh_f3))
+    run_dir3 = dl.RUNS / "run-agy-f3"
+    run_dir3.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc3:
+        dl.exec_agy("задача", run_dir3, "impl")
+    assert exc3.value.code == dl.EXIT_INFRA
+    assert "policy blocked write" in exc3.value.reason
+
+    # F4 + state.json: откат RUN['session'] и state.json при session=None и при session="conv-old"
+    beh_f4 = (
+        'print(json.dumps({"event": "init", "conversation_id": "conv-new-dead"}))\n'
+        'print(json.dumps({"event": "result", "result": {"status": "ERROR", "num_turns": 0, '
+        '"error": "invalid model selection \'x\'"}}))\n'
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "a4.txt", tmp_path / "s4.txt", beh_f4))
+    run_dir4 = dl.RUNS / "run-agy-f4"
+    run_dir4.mkdir(parents=True)
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Transient) as exc4a:
+        dl.exec_agy("задача", run_dir4, "impl-a", session=None)
+    assert exc4a.value.sid is None and exc4a.value.resend_prompt is True
+    assert dl.RUN["session"] is None
+    assert json.loads((run_dir4 / "state.json").read_text())["session"] is None
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Transient) as exc4b:
+        dl.exec_agy("задача", run_dir4, "impl-b", session="conv-old")
+    assert exc4b.value.sid == "conv-old" and exc4b.value.resend_prompt is True
+    assert dl.RUN["session"] == "conv-old"
+    assert json.loads((run_dir4 / "state.json").read_text())["session"] == "conv-old"
+
+    # F5: ev_type="error" с деградированным каталогом до init -> ретрай с исходным prompt
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    cnt_err = tmp_path / "cnt-err.txt"
+    beh_err = f"""
+c = int(open({str(cnt_err)!r}).read()) + 1 if os.path.exists({str(cnt_err)!r}) else 1
+open({str(cnt_err)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "error", "error": {{"message": "invalid model 'x'\\nAvailable models: ModelA"}}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-ev-ok"}}))
+    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "ок после error"}}}}))
+"""
+    args_e, stdin_e = tmp_path / "ae.txt", tmp_path / "se.txt"
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_e, stdin_e, beh_err))
+    run_dir5 = dl.RUNS / "run-agy-ev-err"
+    run_dir5.mkdir(parents=True)
+    sid5, text5 = dl.turn("задача ev", run_dir5, "impl", "agy")
+    assert (sid5, text5) == ("conv-ev-ok", "ок после error")
+    assert dl.RUN["retries"] == 1
+    stdin_e_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_e.read_text().split("---\n") if blk.strip()]
+    assert stdin_e_calls[1] == "задача ev"
+
+    # F5: смешанный denied_actions (read_file + write_file) и пустой conversation_id -> немедленный INFRA без догона
+    for case_name, cid, denied in (
+        ("mixed", "conv-mix", [{"action": "read_file"}, {"action": "write_file"}]),
+        ("no-sid", "", [{"action": "read_file"}]),
+    ):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        cnt_m = tmp_path / f"cnt-{case_name}.txt"
+        beh_m = f"""
+c = int(open({str(cnt_m)!r}).read()) + 1 if os.path.exists({str(cnt_m)!r}) else 1
+open({str(cnt_m)!r}, 'w').write(str(c))
+if {cid!r}:
+    print(json.dumps({{"event": "init", "conversation_id": {cid!r}}}))
+print(json.dumps({{"event": "result", "result": {{
+    "conversation_id": {cid!r}, "status": "SUCCESS", "response": "текст",
+    "denied_actions": {denied!r},
+}}}}))
+"""
+        fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / f"a-{case_name}.txt", tmp_path / f"s-{case_name}.txt", beh_m))
+        rd = dl.RUNS / f"run-agy-{case_name}"
+        rd.mkdir(parents=True)
+        with pytest.raises(dl.Stop) as exc_m:
+            dl.exec_agy("задача", rd, "impl")
+        assert exc_m.value.code == dl.EXIT_INFRA
+        assert cnt_m.read_text() == "1"
+        assert not (rd / "impl-recover-1.jsonl").exists()
+
+
+
+
