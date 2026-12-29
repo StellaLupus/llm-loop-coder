@@ -7140,6 +7140,9 @@ def can_skip_impl_on_continue(prev_dir, prev, args, cur_tree):
             return False
         impl_tree, checks_tree = prev.get("impl_tree"), prev.get("checks_tree")
         return bool(impl_tree) and bool(checks_tree) and impl_tree == checks_tree == cur_tree
+    if status == "OPEN" and prev.get("short_circuit") == "flake_check":
+        impl_tree = prev.get("impl_tree")
+        return bool(impl_tree) and cur_tree == impl_tree
     return False
 
 

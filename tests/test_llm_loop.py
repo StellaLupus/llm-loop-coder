@@ -6254,6 +6254,61 @@ def test_fast_continue_safety_matrix(dl, repo, monkeypatch, case, expect_skip):
     assert dl.can_skip_impl_on_continue(prev_dir, prev, args, cur_tree) is expect_skip
 
 
+@pytest.mark.parametrize("case,expect_skip", [
+    ("open_flake_check_ok", True),
+    ("open_without_flake_check", False),
+    ("open_other_short_circuit", False),
+    ("open_flake_check_rounds_1", False),
+    ("open_flake_check_with_note", False),
+    ("open_flake_check_no_impl_tree", False),
+    ("open_flake_check_no_impl_tree_with_checks_tree", False),
+    ("open_flake_check_tree_mismatch", False),
+    ("open_flake_check_no_session", False),
+    ("open_flake_check_no_impl_md", False),
+    ("open_flake_check_aborted_session", False),
+])
+def test_can_skip_impl_on_continue_flake_check_matrix(dl, repo, case, expect_skip):
+    prev_dir = repo / ".llm-loop" / f"prev-flake-{case}"
+    prev_dir.mkdir(parents=True)
+    (prev_dir / "impl.md").write_text("report")
+    tree = "aaa111"
+    cur_tree = tree
+    prev = {
+        "status": "OPEN",
+        "short_circuit": "flake_check",
+        "rounds": 0,
+        "checks_rc": 1,
+        "session": "conv-1",
+        "impl_tree": tree,
+        "checks_tree": None,
+    }
+    note = ""
+    if case == "open_without_flake_check":
+        prev["short_circuit"] = None
+    elif case == "open_other_short_circuit":
+        prev["short_circuit"] = "clarify"
+    elif case == "open_flake_check_rounds_1":
+        prev["rounds"] = 1
+    elif case == "open_flake_check_with_note":
+        note = "пояснение"
+    elif case == "open_flake_check_no_impl_tree":
+        prev["impl_tree"] = None
+    elif case == "open_flake_check_no_impl_tree_with_checks_tree":
+        prev["impl_tree"] = None
+        prev["checks_tree"] = tree
+    elif case == "open_flake_check_tree_mismatch":
+        cur_tree = "bbb222"
+    elif case == "open_flake_check_no_session":
+        prev["session"] = ""
+    elif case == "open_flake_check_no_impl_md":
+        (prev_dir / "impl.md").unlink()
+    elif case == "open_flake_check_aborted_session":
+        (prev_dir / "impl.session.json").write_text("{}")
+
+    args = ns(note=note)
+    assert dl.can_skip_impl_on_continue(prev_dir, prev, args, cur_tree) is expect_skip
+
+
 def test_review_agy_streaming_writes_raw_and_timeout_keeps_partial(dl, repo, tmp_path, monkeypatch):
     monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
     monkeypatch.setattr(dl, "REVIEW_MODEL", "")
@@ -6690,6 +6745,181 @@ def test_pipeline_fast_resume_after_review_1_safety(dl, repo, monkeypatch):
     assert "r2:review-1" in review_calls
     res2 = result_of(dl)
     assert res2["checks_reused_from"] == prev_dir.name
+
+
+def test_pipeline_fast_resume_after_flake_check_passes(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "opencode:p/m")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    monkeypatch.setattr(dl, "REUSE_GREEN_CHECKS", True)
+    turn_calls, check_calls, review_prompts = [], [], []
+
+    # 1-й запуск: impl -> checks-0 падает -> checks-0-fix1 не меняет дерево -> OPEN (flake_check, rounds=0)
+    def fake_checks1(out_dir, tag):
+        check_calls.append(f"r1:{tag}")
+        (out_dir / f"{tag}.log").write_text("flaky fail\n")
+        dl.RUN["checks_rc"] = 1
+        return 1, "flaky fail"
+
+    def fake_turn1(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append(f"r1:{tag}")
+        dl.RUN["session"] = "ses-flake"
+        dl.RUN["impl_transport"] = "opencode"
+        if tag == "impl":
+            (repo / "a.txt").write_text("v2\n")
+            return "ses-flake", "impl report body"
+        return "ses-flake", "flake fix1 report: ничего не менял"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks1)
+    monkeypatch.setattr(dl, "turn", fake_turn1)
+    monkeypatch.setattr(dl, "claude", lambda *a, **kw: pytest.fail("ревью не должно запускаться при флейке"))
+    rc1 = dl.run(ns(rounds=2))
+    assert rc1 == dl.EXIT_OPEN
+    prev_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+    prev = json.loads((prev_dir / "result.json").read_text())
+    assert prev["status"] == "OPEN"
+    assert prev["short_circuit"] == "flake_check"
+    assert prev["rounds"] == 0
+    assert prev["checks_rc"] == 1
+    assert prev["impl_tree"]
+    assert turn_calls == ["r1:impl", "r1:checks-0-fix1"]
+    assert check_calls == ["r1:checks-0"]
+
+    # 2-й запуск: --continue без --note пропускает impl, переносит impl.md и prev-checks-0-fix1.md,
+    # сразу запускает checks-0 (зелёные) -> review-1 -> PASS
+    turn_calls.clear()
+    check_calls.clear()
+
+    def fake_checks2(out_dir, tag):
+        check_calls.append(f"r2:{tag}")
+        (out_dir / f"{tag}.log").write_text("ok\n")
+        dl.RUN["checks_rc"] = 0
+        return 0, "ok"
+
+    def fake_review2(prompt, od, tag):
+        review_prompts.append((tag, prompt))
+        return APPROVE
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks2)
+    monkeypatch.setattr(dl, "turn", lambda *a, **kw: (turn_calls.append("unexpected"), ("s", "x"))[1])
+    monkeypatch.setattr(dl, "claude", fake_review2)
+    rc2 = dl.run(ns(cont=str(prev_dir), task=None, rounds=2))
+    assert rc2 == dl.EXIT_PASS
+    assert turn_calls == []
+    assert check_calls == ["r2:checks-0"]
+    assert len(review_prompts) == 1 and review_prompts[0][0] == "review-1"
+    assert "impl report body" in review_prompts[0][1]
+    assert "flake fix1 report: ничего не менял" in review_prompts[0][1]
+    run2_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+    assert run2_dir != prev_dir
+    assert (run2_dir / "impl.md").read_text() == "impl report body"
+    assert (run2_dir / "prev-checks-0-fix1.md").read_text() == "flake fix1 report: ничего не менял"
+    res2 = result_of(dl)
+    assert res2["status"] == "PASS"
+    assert res2["continued_from"] == prev_dir.name
+
+
+def test_pipeline_fast_resume_after_flake_check_fixes_in_saved_session(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "opencode:p/m")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    turn_calls, check_calls = [], []
+
+    def fake_checks1(out_dir, tag):
+        (out_dir / f"{tag}.log").write_text("red\n")
+        dl.RUN["checks_rc"] = 1
+        return 1, "red"
+
+    def fake_turn1(prompt, od, tag, model, session=None, title=None, unlock=None):
+        dl.RUN["session"] = "ses-keep"
+        dl.RUN["impl_transport"] = "opencode"
+        if tag == "impl":
+            (repo / "a.txt").write_text("v2\n")
+            return "ses-keep", "impl ok"
+        return "ses-keep", "no changes"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks1)
+    monkeypatch.setattr(dl, "turn", fake_turn1)
+    monkeypatch.setattr(dl, "claude", lambda *a, **kw: pytest.fail("no review"))
+    assert dl.run(ns(rounds=2)) == dl.EXIT_OPEN
+    prev_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+
+    # На --continue checks-0 снова красный, но checks-0-fix1 в сохранённой сессии чинит код -> зелёные -> PASS
+    def fake_checks2(out_dir, tag):
+        check_calls.append(tag)
+        if tag == "checks-0":
+            (out_dir / f"{tag}.log").write_text("still red\n")
+            dl.RUN["checks_rc"] = 1
+            return 1, "still red"
+        (out_dir / f"{tag}.log").write_text("green\n")
+        dl.RUN["checks_rc"] = 0
+        return 0, "green"
+
+    def fake_turn2(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append((tag, session))
+        dl.RUN["session"] = session or "new-ses"
+        dl.RUN["impl_transport"] = "opencode"
+        (repo / "a.txt").write_text("v3-fixed\n")
+        return dl.RUN["session"], "fixed red check"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks2)
+    monkeypatch.setattr(dl, "turn", fake_turn2)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: APPROVE)
+    assert dl.run(ns(cont=str(prev_dir), task=None, rounds=2)) == dl.EXIT_PASS
+    assert turn_calls == [("checks-0-fix1", "ses-keep")]
+    assert check_calls == ["checks-0", "checks-0-fix1"]
+
+
+def test_pipeline_continue_after_flake_check_in_round_1_runs_impl(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "opencode:p/m")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    turn_calls = []
+
+    def fake_checks1(out_dir, tag):
+        if tag == "checks-0":
+            (out_dir / f"{tag}.log").write_text("ok\n")
+            dl.RUN["checks_rc"] = 0
+            return 0, "ok"
+        (out_dir / f"{tag}.log").write_text("flaky r1\n")
+        dl.RUN["checks_rc"] = 1
+        return 1, "flaky r1"
+
+    def fake_turn1(prompt, od, tag, model, session=None, title=None, unlock=None):
+        dl.RUN["session"] = "ses-r1"
+        dl.RUN["impl_transport"] = "opencode"
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "ses-r1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("v2\n")
+            return "ses-r1", "FINDING F1: FIXED — a.txt"
+        return "ses-r1", "нужно решение: флейк в checks-1"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks1)
+    monkeypatch.setattr(dl, "turn", fake_turn1)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: CHANGES if tag == "review-1" else pytest.fail("no val"))
+    assert dl.run(ns(rounds=2)) == dl.EXIT_OPEN
+    prev_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+    prev = json.loads((prev_dir / "result.json").read_text())
+    assert prev["status"] == "OPEN"
+    assert prev["short_circuit"] == "flake_check"
+    assert prev["rounds"] == 1
+
+    # На --continue при rounds > 0 ход impl обязателен
+    def fake_checks2(out_dir, tag):
+        (out_dir / f"{tag}.log").write_text("ok\n")
+        dl.RUN["checks_rc"] = 0
+        return 0, "ok"
+
+    def fake_turn2(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append(tag)
+        dl.RUN["session"] = "ses-r1"
+        dl.RUN["impl_transport"] = "opencode"
+        return "ses-r1", "re-verified"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks2)
+    monkeypatch.setattr(dl, "turn", fake_turn2)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: APPROVE)
+    assert dl.run(ns(cont=str(prev_dir), task=None, rounds=2)) == dl.EXIT_PASS
+    assert turn_calls == ["impl"]
 
 
 def test_review_prompt_and_task_scope_cohesion_and_placeholders(dl):

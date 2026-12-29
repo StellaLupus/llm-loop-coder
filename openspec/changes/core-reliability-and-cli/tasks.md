@@ -15,7 +15,7 @@
 
 ## 3. Быстрое продолжение `--continue` после `flake_check` (`rounds == 0`)
 
-- [ ] 3.1 Расширить `can_skip_impl_on_continue()` на `status == "OPEN"` с `short_circuit == "flake_check"` при `rounds == 0` и неизменённом `impl_tree` (сохраняя строгий fail-closed `green_checks()` и обязательный ход исполнителя на `rounds > 0` / `SAFETY` вне `review-1`); проверить интеграционными тестами на заглушках.
+- [x] 3.1 Расширить `can_skip_impl_on_continue()` на `status == "OPEN"` с `short_circuit == "flake_check"` при `rounds == 0` и неизменённом `impl_tree` (сохраняя строгий fail-closed `green_checks()` и обязательный ход исполнителя на `rounds > 0` / `SAFETY` вне `review-1`); проверить интеграционными тестами на заглушках.
 
 ## 4. Эргономика CLI для оркестратора (`-C`, `show`, `config`, `--scope`, коды возврата)
 
