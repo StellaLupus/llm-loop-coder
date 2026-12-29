@@ -196,7 +196,7 @@ EPIC_TRANSPORTS = ("claude", "opencode", "agy")
 DEFAULT_CLAUDE_REVIEW_MODEL = "claude-sonnet-5-5"
 
 # Ревьюер читает, но не пишет и не собирает: сборка и тесты — шаг проверки.
-REVIEWER_TOOLS = "Read,Grep,Glob,Skill,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)"
+REVIEWER_TOOLS = "Read,Grep,Glob,Skill,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git ls-files:*)"
 REVIEWER_DENY = ("Edit,Write,NotebookEdit,"
                  "Bash(*>*),Bash(*<*),Bash(*|*),Bash(*;*),Bash(*&*),Bash(*`*),Bash(*$*),"
                  "Bash(*\n*),Bash(*\r*)")
@@ -234,8 +234,7 @@ IMPL_PROMPT = """{task}
   Если без этой правки задачу не решить, оставь её и напиши в отчёте «нужно решение: …».
 - Не запускай команды в фоне (background): ход закончится, не дождавшись их, и результата ты не увидишь.
   Долгие команды запускай в переднем плане с достаточным timeout.
-- Во время работы гоняй точечные тесты по затронутому с ограничением времени (`timeout 120 ...`), чтобы зависший тест не блокировал весь ход. Полные проверки (`{check_cmd}`) не запускай:
-  сразу после твоего хода конвейер прогонит их сам и, если они красные, вернёт тебе лог на исправление.
+- Во время работы гоняй только точечные тесты по затронутому с ограничением времени (`timeout 120 ...`), чтобы зависший тест не блокировал весь ход. Полные проверки (`{check_cmd}`), полные сьюты и линтеры (`cargo clippy`, `mypy`, нефильтрованный `pytest`, `cargo test --workspace` и т.п.) не запускай — это правило перекрывает требования вроде `verification-before-completion`: сразу после твоего хода конвейер прогонит полные проверки сам и, если они красные, вернёт тебе лог на исправление.
 {rules}- В конце дай отчёт: что изменено (файлы), какие команды запускал и с каким результатом, что осталось недоделанным.
 """
 
@@ -300,7 +299,7 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 Правила:
 - Только чтение. Ничего не правь, сборку и тесты не запускай — их гоняют отдельно.
 - MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты.
-- Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк, всегда передавая `EndLine >= StartLine` — он сам показывает размер и число строк); абсолютные пути к файлам проекта передавай внутри фактического корня рабочего дерева (`ROOT`, если указан worktree — не читай файлы из основного репозитория). Не используй в shell `wc`, `cat`, `head`, `tail`, `nl`, `sed`, `awk`, `find`, `bash -c` и запуск сборки/тестов (включая мутационные прогоны из skill). Не запускай дублирующие `git status`, `git diff --stat` и `git log` — сводка изменений и diff уже даны в этом промпте и патчах (в гейт-режиме — также список коммитов). В shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep`, `rg`, `grep`, `ls`) без пайпов и редиректов: любая команда вне списка может немедленно прервать сессию.
+- Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк, всегда передавая `EndLine >= StartLine` — он сам показывает размер и число строк); абсолютные пути к файлам проекта передавай внутри фактического корня рабочего дерева (`ROOT`, если указан worktree — не читай файлы из основного репозитория). Не используй в shell `wc`, `cat`, `head`, `tail`, `nl`, `sed`, `awk`, `find`, `bash -c` и запуск сборки/тестов (включая мутационные прогоны из skill). Не запускай дублирующие `git status`, `git diff --stat` и `git log` — сводка изменений и diff уже даны в этом промпте и патчах (в гейт-режиме — также список коммитов). В shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep/ls-files`, `rg`, `grep`, `ls`) без пайпов и редиректов (альтернацию `|` в поиске бери в кавычки: `rg -n "a|b"`, чтобы shell не воспринял `|` как пайп): любая команда вне списка может немедленно прервать сессию.
 - Если задача ссылается на спеку, сценарии или документацию, сверь поведение с ними.
 - Если diff ослабляет, отключает или удаляет существующие тесты или проверки вместо исправления причины — это blocker/major.
 - Каждая находка: id (F1, F2, ...), severity (blocker|major|minor|nit), file:line, в чём проблема,
@@ -325,8 +324,7 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 RESPOND_PROMPT = """Ниже независимое ревью твоей работы. Загрузи skill `{respond_skill}` инструментом загрузки skills своего клиента и следуй ему:
 проверь каждую находку по коду, классифицируй (valid / partially valid / invalid / needs clarification),
 исправляй только валидные, невалидные отклоняй с доказательством. Без «отличное замечание» без правки за ним.
-Не делай commit / push, команды не запускай в фоне. После правок прогони точечные проверки по затронутому;
-полные проверки проекта конвейер прогонит сам и вернёт лог, если они красные.
+Не делай commit / push, команды не запускай в фоне. После правок гоняй только точечные тесты по затронутому с ограничением времени (`timeout 120 ...`). Полные сьюты и линтеры (`cargo clippy`, `mypy`, нефильтрованный `pytest`, `cargo test --workspace` и т.п.) не запускай — это правило перекрывает требования вроде `verification-before-completion`: полные проверки проекта конвейер прогонит сам и вернёт лог, если они красные.
 Закончи списком, по строке на каждую находку, строго в формате:
 `FINDING F1: FIXED — файл`
 `FINDING F2: REJECTED — причина и доказательство`
@@ -395,7 +393,7 @@ VALIDATE_PROMPT = """Ты независимый валидатор. Загру�
 Результат проверок проекта (`{check_cmd}`), код возврата {check_rc}:
 {check_tail}
 
-{outside}Правила: только чтение; пиши на языке задачи. MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты. Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк, всегда передавая `EndLine >= StartLine` — он сам показывает число строк); абсолютные пути к файлам проекта передавай внутри фактического корня рабочего дерева (`ROOT`, если указан worktree — не читай файлы из основного репозитория). Не запускай дублирующие `git status`, `git diff --stat` и `git log` — сводка правок и патчи уже даны выше. Не запускай сборку/тесты (`cargo`, `pytest` и т.п.), `bash -c`, `wc`, `nl`, `sed`, `awk`, `cat`, `head`/`tail`, `find` — в shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep`, `rg`, `grep`, `ls`) без пайпов и редиректов, иначе сессия может немедленно прерваться. Незакрытые пункты и новые проблемы — в том же формате (id, severity, file:line, суть, доказательство, исправление); новые находки нумеруй в серии `F<n>` (продолжая существующую нумерацию из ревью, без произвольных префиксов).
+{outside}Правила: только чтение; пиши на языке задачи. MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты. Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк, всегда передавая `EndLine >= StartLine` — он сам показывает число строк); абсолютные пути к файлам проекта передавай внутри фактического корня рабочего дерева (`ROOT`, если указан worktree — не читай файлы из основного репозитория). Не запускай дублирующие `git status`, `git diff --stat` и `git log` — сводка правок и патчи уже даны выше. Не запускай сборку/тесты (`cargo`, `pytest` и т.п.), `bash -c`, `wc`, `nl`, `sed`, `awk`, `cat`, `head`/`tail`, `find` — в shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep/ls-files`, `rg`, `grep`, `ls`) без пайпов и редиректов (альтернацию `|` в поиске бери в кавычки: `rg -n "a|b"`, чтобы shell не воспринял `|` как пайп), иначе сессия может немедленно прерваться. Незакрытые пункты и новые проблемы — в том же формате (id, severity, file:line, суть, доказательство, исправление); новые находки нумеруй в серии `F<n>` (продолжая существующую нумерацию из ревью, без произвольных префиксов).
 Критерий вердикта согласован с ревью: только `blocker` и `major` (и красные проверки) блокируют `VERDICT: PASS`; оставшиеся или новые `minor`/`nit` выноси в `NONBLOCKING:` и не блокируй ими `VERDICT: PASS`. Если проверки красные, PASS невозможен.
 Третья с конца строка строго `NONBLOCKING: F3,F5` (id оставшихся или новых `minor`/`nit`, не мешающих PASS) или `NONBLOCKING: none`.
 Предпоследняя строка строго `OPEN_FINDINGS: F1,F3` (id незакрытых или новых `blocker`/`major`, включая необоснованные отказы) или `OPEN_FINDINGS: none`.
@@ -507,7 +505,7 @@ _GIT_GUARD_DIR = None
 
 def git_guard_dir():
     """Каталог с read-only обёртками `git` и `rg` для процессов ревьюера. Git-команды в allow-правилах модели
-    (`git diff/log/show/status/grep`) принимают `--output=<файл>`, `--ext-diff`, `--textconv`, `--no-index` и
+    (`git diff/log/show/status/grep/ls-files`) принимают `--output=<файл>`, `--ext-diff`, `--textconv`, `--no-index` и
     `-O`/`--open-files-in-pager`, а `rg` — `--pre`, `--hostname-bin`, `-z`/`--search-zip` и `RIPGREP_CONFIG_PATH`:
     через них prompt-injected ревьюер записал бы файл, выполнил внешнюю программу или прочитал файлы вне
     репозитория. Обёртки ставятся первыми в PATH только у ревьюера. Служебные read-only вызовы клиентов
@@ -1773,11 +1771,11 @@ def executor_claude_args(out_dir, unlock=(), model="", session=None, mcp_config_
 
 def reviewer_config(mcp=()):
     """Запреты ревьюера в opencode (review_transport=opencode): только чтение. Правки запрещены целиком,
-    shell — только git diff/log/show/status (побеждает последнее совпавшее правило); MCP, execute, question,
+    shell — только git diff/log/show/status/ls-files (побеждает последнее совпавшее правило); MCP, execute, question,
     subagent и сеть закрыты — ревьюер не спрашивает пользователя и не запускает пишущих субагентов.
     Как и у исполнителя, окончательная защита — check_guards вокруг хода, а не доверие к промпту."""
     perm = {"bash": {"*": "deny", "git diff*": "allow", "git log*": "allow", "git show*": "allow",
-                     "git status*": "allow"},
+                     "git status*": "allow", "git ls-files*": "allow"},
             "edit": {"*": "deny"}}
     for pattern in SHELL_METACHAR_PATTERNS:  # последнее совпавшее правило побеждает: редиректы/пайпы — deny
         perm["bash"][pattern] = "deny"
@@ -2599,7 +2597,10 @@ def limits_text(args, extra_read_paths=()):
              + f" (отслеживаемые шаблоны {', '.join('*' + s for s in TEMPLATE_SUFFIXES)}, например .env.example, "
                "править можно).",
              f"- Внешние пути только для чтения (read-only): {', '.join(str(p) for p in extra_read_paths)} "
-             "(запись в них и чтение их `.git` запрещены)." if extra_read_paths else ""]
+             "(запись в них и чтение их `.git` запрещены)." if extra_read_paths else "",
+             (f"- Разрешённые MCP-серверы: {', '.join(sorted(EXECUTOR_MCP_ALLOW))} (остальные MCP-серверы отключены)."
+              if EXECUTOR_MCP_ALLOW else
+              "- MCP-серверы в этом запуске отключены — не трать шаги на их вызов.")]
     return "".join(line + "\n" for line in lines if line)
 
 
@@ -3246,8 +3247,22 @@ def check_guards(head, before, out_dir, step=None, role="executor", json_before=
         RUN["safety_step"] = step
         RUN["safety_role"] = role
         details = [_format_touched_path(k, before, after, json_before) for k in touched[:10]]
+        dev_clone_hint = ""
+        tool = Path(__file__).resolve().parent.parent
+        if (tool / ".git").exists():
+            def _in_dev_clone(key):
+                try:
+                    return _resolve_protected_key(key).resolve().is_relative_to(tool)
+                except (OSError, RuntimeError):
+                    return False
+
+            if all(_in_dev_clone(k) for k in touched):
+                dev_clone_hint = (
+                    "; похоже, во время прогона параллельно обновлялся dev-клон llm-loop-coder "
+                    f"({tool}) — используй релизную установку или не обновляй dev-клон во время запуска"
+                )
         # Кто именно — отсюда не видно: это мог быть и параллельный процесс (сессия оркестратора, человек).
-        raise Stop(EXIT_SAFETY, f"{who} изменены защищённые пути: " + ", ".join(details))
+        raise Stop(EXIT_SAFETY, f"{who} изменены защищённые пути: " + ", ".join(details) + dev_clone_hint)
 
 
 def kill_group(proc):
@@ -3412,8 +3427,10 @@ def _record_executor_shells(shells):
 
 
 def _run_ndjson_stream(cmd, stdin_text, out_path, agent, kind, timeout, env, timings, on_line,
-                       heartbeat_msg=None, on_finally=None):
+                       heartbeat_msg=None, on_finally=None, sink=None):
     """Общий потоковый раннер subprocess: stdin-поток, дренаж stderr, таймер, heartbeat и зачистка потомков."""
+    if sink is not None and sink.get("cancelled"):
+        raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
     mark = env.get(TURN_MARK, "")
     timed_out, stderr_chunks = [], []
     try:
@@ -3423,6 +3440,18 @@ def _run_ndjson_stream(cmd, stdin_text, out_path, agent, kind, timeout, env, tim
         )
     except FileNotFoundError:
         raise Stop(EXIT_INFRA, f"{agent} не найден в PATH")
+
+    if sink is not None and sink.get("cancelled"):
+        try:
+            raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
+        finally:
+            kill_group(proc)
+            proc.wait()
+            _wait_pgid_stopped(proc.pid)
+            if mark:
+                kill_marked(mark)
+            if on_finally is not None:
+                on_finally()
 
     def drain_stderr():
         try:
@@ -3466,6 +3495,8 @@ def _run_ndjson_stream(cmd, stdin_text, out_path, agent, kind, timeout, env, tim
                     wait = SILENCE_LOG - quiet
 
         try:
+            if sink is not None and sink.get("cancelled"):
+                raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
             threading.Thread(target=heartbeat, daemon=True).start()
             for line in proc.stdout:
                 last[0] = time.monotonic()
@@ -3576,6 +3607,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
                     wait = SILENCE_LOG - quiet
 
         try:
+            if sink is not None and sink.get("cancelled"):
+                raise Stop(EXIT_INFRA, "ревью: сторона отменена (прерывание)")
             threading.Thread(target=heartbeat, daemon=True).start()
             for line in proc.stdout:
                 last[0] = time.monotonic()
@@ -4114,7 +4147,7 @@ REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых стр�
 AGY_DENIED_CMD_RECOVERIES = 2  # макс. догонов в той же беседе agy после denied_actions по command
 AGY_CMD_DENIED_NUDGE = """Предыдущий вызов Bash{cmd_part} отклонён read-only профилем (в этом режиме отклонённая команда прерывает ход).
 Не повторяй эту команду и не запускай сборку/тесты, `bash -c`, `wc`, `nl`, `sed`, `awk`, `cat`, `head`, `tail`, `find`.
-Читай файлы и `*.patch` только через `read_file` (с `StartLine`/`EndLine` — он сам возвращает число строк), а в shell вызывай напрямую только одиночные `git diff/log/show/status/grep`, `rg`, `grep`, `ls` без пайпов и редиректов.
+Читай файлы и `*.patch` только через `read_file` (с `StartLine`/`EndLine` — он сам возвращает число строк), а в shell вызывай напрямую только одиночные `git diff/log/show/status/grep/ls-files`, `rg`, `grep`, `ls` без пайпов и редиректов (альтернацию `|` в поиске бери в кавычки: `rg -n "a|b"`).
 Продолжи с того места, где остановился, и заверши итоговый ответ строго в требуемом формате.
 """
 
@@ -4275,7 +4308,7 @@ def review_opencode(prompt, out_dir, tag, model=None, guards=True, sink=None):
 def reviewer_agy_settings():
     """Сессионный read-only профиль agy 1.6.1 (`Deny > Ask > Allow`, без устаревшего `unsandboxed(*)`):
     запрет записи/MCP/сети, `agentMode: ""`, `enableTerminalSandbox: True`, `toolPermission: "request-review"`,
-    разрешение чтения файлов, git diff/log/show/status/grep и read-only поиска (`rg`, `grep`, `ls`: у agy нет
+    разрешение чтения файлов, git diff/log/show/status/grep/ls-files и read-only поиска (`rg`, `grep`, `ls`: у agy нет
     встроенного Grep/Glob). Остальные shell-команды попадают в ask и в неинтерактивном режиме отклоняются самим
     agy, --sandbox изолирует вызовы, а read-only обёртки `git` и `rg` в git_guard_dir() плюс regex-запреты
     блокируют редиректы, незакавыченные пайпы, подстановки, переводы строк и флаги запуска внешних программ.
@@ -4291,7 +4324,7 @@ def reviewer_agy_settings():
                      f"command(regex:{AGY_SHELL_DENY_RE})",
                      f"command(regex:{AGY_RG_DENY_RE})"],
             "allow": ["read_file(*)", "command(git diff)", "command(git log)", "command(git show)",
-                      "command(git status)", "command(git grep)", "command(rg)", "command(grep)",
+                      "command(git status)", "command(git grep)", "command(git ls-files)", "command(rg)", "command(grep)",
                       "command(ls)"],
         },
     }
@@ -4410,6 +4443,7 @@ def _agy_raw(prompt, out_dir, tag, model, extra, sink, diag=None):
         cmd, payload, out_dir / f"{tag}.raw.json", "agy", tag.split("-")[0], REVIEW_TIMEOUT, env,
         (RUN if sink is None else sink)["timings"], on_line,
         heartbeat_msg=lambda quiet: f"  agy: {tag} нет событий {quiet:.0f} с (модель думает)",
+        sink=sink,
     )
     if isinstance(diag, dict):
         diag["denied_cmd"] = state["turn_denied_cmd"] or state["turn_no_output_cmd"]
@@ -4562,6 +4596,7 @@ def review_claude(prompt, out_dir, tag, model=None, guards=True, sink=None):
             cmd, prompt, out_dir / f"{cur_tag}.raw.json", "claude", cur_tag.split("-")[0], REVIEW_TIMEOUT, env,
             (RUN if sink is None else sink)["timings"], on_line,
             heartbeat_msg=lambda quiet: f"  claude: {cur_tag} нет событий {quiet:.0f} с (модель думает)",
+            sink=sink,
         )
         if is_timed_out:
             raise Stop(EXIT_INFRA, f"claude: {cur_tag} не уложился в {REVIEW_TIMEOUT} с (review_timeout)")
@@ -4642,14 +4677,26 @@ def review_dual(prompt, out_dir, tag, models=None):
     specs = [parse_reviewer_spec(m) for m in models]
     sinks = [metric_sink(), metric_sink()]
     texts, errors = [None, None], [None, None]
+    lock = threading.Lock()
+    first_failed_idx = None
 
     def run_side(i):
+        nonlocal first_failed_idx
         try:
             transport, model = specs[i]
             texts[i] = run_reviewer_side(transport, model, prompt, out_dir, f"{tag}-{'ab'[i]}",
                                          guards=False, sink=sinks[i])
-        except BaseException as e:  # Stop/Transient: фиксируем, вторая сторона доделывает (не убиваем её)
+        except BaseException as e:  # Stop/Transient: немедленно отменяем вторую сторону и фиксируем первую упавшую
             errors[i] = e
+            other = 1 - i
+            other_mark = None
+            with lock:
+                if first_failed_idx is None and not sinks[i].get("cancelled"):
+                    first_failed_idx = i
+                    sinks[other]["cancelled"] = True
+                    other_mark = sinks[other].get("mark")
+            if other_mark:
+                kill_marked(other_mark)
 
     threads = [threading.Thread(target=run_side, args=(i,), name=f"review-{tag}-{'ab'[i]}", daemon=True)
                for i in range(2)]
@@ -4685,6 +4732,10 @@ def review_dual(prompt, out_dir, tag, models=None):
         check_guards(head, before, out_dir, step=tag, role="reviewer", json_before=json_before)  # нарушение важнее любого сбоя: перекроет INFRA
     if interrupt is not None:
         raise interrupt
+    if first_failed_idx is not None:
+        i, e = first_failed_idx, errors[first_failed_idx]
+        reason = e.reason if isinstance(e, Stop) else str(e)
+        raise Stop(EXIT_INFRA, f"ревью: сторона {'AB'[i]} ({models[i]}): {reason}")
     for i, e in enumerate(errors):
         if e is not None:
             reason = e.reason if isinstance(e, Stop) else str(e)
@@ -5114,9 +5165,8 @@ def checks_once(out_dir, tag):
     return rc, tail
 
 
-def _clip_report(path, max_bytes=12288):
-    """Читает отчёт и при превышении max_bytes подрезает середину (голова + хвост с путём к полному файлу)."""
-    text = _read_text_nofollow(path, errors="replace")
+def _clip_text(text, path, max_bytes=12288):
+    """При превышении max_bytes подрезает середину текста (голова + хвост с путём к полному файлу)."""
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
         return text
@@ -5138,6 +5188,65 @@ def _clip_report(path, max_bytes=12288):
         if len(trimmed.encode("utf-8")) >= tail_budget // 2:
             tail = trimmed
     return f"{head}{sep}{tail}"
+
+
+def _clip_report(path, max_bytes=12288):
+    """Читает отчёт и при превышении max_bytes подрезает середину (голова + хвост с путём к полному файлу)."""
+    return _clip_text(_read_text_nofollow(path, errors="replace"), path, max_bytes=max_bytes)
+
+
+def _format_prev_gate_review(path, text, verdict, max_bytes=12288):
+    """Форматирует прошлый <prev>/review-1.md для GATE_DELTA:
+    - <= max_bytes -> целиком;
+    - > max_bytes и APPROVE -> _clip_text(..., max_bytes=max_bytes);
+    - > max_bytes и не APPROVE (в т.ч. CHANGES_REQUESTED) -> компактный индекс всех находок + итоговые строки
+      + директива прочитать полный файл через read_file (чтобы не потерять середину большого dual-отчёта)."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    eff_verdict = verdict or last_verdict(text)
+    if eff_verdict == "APPROVE":
+        return _clip_text(text, path, max_bytes=max_bytes)
+    lines = text.splitlines()
+    index_lines, seen_entries = [], set()
+    fence = None  # (char, length) для открытого fenced-блока ``` или ~~~
+    for line in lines:
+        fm = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if fm:
+            marker = fm.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+            elif marker[0] == fence[0] and len(marker) >= fence[1] and line.strip() == marker:
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        fid = _finding_head_id(line)
+        if fid:
+            s = line.strip()
+            if len(s) > 300:
+                s = s[:299] + "…"
+            entry_key = (fid, s)
+            if entry_key not in seen_entries:
+                seen_entries.add(entry_key)
+                index_lines.append(s if s.startswith(("- ", "* ")) else f"- {s}")
+    summary_lines = []
+    for key, flags in (("COVERAGE", re.I), ("NONBLOCKING", 0), ("VERDICT", 0)):
+        matches_k = [ln.strip() for ln in lines if re.match(rf"^[\W_]*{key}[\s*`_]*:", ln, flags)]
+        if matches_k:
+            summary_lines.append(matches_k[-1])
+    size_kb = len(encoded) / 1024
+    parts = [
+        f"Прошлое ревью большое ({size_kb:.1f} КБ > 12 КБ); ниже компактный индекс всех находок.",
+        f"ОБЯЗАТЕЛЬНО прочитай полный файл {path} через `read_file` для проверки деталей каждой находки перед вынесением вердикта.",
+    ]
+    if index_lines:
+        parts.append("Индекс находок прошлого ревью:\n" + "\n".join(index_lines))
+    else:
+        parts.append("(заголовки находок не распознаны — обязательно прочитай полный файл выше)")
+    if summary_lines:
+        parts.append("Итоговые строки прошлого ревью:\n" + "\n".join(summary_lines))
+    return "\n\n".join(parts)
 
 
 def _diff_stat(base):
@@ -7187,9 +7296,10 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None, extra_read_paths=())
             prev_review_text = _read_text_nofollow(prev_dir / "review-1.md")
         except OSError as e:
             raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно прочитать {prev_dir / 'review-1.md'} ({e.strerror or e})")
+        prev_verdict = (prev.get("verdicts") or [{}])[0].get("verdict")
         scope = GATE_DELTA.format(prev=prev_dir.name, base=args.base, full=full, log=commits,
-                                  verdict=(prev.get("verdicts") or [{}])[0].get("verdict"),
-                                  review=prev_review_text)
+                                  verdict=prev_verdict,
+                                  review=_format_prev_gate_review(prev_dir / "review-1.md", prev_review_text, prev_verdict))
     elif args.review_only:
         scope = BRANCH_SCOPE.format(base=args.base, log=git("log", "--oneline", f"{args.base}..HEAD").rstrip()
                                     or "(нет коммитов, только рабочее дерево)")

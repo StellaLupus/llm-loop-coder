@@ -12549,6 +12549,298 @@ def test_pipeline_non_f_finding_id_response_and_fmt_nudge(dl, repo, monkeypatch)
     assert "respond-2-fmt" in tags_open_only
 
 
+# ---------- Пакет 2.3: git ls-files в ревьюерах, промпты/limits_text и подсказка dev-клона в check_guards ----------
+
+def test_reviewer_profiles_allow_git_ls_files_and_rg_quoting_hint(dl):
+    agy_allow = dl.reviewer_agy_settings()["permissions"]["allow"]
+    assert "command(git ls-files)" in agy_allow
+    assert "Bash(git ls-files:*)" in dl.REVIEWER_TOOLS
+    oc_bash = dl.reviewer_config()["permission"]["bash"]
+    assert oc_bash.get("git ls-files*") == "allow"
+
+    for prompt in (dl.REVIEW_PROMPT, dl.VALIDATE_PROMPT, dl.AGY_CMD_DENIED_NUDGE):
+        assert "git diff/log/show/status/grep" in prompt
+        assert "git diff/log/show/status/grep/ls-files" in prompt
+        assert 'rg -n "a|b"' in prompt
+
+
+def test_impl_and_respond_prompts_forbid_full_suites_and_limits_text_mcp_status(dl, repo, monkeypatch):
+    for prompt in (dl.IMPL_PROMPT, dl.RESPOND_PROMPT):
+        assert "cargo clippy" in prompt
+        assert "mypy" in prompt
+        assert "pytest" in prompt
+        assert "cargo test --workspace" in prompt
+        assert "verification-before-completion" in prompt
+        assert "timeout 120" in prompt
+
+    # RESPOND_PROMPT не требует новых плейсхолдеров
+    rendered = dl.RESPOND_PROMPT.format(respond_skill="receiving-code-review", review="F1")
+    assert "receiving-code-review" in rendered and "F1" in rendered
+
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    txt_empty = dl.limits_text(ns())
+    assert "MCP" in txt_empty and "отключены" in txt_empty
+
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", {"token-savior", "context7"})
+    txt_allow = dl.limits_text(ns())
+    assert "context7, token-savior" in txt_allow
+    assert "отключены" in txt_allow
+
+
+def test_check_guards_dev_clone_hint(dl, repo, tmp_path, monkeypatch):
+    tool = Path(dl.__file__).resolve().parent.parent
+    assert (tool / ".git").exists()
+    head = dl.git("rev-parse", "HEAD").strip()
+
+    # 1. Абсолютный ключ внутри dev-клона с .git -> SAFETY + подсказка
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    abs_key = str(tool / "bin" / "llm-loop")
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: {abs_key: "new-hash"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.check_guards(head, {abs_key: "old-hash"}, None, step="impl", role="executor")
+    assert exc.value.code == dl.EXIT_SAFETY
+    assert dl.RUN["safety_step"] == "impl" and dl.RUN["safety_role"] == "executor"
+    assert "dev-клон" in exc.value.reason and "llm-loop-coder" in exc.value.reason
+
+    # 2. Относительный ключ "bin/llm-loop" при запуске внутри самого llm-loop-coder (ROOT == tool)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "ROOT", tool)
+    monkeypatch.setattr(dl, "git", lambda *a, **k: head if a[:2] == ("rev-parse", "HEAD") else "")
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: {"bin/llm-loop": "new-hash"})
+    with pytest.raises(dl.Stop) as exc_rel:
+        dl.check_guards(head, {"bin/llm-loop": "old-hash"}, None, step="review-1", role="reviewer")
+    assert exc_rel.value.code == dl.EXIT_SAFETY
+    assert dl.RUN["safety_step"] == "review-1" and dl.RUN["safety_role"] == "reviewer"
+    assert "dev-клон" in exc_rel.value.reason and "llm-loop-coder" in exc_rel.value.reason
+
+    # 3. Изменился чужой файл (.env вне tool) вместе с dev-клоном -> подсказки нет
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "ROOT", repo)
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: {abs_key: "new-hash", ".env": "dirty"})
+    with pytest.raises(dl.Stop) as exc_mix:
+        dl.check_guards(head, {abs_key: "old-hash", ".env": "clean"}, None, step="impl", role="executor")
+    assert exc_mix.value.code == dl.EXIT_SAFETY
+    assert "dev-клон" not in exc_mix.value.reason
+
+    # 4. Нет tool/.git (релизная установка) -> подсказки нет
+    rel_tool = tmp_path / "release-install"
+    (rel_tool / "bin").mkdir(parents=True)
+    fake_script = rel_tool / "bin" / "llm-loop"
+    fake_script.write_text("#!/usr/bin/env python3\n")
+    monkeypatch.setattr(dl, "__file__", str(fake_script))
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    rel_key = str(fake_script)
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: {rel_key: "new-hash"})
+    with pytest.raises(dl.Stop) as exc_nogit:
+        dl.check_guards(head, {rel_key: "old-hash"}, None, step="impl", role="executor")
+    assert exc_nogit.value.code == dl.EXIT_SAFETY
+    assert "dev-клон" not in exc_nogit.value.reason
+
+
+# ---------- Пакет 2.4: немедленная отмена в review_dual() и компактный GATE_DELTA ----------
+
+def test_review_dual_immediate_cancel_and_first_failed_attribution(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    run_dir = repo / ".llm-loop" / "r-cancel"
+    run_dir.mkdir(parents=True)
+
+    # Сторона B падает первой (квота), пока сторона A работает -> A получает cancelled=True и kill_marked,
+    # а Stop строго указывает сторону B (не отменённую A).
+    killed = []
+    a_entered = threading.Event()
+    a_cancelled = threading.Event()
+    monkeypatch.setattr(dl, "kill_marked", lambda m: (killed.append(m), a_cancelled.set()))
+
+    def fake_side(transport, model, prompt, out_dir, tag, guards=True, sink=None):
+        if tag.endswith("-a"):
+            sink["mark"] = "mark-a"
+            a_entered.set()
+            assert a_cancelled.wait(3), "сторона A не получила немедленную отмену"
+            assert sink.get("cancelled") is True
+            raise dl.Stop(dl.EXIT_INFRA, "opencode завершился с кодом -9")
+        a_entered.wait(3)
+        raise dl.Stop(dl.EXIT_INFRA, "insufficient_quota: 429")
+
+    monkeypatch.setattr(dl, "run_reviewer_side", fake_side)
+    with pytest.raises(dl.Stop) as exc:
+        dl.review_dual("ревью", run_dir, "review-1")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert "сторона B" in exc.value.reason and "insufficient_quota" in exc.value.reason
+    assert "mark-a" in killed
+
+    # Обратный случай: сторона A падает первой, сторона B немедленно отменяется
+    killed.clear()
+    b_entered = threading.Event()
+    b_cancelled = threading.Event()
+    monkeypatch.setattr(dl, "kill_marked", lambda m: (killed.append(m), b_cancelled.set()))
+
+    def fake_side_rev(transport, model, prompt, out_dir, tag, guards=True, sink=None):
+        if tag.endswith("-b"):
+            sink["mark"] = "mark-b"
+            b_entered.set()
+            assert b_cancelled.wait(3), "сторона B не получила немедленную отмену"
+            assert sink.get("cancelled") is True
+            raise dl.Stop(dl.EXIT_INFRA, "opencode завершился с кодом -9")
+        b_entered.wait(3)
+        raise dl.Stop(dl.EXIT_INFRA, "auth error: 401")
+
+    monkeypatch.setattr(dl, "run_reviewer_side", fake_side_rev)
+    with pytest.raises(dl.Stop) as exc2:
+        dl.review_dual("ревью", run_dir, "review-2")
+    assert exc2.value.code == dl.EXIT_INFRA
+    assert "сторона A" in exc2.value.reason and "auth error" in exc2.value.reason
+    assert "mark-b" in killed
+
+
+def test_review_dual_post_popen_cancel_closes_process_and_retires_opencode_session(dl, repo, tmp_path, monkeypatch):
+    run_dir = repo / ".llm-loop" / "r-post-popen"
+    run_dir.mkdir(parents=True)
+    real_popen = subprocess.Popen
+
+    # 1. _run_ndjson_stream: cancelled выставляется в гонке сразу после Popen -> процесс убит, on_finally вызван
+    sink1 = dl.metric_sink()
+    spawned1 = []
+    finally_called = []
+
+    def popen_flip1(*a, **kw):
+        p = real_popen(*a, **kw)
+        spawned1.append(p)
+        sink1["cancelled"] = True
+        return p
+
+    monkeypatch.setattr(subprocess, "Popen", popen_flip1)
+    with pytest.raises(dl.Stop) as exc1:
+        dl._run_ndjson_stream(
+            [dl.sys.executable, "-c", "import time; time.sleep(30)"],
+            None, run_dir / "s1.raw.json", "agy", "review", 30,
+            dl.child_env(**{dl.TURN_MARK: "m1"}), sink1["timings"],
+            lambda line, to: True,
+            on_finally=lambda: finally_called.append(1),
+            sink=sink1,
+        )
+    assert exc1.value.code == dl.EXIT_INFRA and "отменена" in exc1.value.reason
+    assert len(spawned1) == 1 and spawned1[0].poll() is not None
+    assert finally_called == [1]
+    assert not (run_dir / "s1.raw.json").exists()
+
+    # 2. opencode(): cancelled выставляется сразу после Popen -> процесс убит и сессия удалена через retire_session
+    fake_opencode_bin(tmp_path, monkeypatch, "sleep 30\n")
+    sink2 = dl.metric_sink()
+    spawned2 = []
+    retired = []
+    monkeypatch.setattr(dl, "retire_session", lambda sid, od, tag: retired.append((sid, tag)))
+
+    def popen_flip2(*a, **kw):
+        p = real_popen(*a, **kw)
+        spawned2.append(p)
+        sink2["cancelled"] = True
+        return p
+
+    monkeypatch.setattr(subprocess, "Popen", popen_flip2)
+    with pytest.raises(dl.Stop) as exc2:
+        dl.opencode("ревью", run_dir, "review-1-a", "p/m", session="ses_prev",
+                    config=dl.REVIEWER_CONFIG, timeout=30, executor=False, sink=sink2)
+    assert exc2.value.code == dl.EXIT_INFRA and "отменена" in exc2.value.reason
+    assert len(spawned2) == 1 and spawned2[0].poll() is not None
+    assert retired == [("ses_prev", "review-1-a")]
+
+
+def test_gate_delta_compact_review_over_12kb(dl, repo, tmp_path, monkeypatch):
+    # Подготавливаем ветку с двумя коммитами относительно base
+    base_sha = dl.git("rev-parse", "HEAD").strip()
+    (repo / "a.txt").write_text("commit 1\n")
+    subprocess.run(["git", "commit", "-am", "c1"], cwd=repo, check=True)
+    prev_head = dl.git("rev-parse", "HEAD").strip()
+    prev_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    base_tree = dl.git("rev-parse", f"{base_sha}^{{tree}}").strip()
+
+    (repo / "a.txt").write_text("commit 2\n")
+    subprocess.run(["git", "commit", "-am", "c2"], cwd=repo, check=True)
+
+    def make_prev_gate(name, verdict, review_text):
+        pdir = dl.RUNS / name
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "review-1.md").write_text(review_text)
+        (pdir / "result.json").write_text(json.dumps({
+            "run_dir": str(pdir),
+            "review_only": True,
+            "base_tree": base_tree,
+            "tree": prev_tree,
+            "head": prev_head,
+            "verdicts": [{"step": "review-1", "verdict": verdict, "coverage": "full"}],
+        }))
+        return pdir
+
+    captured = {}
+
+    def fake_claude(prompt, od, tag):
+        captured["prompt"] = prompt
+        return "Ок.\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: APPROVE\n"
+
+    monkeypatch.setattr(dl, "claude", fake_claude)
+
+    # 1. Маленький review-1.md (<= 12 КБ) -> вставляется целиком
+    small_text = "**F1 (major) — a.txt:1**: короткая находка\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+    make_prev_gate("prev-small", "CHANGES_REQUESTED", small_text)
+    assert dl.run(ns(review_only=True, after="prev-small", base=base_sha)) == dl.EXIT_PASS
+    assert small_text in captured["prompt"]
+
+    # 2. Большой review-1.md (> 12 КБ) с APPROVE -> _clip_report(..., max_bytes=12288)
+    big_body = "Подробное описание неблокирующей детали.\n" * 600
+    approve_text = f"**F1 (minor) — a.txt:1**: мелочь\n{big_body}\nCOVERAGE: full\nNONBLOCKING: F1\nVERDICT: APPROVE\n"
+    assert len(approve_text.encode("utf-8")) > 20000
+    p_app = make_prev_gate("prev-approve-big", "APPROVE", approve_text)
+    assert dl.run(ns(review_only=True, after="prev-approve-big", base=base_sha)) == dl.EXIT_PASS
+    assert f"отчёт подрезан до 12 КБ; полный файл: {p_app / 'review-1.md'}" in captured["prompt"]
+    assert len(captured["prompt"].encode("utf-8")) < len(approve_text.encode("utf-8"))
+
+    # 3. Большой review-1.md (~24 КБ) с CHANGES_REQUESTED -> индекс всех находок (вкл. середину),
+    # итоговые строки и директива читать полный файл через read_file
+    filler = "Длинный разбор и цитата кода из прошлого dual-ревью. " * 25 + "\n"
+    blocks = []
+    for idx in range(1, 16):
+        sev = "blocker" if idx == 7 else ("minor" if idx == 15 else "major")
+        blocks.append(f"**F{idx} ({sev}) — src/mod{idx}.py:{idx * 10}**: проблема номер {idx}\n{filler}")
+    cr_text = "\n".join(blocks) + "\nCOVERAGE: full\nNONBLOCKING: F15\nVERDICT: CHANGES_REQUESTED\n"
+    assert len(cr_text.encode("utf-8")) > 20000
+    p_cr = make_prev_gate("prev-cr-big", "CHANGES_REQUESTED", cr_text)
+    assert dl.run(ns(review_only=True, after="prev-cr-big", base=base_sha)) == dl.EXIT_PASS
+    p = captured["prompt"]
+    for idx in range(1, 16):
+        assert f"F{idx}" in p and f"src/mod{idx}.py:{idx * 10}" in p
+    assert "COVERAGE: full" in p
+    assert "NONBLOCKING: F15" in p
+    assert "VERDICT: CHANGES_REQUESTED" in p
+    assert "read_file" in p and str(p_cr / "review-1.md") in p
+    assert len(p.encode("utf-8")) < 12288
+
+    # 4. Dual-отчёт с дублирующимся не-F ID (N1 minor + N1 blocker), F1 внутри fenced-блока,
+    # длинной однострочной находкой (>300 символов) и строчным "verdict:" в тексте
+    long_line = "**F2 (major) — big.py:1**: " + ("очень длинное описание " * 30)
+    edge_text = (
+        "```python\n"
+        "F1 = 'not a finding heading'\n"
+        "```\n"
+        "**F1 (blocker) — real.py:42**: настоящий блокер после code fence\n"
+        + long_line + "\n"
+        + "**N1 (minor) — side_a.py:1**: мелочь стороны A\n"
+        + filler * 15
+        + "**N1 (blocker) — side_b.py:99**: критический блокер стороны B\n"
+        + "COVERAGE: full\nNONBLOCKING: N1\nVERDICT: CHANGES_REQUESTED\n"
+        + "verdict: строчная строка не должна подменять VERDICT\n"
+    )
+    assert len(edge_text.encode("utf-8")) > 12288
+    digest = dl._format_prev_gate_review(tmp_path / "review-1.md", edge_text, "CHANGES_REQUESTED")
+    assert "F1 = 'not a finding heading'" not in digest
+    assert "real.py:42" in digest and "настоящий блокер после code fence" in digest
+    assert "side_a.py:1" in digest and "side_b.py:99" in digest and "критический блокер стороны B" in digest
+    assert "VERDICT: CHANGES_REQUESTED" in digest
+    assert "вердикт: строчная" not in digest and "verdict: строчная" not in digest
+    f2_lines = [ln for ln in digest.splitlines() if "big.py:1" in ln]
+    assert len(f2_lines) == 1 and len(f2_lines[0]) <= 305 and f2_lines[0].endswith("…")
+
+
+
 
 
 
