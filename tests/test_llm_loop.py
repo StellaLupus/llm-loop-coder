@@ -252,10 +252,48 @@ def test_check_scope(dl, repo):
     assert e.value.code == dl.EXIT_SAFETY and "migrations/1.sql" in e.value.reason
     dl.check_scope(base, ns(unlock=["migrations/*"]))
     assert dl.RUN["out_of_scope"] == []
-    dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))  # вне --scope — не SAFETY, а пометка
-    assert dl.RUN["out_of_scope"] == ["migrations/1.sql"]
-    (repo / "migrations" / "1.sql").unlink()  # исполнитель вернул правку — пометка уходит
+    # --unlock с anywhere=False входит в область --scope
     dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))
+    assert dl.RUN["out_of_scope"] == []
+    # не-unlocked файл вне --scope — не SAFETY, а пометка out_of_scope
+    (repo / "b.txt").write_text("outside\n")
+    dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))
+    assert dl.RUN["out_of_scope"] == ["b.txt"]
+    (repo / "b.txt").unlink()  # исполнитель вернул правку — пометка уходит
+    dl.check_scope(base, ns(unlock=["migrations/*"], scope=["a.txt"]))
+    assert dl.RUN["out_of_scope"] == []
+
+
+def test_check_scope_unlock_anywhere_false_and_brackets(dl, repo):
+    base = sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    route_dir = repo / "src" / "routes" / "[bot_id]"
+    route_dir.mkdir(parents=True)
+    (route_dir / "page.svelte").write_text("<h1>bot</h1>\n")
+    (repo / "Cargo.toml").write_text("[package]\nname = 'root'\n")
+
+    # Новый маршрут с [...] и корневой Cargo.toml (разблокированный через --unlock Cargo.toml) в области
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/**"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == []
+
+    # Посторонний crates/other/Cargo.toml не попадает под --unlock Cargo.toml с anywhere=False
+    other_crate = repo / "crates" / "other"
+    other_crate.mkdir(parents=True)
+    (other_crate / "Cargo.toml").write_text("[package]\nname = 'other'\n")
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/**"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == ["crates/other/Cargo.toml"]
+    (other_crate / "Cargo.toml").unlink()
+
+    # Буквальный путь файла с [...] и сохранение */? рядом со скобками
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/page.svelte"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == []
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/page.svelt?"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == []
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/*.svelte"], unlock=["Cargo.toml"]))
+    assert dl.RUN["out_of_scope"] == []
+
+    # Обычный glob-класс символа *.[ch] по-прежнему работает
+    (repo / "foo.c").write_text("int main(){return 0;}\n")
+    dl.check_scope(base, ns(scope=["src/routes/[bot_id]/**", "*.[ch]"], unlock=["Cargo.toml"]))
     assert dl.RUN["out_of_scope"] == []
 
 
@@ -6254,6 +6292,61 @@ def test_fast_continue_safety_matrix(dl, repo, monkeypatch, case, expect_skip):
     assert dl.can_skip_impl_on_continue(prev_dir, prev, args, cur_tree) is expect_skip
 
 
+@pytest.mark.parametrize("case,expect_skip", [
+    ("open_flake_check_ok", True),
+    ("open_without_flake_check", False),
+    ("open_other_short_circuit", False),
+    ("open_flake_check_rounds_1", False),
+    ("open_flake_check_with_note", False),
+    ("open_flake_check_no_impl_tree", False),
+    ("open_flake_check_no_impl_tree_with_checks_tree", False),
+    ("open_flake_check_tree_mismatch", False),
+    ("open_flake_check_no_session", False),
+    ("open_flake_check_no_impl_md", False),
+    ("open_flake_check_aborted_session", False),
+])
+def test_can_skip_impl_on_continue_flake_check_matrix(dl, repo, case, expect_skip):
+    prev_dir = repo / ".llm-loop" / f"prev-flake-{case}"
+    prev_dir.mkdir(parents=True)
+    (prev_dir / "impl.md").write_text("report")
+    tree = "aaa111"
+    cur_tree = tree
+    prev = {
+        "status": "OPEN",
+        "short_circuit": "flake_check",
+        "rounds": 0,
+        "checks_rc": 1,
+        "session": "conv-1",
+        "impl_tree": tree,
+        "checks_tree": None,
+    }
+    note = ""
+    if case == "open_without_flake_check":
+        prev["short_circuit"] = None
+    elif case == "open_other_short_circuit":
+        prev["short_circuit"] = "clarify"
+    elif case == "open_flake_check_rounds_1":
+        prev["rounds"] = 1
+    elif case == "open_flake_check_with_note":
+        note = "пояснение"
+    elif case == "open_flake_check_no_impl_tree":
+        prev["impl_tree"] = None
+    elif case == "open_flake_check_no_impl_tree_with_checks_tree":
+        prev["impl_tree"] = None
+        prev["checks_tree"] = tree
+    elif case == "open_flake_check_tree_mismatch":
+        cur_tree = "bbb222"
+    elif case == "open_flake_check_no_session":
+        prev["session"] = ""
+    elif case == "open_flake_check_no_impl_md":
+        (prev_dir / "impl.md").unlink()
+    elif case == "open_flake_check_aborted_session":
+        (prev_dir / "impl.session.json").write_text("{}")
+
+    args = ns(note=note)
+    assert dl.can_skip_impl_on_continue(prev_dir, prev, args, cur_tree) is expect_skip
+
+
 def test_review_agy_streaming_writes_raw_and_timeout_keeps_partial(dl, repo, tmp_path, monkeypatch):
     monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
     monkeypatch.setattr(dl, "REVIEW_MODEL", "")
@@ -6690,6 +6783,181 @@ def test_pipeline_fast_resume_after_review_1_safety(dl, repo, monkeypatch):
     assert "r2:review-1" in review_calls
     res2 = result_of(dl)
     assert res2["checks_reused_from"] == prev_dir.name
+
+
+def test_pipeline_fast_resume_after_flake_check_passes(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "opencode:p/m")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    monkeypatch.setattr(dl, "REUSE_GREEN_CHECKS", True)
+    turn_calls, check_calls, review_prompts = [], [], []
+
+    # 1-й запуск: impl -> checks-0 падает -> checks-0-fix1 не меняет дерево -> OPEN (flake_check, rounds=0)
+    def fake_checks1(out_dir, tag):
+        check_calls.append(f"r1:{tag}")
+        (out_dir / f"{tag}.log").write_text("flaky fail\n")
+        dl.RUN["checks_rc"] = 1
+        return 1, "flaky fail"
+
+    def fake_turn1(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append(f"r1:{tag}")
+        dl.RUN["session"] = "ses-flake"
+        dl.RUN["impl_transport"] = "opencode"
+        if tag == "impl":
+            (repo / "a.txt").write_text("v2\n")
+            return "ses-flake", "impl report body"
+        return "ses-flake", "flake fix1 report: ничего не менял"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks1)
+    monkeypatch.setattr(dl, "turn", fake_turn1)
+    monkeypatch.setattr(dl, "claude", lambda *a, **kw: pytest.fail("ревью не должно запускаться при флейке"))
+    rc1 = dl.run(ns(rounds=2))
+    assert rc1 == dl.EXIT_OPEN
+    prev_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+    prev = json.loads((prev_dir / "result.json").read_text())
+    assert prev["status"] == "OPEN"
+    assert prev["short_circuit"] == "flake_check"
+    assert prev["rounds"] == 0
+    assert prev["checks_rc"] == 1
+    assert prev["impl_tree"]
+    assert turn_calls == ["r1:impl", "r1:checks-0-fix1"]
+    assert check_calls == ["r1:checks-0"]
+
+    # 2-й запуск: --continue без --note пропускает impl, переносит impl.md и prev-checks-0-fix1.md,
+    # сразу запускает checks-0 (зелёные) -> review-1 -> PASS
+    turn_calls.clear()
+    check_calls.clear()
+
+    def fake_checks2(out_dir, tag):
+        check_calls.append(f"r2:{tag}")
+        (out_dir / f"{tag}.log").write_text("ok\n")
+        dl.RUN["checks_rc"] = 0
+        return 0, "ok"
+
+    def fake_review2(prompt, od, tag):
+        review_prompts.append((tag, prompt))
+        return APPROVE
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks2)
+    monkeypatch.setattr(dl, "turn", lambda *a, **kw: (turn_calls.append("unexpected"), ("s", "x"))[1])
+    monkeypatch.setattr(dl, "claude", fake_review2)
+    rc2 = dl.run(ns(cont=str(prev_dir), task=None, rounds=2))
+    assert rc2 == dl.EXIT_PASS
+    assert turn_calls == []
+    assert check_calls == ["r2:checks-0"]
+    assert len(review_prompts) == 1 and review_prompts[0][0] == "review-1"
+    assert "impl report body" in review_prompts[0][1]
+    assert "flake fix1 report: ничего не менял" in review_prompts[0][1]
+    run2_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+    assert run2_dir != prev_dir
+    assert (run2_dir / "impl.md").read_text() == "impl report body"
+    assert (run2_dir / "prev-checks-0-fix1.md").read_text() == "flake fix1 report: ничего не менял"
+    res2 = result_of(dl)
+    assert res2["status"] == "PASS"
+    assert res2["continued_from"] == prev_dir.name
+
+
+def test_pipeline_fast_resume_after_flake_check_fixes_in_saved_session(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "opencode:p/m")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    turn_calls, check_calls = [], []
+
+    def fake_checks1(out_dir, tag):
+        (out_dir / f"{tag}.log").write_text("red\n")
+        dl.RUN["checks_rc"] = 1
+        return 1, "red"
+
+    def fake_turn1(prompt, od, tag, model, session=None, title=None, unlock=None):
+        dl.RUN["session"] = "ses-keep"
+        dl.RUN["impl_transport"] = "opencode"
+        if tag == "impl":
+            (repo / "a.txt").write_text("v2\n")
+            return "ses-keep", "impl ok"
+        return "ses-keep", "no changes"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks1)
+    monkeypatch.setattr(dl, "turn", fake_turn1)
+    monkeypatch.setattr(dl, "claude", lambda *a, **kw: pytest.fail("no review"))
+    assert dl.run(ns(rounds=2)) == dl.EXIT_OPEN
+    prev_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+
+    # На --continue checks-0 снова красный, но checks-0-fix1 в сохранённой сессии чинит код -> зелёные -> PASS
+    def fake_checks2(out_dir, tag):
+        check_calls.append(tag)
+        if tag == "checks-0":
+            (out_dir / f"{tag}.log").write_text("still red\n")
+            dl.RUN["checks_rc"] = 1
+            return 1, "still red"
+        (out_dir / f"{tag}.log").write_text("green\n")
+        dl.RUN["checks_rc"] = 0
+        return 0, "green"
+
+    def fake_turn2(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append((tag, session))
+        dl.RUN["session"] = session or "new-ses"
+        dl.RUN["impl_transport"] = "opencode"
+        (repo / "a.txt").write_text("v3-fixed\n")
+        return dl.RUN["session"], "fixed red check"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks2)
+    monkeypatch.setattr(dl, "turn", fake_turn2)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: APPROVE)
+    assert dl.run(ns(cont=str(prev_dir), task=None, rounds=2)) == dl.EXIT_PASS
+    assert turn_calls == [("checks-0-fix1", "ses-keep")]
+    assert check_calls == ["checks-0", "checks-0-fix1"]
+
+
+def test_pipeline_continue_after_flake_check_in_round_1_runs_impl(dl, repo, monkeypatch):
+    monkeypatch.setattr(dl, "IMPL_MODEL", "opencode:p/m")
+    monkeypatch.setattr(dl, "CHECK_FIX_TURNS", 2)
+    turn_calls = []
+
+    def fake_checks1(out_dir, tag):
+        if tag == "checks-0":
+            (out_dir / f"{tag}.log").write_text("ok\n")
+            dl.RUN["checks_rc"] = 0
+            return 0, "ok"
+        (out_dir / f"{tag}.log").write_text("flaky r1\n")
+        dl.RUN["checks_rc"] = 1
+        return 1, "flaky r1"
+
+    def fake_turn1(prompt, od, tag, model, session=None, title=None, unlock=None):
+        dl.RUN["session"] = "ses-r1"
+        dl.RUN["impl_transport"] = "opencode"
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "ses-r1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("v2\n")
+            return "ses-r1", "FINDING F1: FIXED — a.txt"
+        return "ses-r1", "нужно решение: флейк в checks-1"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks1)
+    monkeypatch.setattr(dl, "turn", fake_turn1)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: CHANGES if tag == "review-1" else pytest.fail("no val"))
+    assert dl.run(ns(rounds=2)) == dl.EXIT_OPEN
+    prev_dir = sorted(p for p in dl.RUNS.iterdir() if p.is_dir())[-1]
+    prev = json.loads((prev_dir / "result.json").read_text())
+    assert prev["status"] == "OPEN"
+    assert prev["short_circuit"] == "flake_check"
+    assert prev["rounds"] == 1
+
+    # На --continue при rounds > 0 ход impl обязателен
+    def fake_checks2(out_dir, tag):
+        (out_dir / f"{tag}.log").write_text("ok\n")
+        dl.RUN["checks_rc"] = 0
+        return 0, "ok"
+
+    def fake_turn2(prompt, od, tag, model, session=None, title=None, unlock=None):
+        turn_calls.append(tag)
+        dl.RUN["session"] = "ses-r1"
+        dl.RUN["impl_transport"] = "opencode"
+        return "ses-r1", "re-verified"
+
+    monkeypatch.setattr(dl, "checks_once", fake_checks2)
+    monkeypatch.setattr(dl, "turn", fake_turn2)
+    monkeypatch.setattr(dl, "claude", lambda p, od, tag: APPROVE)
+    assert dl.run(ns(cont=str(prev_dir), task=None, rounds=2)) == dl.EXIT_PASS
+    assert turn_calls == ["impl"]
 
 
 def test_review_prompt_and_task_scope_cohesion_and_placeholders(dl):
@@ -11206,3 +11474,2519 @@ def test_commit_managed_worktree_edge_cases_and_continue_mismatch(dl, repo, tmp_
     with pytest.raises(SystemExit) as e8:
         dl._resolve_continue_worktree(run_open, bad_mismatch)
     assert e8.value.code == dl.EXIT_USAGE
+
+
+def test_extra_read_paths_config_and_env(dl, repo, monkeypatch):
+    assert dl.DEFAULTS["extra_read_paths"] == []
+    assert "EXTRA_READ_PATHS" in dl._CONFIG_GLOBALS
+
+    # TOML-слой + отсутствие падения load_config() на несуществующем пути
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\nextra_read_paths = ["../nonexistent-plans", "~/docs"]\n'
+    )
+    cfg = dl.load_config()
+    assert cfg["extra_read_paths"] == ["../nonexistent-plans", "~/docs"]
+    dl.apply_config(cfg, discover_mcp=False)
+    assert dl.EXTRA_READ_PATHS == ["../nonexistent-plans", "~/docs"]
+
+    # Env: JSON-массив
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", '["../a", "/tmp/b"]')
+    assert dl.load_config()["extra_read_paths"] == ["../a", "/tmp/b"]
+
+    # Env: список через запятую
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", " ../c , /tmp/d ")
+    assert dl.load_config()["extra_read_paths"] == ["../c", "/tmp/d"]
+
+    # Env: пустая строка сбрасывает в []
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", "")
+    assert dl.load_config()["extra_read_paths"] == []
+
+    # Env: битый JSON -> 64
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", "[broken")
+    with pytest.raises(SystemExit) as e_bad:
+        dl.load_config()
+    assert e_bad.value.code == dl.EXIT_USAGE
+
+    # Env: не-строки в JSON-массиве -> 64
+    monkeypatch.setenv("LLM_LOOP_EXTRA_READ_PATHS", "[123]")
+    with pytest.raises(SystemExit) as e_type:
+        dl.load_config()
+    assert e_type.value.code == dl.EXIT_USAGE
+
+
+def test_resolve_extra_read_paths_normalization_and_missing(dl, repo, tmp_path_factory, monkeypatch, capsys):
+    ext_base = tmp_path_factory.mktemp("ext-read-norm")
+    plans = repo.parent / f"{repo.name}-plans"
+    plans.mkdir()
+    (plans / "p.md").write_text("plan\n")
+    (plans / ".git").mkdir()
+
+    # Путь внутри HOME разрешён (не сам HOME)
+    home_plans = Path.home() / "work_home" / "plant-plans"
+    home_plans.mkdir(parents=True)
+
+    # Симлинк на валидный внешний каталог: лексическая нормализация не разыменовывает симлинк
+    real_dir = ext_base / "real-dir"
+    real_dir.mkdir()
+    link_dir = ext_base / "link-dir"
+    link_dir.symlink_to(real_dir)
+
+    # Относительный путь с .. разрешается от MAIN_ROOT даже из linked worktree
+    wt = ext_base / "wt-rel"
+    dl.git("worktree", "add", "-b", "br-rel", str(wt))
+    monkeypatch.setattr(dl, "ROOT", wt)
+
+    got = dl.resolve_extra_read_paths(
+        cfg_paths=[f"../{plans.name}", "~/work_home/plant-plans", "../missing-from-cfg"],
+        cli_paths=[str(link_dir / ".." / "link-dir"), str(plans)],
+    )
+    err = capsys.readouterr().err
+    assert "missing-from-cfg" in err
+    assert isinstance(got, tuple)
+    assert plans in got
+    assert home_plans in got
+    assert link_dir in got
+    assert len(got) == 3  # дедупликация str(plans) и ../<plans.name>
+
+    # Несуществующий --read-path -> код 64
+    with pytest.raises(SystemExit) as e_miss:
+        dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=["../definitely-missing"])
+    assert e_miss.value.code == dl.EXIT_USAGE
+
+    # Симлинк, ведущий в защищённый путь (~/.ssh), -> код 64
+    ssh_dir = Path.home() / ".ssh"
+    ssh_dir.mkdir(exist_ok=True)
+    evil_link = ext_base / "evil-ssh-link"
+    evil_link.symlink_to(ssh_dir)
+    with pytest.raises(SystemExit) as e_sym:
+        dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[str(evil_link)])
+    assert e_sym.value.code == dl.EXIT_USAGE
+
+
+def test_resolve_extra_read_paths_boundary_guards(dl, repo, tmp_path_factory, monkeypatch):
+    ext_base = tmp_path_factory.mktemp("ext-read-guards")
+    monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
+
+    abs_prot = ext_base / "secret-dir"
+    abs_prot.mkdir()
+    (abs_prot / "nested.txt").write_text("x")
+    monkeypatch.setattr(dl, "PROTECTED", [*dl.PROTECTED, str(abs_prot)])
+
+    # Внешний каталог со своим .git не блокируется
+    plans = ext_base / "plant-plans"
+    plans.mkdir()
+    (plans / ".git").mkdir()
+    (plans / ".git" / "config").write_text("[core]\n")
+    assert dl.resolve_extra_read_paths(cfg_paths=[str(plans)], cli_paths=[]) == (plans,)
+
+    # Симлинки на / и ~, а также соседний worktree
+    link_root = ext_base / "link-root"
+    link_root.symlink_to("/")
+    link_home = ext_base / "link-home"
+    link_home.symlink_to(Path.home())
+    wt2 = ext_base / "wt-sibling"
+    dl.git("worktree", "add", "-b", "br-sib", str(wt2))
+
+    # Односторонний запрет /, ~, предка ~, симлинков на них, пустых строк, чужого .git, соседнего worktree
+    # и двусторонний запрет пересечения с защищёнными/секретными путями
+    forbidden_cases = [
+        "",
+        "   ",
+        "/",
+        "~",
+        str(Path.home()),
+        str(Path.home().parent),
+        str(link_root),
+        str(link_home),
+        str(plans / ".git"),
+        str(plans / ".git" / "config"),
+        str(wt2),
+        str(Path.home() / ".ssh"),
+        str(Path.home() / ".aws"),
+        str(Path.home() / ".gnupg"),
+        str(Path.home() / ".gemini" / "config" / "hooks.json"),
+        str(repo / ".git"),
+        str(repo / ".git" / "config"),
+        str(dl.git_common_dir()),
+        str(dl.RUNS),
+        str(dl.RUNS / "sub"),
+        str(repo / ".llm-loop"),
+        ".llm-loop",
+        str(repo / ".claude"),
+        str(repo / ".env"),
+        str(abs_prot),
+        str(abs_prot / "nested.txt"),
+        str(ext_base),  # родитель abs_prot (двустороннее пересечение)
+    ]
+    for bad in forbidden_cases:
+        with pytest.raises(SystemExit, match=str(dl.EXIT_USAGE)) as exc_cli:
+            dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[bad])
+        assert exc_cli.value.code == dl.EXIT_USAGE, f"cli must reject {bad}"
+        with pytest.raises(SystemExit, match=str(dl.EXIT_USAGE)) as exc_cfg:
+            dl.resolve_extra_read_paths(cfg_paths=[bad], cli_paths=[])
+        assert exc_cfg.value.code == dl.EXIT_USAGE, f"cfg must reject {bad}"
+
+
+def test_resolve_extra_read_paths_rejects_metachars_and_control_chars(dl, repo, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("ext-read-meta")
+    bad_names = [
+        "dir*star",
+        "dir?q",
+        "dir[v1]",
+        "dir,comma",
+        "dir(open",
+        "dir)close",
+        "dir{a..b}",
+        "dir\\name",
+        "dir\nnewline",
+        "dir\rcr",
+    ]
+    for i, name in enumerate(bad_names):
+        target = ext_base / name
+        target.mkdir()
+        # Прямой путь с запрещённым символом
+        for is_cli in (True, False):
+            with pytest.raises(SystemExit) as exc:
+                dl.resolve_extra_read_paths(
+                    cfg_paths=[] if is_cli else [str(target)],
+                    cli_paths=[str(target)] if is_cli else [],
+                )
+            assert exc.value.code == dl.EXIT_USAGE, f"direct path must reject {name!r}"
+        # Симлинк с безопасным именем, ведущий на цель с запрещённым символом
+        link = ext_base / f"safe-link-{i}"
+        link.symlink_to(target)
+        for is_cli in (True, False):
+            with pytest.raises(SystemExit) as exc:
+                dl.resolve_extra_read_paths(
+                    cfg_paths=[] if is_cli else [str(link)],
+                    cli_paths=[str(link)] if is_cli else [],
+                )
+            assert exc.value.code == dl.EXIT_USAGE, f"symlink target must reject {name!r}"
+
+    # raw_s с нулевым байтом \x00 -> SystemExit(64), без необработанного ValueError
+    nul_path = str(ext_base) + "/bad\x00path"
+    with pytest.raises(SystemExit) as exc_nul_cli:
+        dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[nul_path])
+    assert exc_nul_cli.value.code == dl.EXIT_USAGE
+    with pytest.raises(SystemExit) as exc_nul_cfg:
+        dl.resolve_extra_read_paths(cfg_paths=[nul_path], cli_paths=[])
+    assert exc_nul_cfg.value.code == dl.EXIT_USAGE
+
+
+def test_extra_read_paths_three_transports_and_protected_state(dl, repo, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("ext-transports")
+    real_plans = ext_base / "real-plans"
+    real_plans.mkdir()
+    (real_plans / ".git").mkdir()
+    (real_plans / "plan.md").write_text("v1\n")
+    link_plans = ext_base / "link-plans"
+    link_plans.symlink_to(real_plans)
+
+    real_api = ext_base / "openapi.yaml"
+    real_api.write_text("openapi: 3.1.0\n")
+    link_api = ext_base / "api-link.yaml"
+    link_api.symlink_to(real_api)
+
+    out_dir = dl.RUNS / "20260301-120000"
+    out_dir.mkdir(parents=True)
+    extra = (link_plans, link_api)
+
+    # 1. agy: без allowNonWorkspaceAccess, read_file в allow, write_file в deny, <dir>/.git read+write в deny
+    agy = dl.executor_agy_settings(out_dir, extra_read_paths=extra)
+    assert "allowNonWorkspaceAccess" not in agy
+    agy_allow = agy["permissions"]["allow"]
+    agy_deny = agy["permissions"]["deny"]
+    for p in (link_plans, real_plans.resolve()):
+        assert f"read_file({p})" in agy_allow
+        assert f"write_file({p})" in agy_deny
+        assert f"read_file({p / '.git'})" in agy_deny
+        assert f"write_file({p / '.git'})" in agy_deny
+    for p in (link_api, real_api.resolve()):
+        assert f"read_file({p})" in agy_allow
+        assert f"write_file({p})" in agy_deny
+        assert f"read_file({p / '.git'})" not in agy_deny
+
+    # 2. claude: Read(//<dir>/**) vs Read(//<file>), Edit/Write deny для p_norm и resolve(), <dir>/.git read+write deny
+    allowed, disallowed = dl.executor_claude_tools(out_dir, extra_read_paths=extra)
+    for p in (link_plans, real_plans.resolve()):
+        pat = "//" + str(p).lstrip("/")
+        assert f"Read({pat}/**)" in allowed
+        assert f"Edit({pat})" in disallowed
+        assert f"Write({pat})" in disallowed
+        assert f"Edit({pat}/**)" in disallowed
+        assert f"Write({pat}/**)" in disallowed
+        assert f"Read({pat}/.git)" in disallowed
+        assert f"Read({pat}/.git/**)" in disallowed
+        assert f"Edit({pat}/.git)" in disallowed
+        assert f"Write({pat}/.git/**)" in disallowed
+    for p in (link_api, real_api.resolve()):
+        pat = "//" + str(p).lstrip("/")
+        assert f"Read({pat})" in allowed
+        assert f"Read({pat}/**)" not in allowed
+        assert f"Edit({pat})" in disallowed
+        assert f"Write({pat})" in disallowed
+
+    # 3. opencode: различие файл/каталог в external_directory, <dir>/.git deny после allow, edit deny ДО .git/**/.llm-loop/**
+    oc = dl.executor_config(dl.PROTECTED, out_dir=out_dir, extra_read_paths=extra)["permission"]
+    edit_keys = list(oc["edit"])
+    assert edit_keys[-2:] == [".git/**", ".llm-loop/**"]
+    ext_dir = oc["external_directory"]
+    ext_keys = list(ext_dir)
+    for p in (link_plans, real_plans.resolve()):
+        assert oc["edit"][str(p)] == "deny"
+        assert oc["edit"][f"{p}/**"] == "deny"
+        assert oc["edit"][str(p / ".git")] == "deny"
+        assert oc["edit"][f"{p / '.git'}/**"] == "deny"
+        assert ext_dir[str(p)] == "allow"
+        assert ext_dir[f"{p}/**"] == "allow"
+        assert ext_dir[str(p / ".git")] == "deny"
+        assert ext_dir[f"{p / '.git'}/**"] == "deny"
+        assert ext_keys.index(f"{p / '.git'}/**") > ext_keys.index(f"{p}/**")
+    for p in (link_api, real_api.resolve()):
+        assert oc["edit"][str(p)] == "deny"
+        assert f"{p}/**" not in oc["edit"]
+        assert ext_dir[str(p)] == "allow"
+        assert f"{p}/**" not in ext_dir
+
+    # 4. Перекрывающиеся extra_read_paths (child перед parent), соседний worktree, путь внутри ROOT и исчезнувший путь
+    parent_ext = ext_base / "parent-ext"
+    child_repo = parent_ext / "child-repo"
+    (child_repo / ".git").mkdir(parents=True)
+    wt_sib = ext_base / "wt-sib-ext"
+    dl.git("worktree", "add", "-b", "br-sib-ext", str(wt_sib))
+    docs_in_root = repo / "docs"
+    docs_in_root.mkdir()
+    vanished = ext_base / "vanished-dir"
+    oc_edge = dl.executor_config(
+        dl.PROTECTED,
+        out_dir=out_dir,
+        extra_read_paths=(child_repo, parent_ext, wt_sib, docs_in_root, vanished),
+    )["permission"]
+    assert list(oc_edge["edit"])[-2:] == [".git/**", ".llm-loop/**"]
+    edge_ext = oc_edge["external_directory"]
+    edge_ext_keys = list(edge_ext)
+    # child_repo/.git остаётся deny ПОСЛЕ parent_ext/** allow (F1)
+    assert edge_ext[f"{parent_ext}/**"] == "allow"
+    assert edge_ext[str(child_repo / ".git")] == "deny"
+    assert edge_ext[f"{child_repo / '.git'}/**"] == "deny"
+    assert edge_ext_keys.index(f"{child_repo / '.git'}/**") > edge_ext_keys.index(f"{parent_ext}/**")
+    # соседний worktree не переоткрывается через extra_read_paths (F2)
+    assert edge_ext[f"{wt_sib.resolve()}/**"] == "deny"
+    # путь внутри ROOT получает относительный edit-deny (F3)
+    assert oc_edge["edit"]["docs"] == "deny"
+    assert oc_edge["edit"]["docs/**"] == "deny"
+    # исчезнувший путь консервативно трактуется как каталог (F4)
+    assert oc_edge["edit"][f"{vanished}/**"] == "deny"
+    assert edge_ext[f"{vanished / '.git'}/**"] == "deny"
+
+    # 5. extra_read_paths НЕ попадают в protected_state()
+    before = dl.protected_state(skip=out_dir)
+    (real_plans / "plan.md").write_text("v2 edited by human\n")
+    after = dl.protected_state(skip=out_dir)
+    assert before == after
+
+
+def test_extra_read_paths_worktree_main_root_and_claude_rel_git_deny(dl, repo, tmp_path_factory, monkeypatch):
+    ext_base = tmp_path_factory.mktemp("ext-wt-main")
+    docs_dir = repo / "docs"
+    docs_dir.mkdir()
+    api_yaml = docs_dir / "api.yaml"
+    api_yaml.write_text("openapi: 3.1.0\n")
+
+    # 1. Каталог внутри ROOT получает относительные Read(<rel>/.git) и Read(<rel>/.git/**) в executor_claude_tools
+    out_dir = dl.RUNS / "20260301-120001"
+    out_dir.mkdir(parents=True)
+    _, disallowed_root = dl.executor_claude_tools(out_dir, extra_read_paths=(docs_dir,))
+    assert "Read(docs/.git)" in disallowed_root
+    assert "Read(docs/.git/**)" in disallowed_root
+    pat_docs = "//" + str(docs_dir).lstrip("/")
+    assert f"Read({pat_docs}/.git)" in disallowed_root
+    assert f"Read({pat_docs}/.git/**)" in disallowed_root
+
+    # 2. Внешний linked worktree (ROOT != MAIN_ROOT): --read-path docs/api.yaml открыт read-only во всех 3 транспортах
+    wt = ext_base / "wt-ext"
+    dl.git("worktree", "add", "-b", "br-wt-ext", str(wt))
+    monkeypatch.setattr(dl, "ROOT", wt)
+
+    resolved = dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=["docs/api.yaml"])
+    assert resolved == (api_yaml,)
+
+    # opencode: external_directory allow для docs/api.yaml, edit deny для docs/api.yaml, защищённые подпути MAIN_ROOT остаются deny
+    oc = dl.executor_config(
+        dl.PROTECTED,
+        out_dir=out_dir,
+        extra_read_paths=(api_yaml, repo / ".claude", repo / ".llm-loop", repo / ".git", repo / ".env"),
+    )["permission"]
+    ext_dir = oc["external_directory"]
+    assert ext_dir[str(api_yaml)] == "allow"
+    assert oc["edit"][str(api_yaml)] == "deny"
+    assert ext_dir.get(str(repo / ".claude")) != "allow"
+    assert ext_dir.get(str(repo / ".llm-loop")) != "allow"
+    assert ext_dir.get(str(repo / ".git")) != "allow"
+    assert ext_dir.get(str(repo / ".env")) != "allow"
+
+    # agy: read_file allow + write_file deny
+    agy = dl.executor_agy_settings(out_dir, extra_read_paths=resolved)
+    assert f"read_file({api_yaml})" in agy["permissions"]["allow"]
+    assert f"write_file({api_yaml})" in agy["permissions"]["deny"]
+
+    # claude: Read allow + Edit/Write deny
+    allowed_wt, disallowed_wt = dl.executor_claude_tools(out_dir, extra_read_paths=resolved)
+    pat_api = "//" + str(api_yaml).lstrip("/")
+    assert f"Read({pat_api})" in allowed_wt
+    assert f"Edit({pat_api})" in disallowed_wt
+    assert f"Write({pat_api})" in disallowed_wt
+
+
+def test_extra_read_paths_limits_text_continue_and_worktree(dl, repo, tmp_path_factory, monkeypatch):
+    plans = repo.parent / f"{repo.name}-ext-plans"
+    plans.mkdir()
+    (plans / "p.md").write_text("plan\n")
+    api_file = repo.parent / f"{repo.name}-api.yaml"
+    api_file.write_text("openapi: 3.1.0\n")
+
+    # limits_text: обратная совместимость без 2-го аргумента и вывод при непустом extra_read_paths
+    base_limits = dl.limits_text(ns())
+    assert "read-only" not in base_limits
+    ext_limits = dl.limits_text(ns(), extra_read_paths=(plans,))
+    assert str(plans) in ext_limits
+    assert "read-only" in ext_limits
+    assert ".git" in ext_limits
+
+    # Fail-fast до создания --worktree при отсутствующем --read-path -> код 64, слот не создан
+    with pytest.raises(SystemExit) as e_wt:
+        dl.run(ns(worktree="pkt-bad-rp", task="t", read_path=["../no-such-path"]))
+    assert e_wt.value.code == dl.EXIT_USAGE
+    assert not (dl.worktrees_root() / "pkt-bad-rp").exists()
+
+    # Наследование относительных extra_read_paths и --read-path в --worktree + проброс в limits и настройки
+    monkeypatch.setattr(dl, "EXTRA_READ_PATHS", [f"../{plans.name}"])
+    seen_prompts = []
+    seen_configs = []
+
+    def fake_opencode(prompt, out_dir, tag, model, session=None, title=None):
+        seen_prompts.append(prompt)
+        seen_configs.append(dl.EXECUTOR_CONFIG)
+        (dl.ROOT / "a.txt").write_text("wt-changed\n")
+        return "ses_wt", "готово"
+
+    monkeypatch.setattr(dl, "opencode", fake_opencode)
+    monkeypatch.setattr(dl, "claude", lambda prompt, out_dir, tag: APPROVE)
+    rc = dl.run(ns(worktree="pkt-rp", task="сделай", read_path=[f"../{api_file.name}"]))
+    assert rc == dl.EXIT_PASS
+    assert seen_prompts and str(plans) in seen_prompts[0] and str(api_file) in seen_prompts[0]
+    ext_dir = seen_configs[0]["permission"]["external_directory"]
+    assert ext_dir[f"{plans}/**"] == "allow"
+    assert ext_dir[str(api_file)] == "allow"
+
+    # Сохранение read_paths в state.json и result.json и объединение при --continue
+    monkeypatch.setattr(dl, "EXTRA_READ_PATHS", [])
+    seen_state_read_paths = []
+
+    def exec_check_state(tag):
+        run_dirs = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")
+        st = json.loads((run_dirs[-1] / "state.json").read_text())
+        seen_state_read_paths.append(st["args"]["read_paths"])
+        (dl.ROOT / "a.txt").write_text(f"cont-{tag}\n")
+
+    stub(dl, monkeypatch, exec_check_state, lambda tag: CHANGES)
+    rc1 = dl.run(ns(task="шаг 1", rounds=0, read_path=[str(plans)]))
+    assert rc1 == dl.EXIT_OPEN
+    assert seen_state_read_paths == [[str(plans)]]
+    res1 = result_of(dl)
+    assert res1["args"]["read_paths"] == [str(plans)]
+    run1_name = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1].name
+
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"cont2-{tag}\n"), lambda tag: APPROVE)
+    rc2 = dl.run(ns(cont=run1_name, task=None, read_path=[str(api_file), str(plans)]))
+    assert rc2 == dl.EXIT_PASS
+    res2 = result_of(dl)
+    assert res2["args"]["read_paths"] == [str(plans), str(api_file)]
+
+    # Проброс extra_read_paths из turn() в exec_agy и exec_claude
+    out_dir = dl.RUNS / "turn-wire"
+    out_dir.mkdir(parents=True)
+    dl.RUN.clear()
+    dl.RUN.update(dl.fresh_run())
+    got_agy, got_claude = [], []
+    monkeypatch.setattr(dl, "exec_agy", lambda *a, **kw: (got_agy.append(kw.get("extra_read_paths")), ("s1", "ok"))[1])
+    monkeypatch.setattr(dl, "exec_claude", lambda *a, **kw: (got_claude.append(kw.get("extra_read_paths")), ("s2", "ok"))[1])
+    dl.turn("p", out_dir, "impl", "agy:model", extra_read_paths=(plans,))
+    dl.turn("p", out_dir, "impl", "claude:sonnet", extra_read_paths=(api_file,))
+    assert got_agy == [(plans,)]
+    assert got_claude == [(api_file,)]
+
+    # CLI-парсер run принимает повторяемый --read-path
+    captured = {}
+    monkeypatch.setattr(dl, "run", lambda a: (captured.setdefault("args", a), 0)[1])
+    monkeypatch.setattr(dl.sys, "argv", ["llm-loop", "run", "--read-path", str(plans), "--read-path", str(api_file), "задача"])
+    with pytest.raises(SystemExit) as e_cli:
+        dl.main()
+    assert e_cli.value.code == 0
+    assert captured["args"].read_path == [str(plans), str(api_file)]
+
+
+def test_extra_read_paths_continue_null_read_paths(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"null-rp-{tag}\n"), lambda tag: CHANGES)
+    rc1 = dl.run(ns(task="шаг 1", rounds=0))
+    assert rc1 == dl.EXIT_OPEN
+    run1_dir = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1]
+    res_path = run1_dir / "result.json"
+    meta = json.loads(res_path.read_text())
+    meta["args"]["read_paths"] = None
+    res_path.write_text(json.dumps(meta))
+
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"null-rp2-{tag}\n"), lambda tag: APPROVE)
+    rc2 = dl.run(ns(cont=run1_dir.name, task=None))
+    assert rc2 == dl.EXIT_PASS
+    assert result_of(dl)["args"]["read_paths"] == []
+
+
+def test_extra_read_paths_blocks_env_secrets_across_transports(dl, repo, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("ext-env-secrets")
+    other = ext_base / "other-repo"
+    other.mkdir()
+    (other / ".git").mkdir()
+    (other / ".env").write_text("SECRET=1\n")
+    (other / ".env.local").write_text("SECRET=2\n")
+    (other / ".env.example").write_text("SECRET=placeholder\n")
+    (other / "sub").mkdir()
+    (other / "sub" / ".env.prod").write_text("SECRET=3\n")
+    (other / "sub" / ".env.template").write_text("SECRET=tpl\n")
+    # Секретный каталог .env.d с шаблонным файлом внутри (F1, F2)
+    (other / ".env.d").mkdir()
+    (other / ".env.d" / "config.example").write_text("SECRET=4\n")
+    # Симлинк на .env и .env.local
+    link_env = ext_base / "link-env"
+    link_env.symlink_to(other / ".env")
+    link_env_local = ext_base / "link-env-local"
+    link_env_local.symlink_to(other / ".env.local")
+    # Симлинк на каталог other
+    link_other = ext_base / "link-other"
+    link_other.symlink_to(other)
+
+    # 1. resolve_extra_read_paths: прямой .env / .env.local / симлинк -> 64; .env.example -> разрешён
+    for bad in (other / ".env", other / ".env.local", other / "sub" / ".env.prod", link_env, link_env_local):
+        with pytest.raises(SystemExit) as exc_cli:
+            dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[str(bad)])
+        assert exc_cli.value.code == dl.EXIT_USAGE, f"cli must reject {bad}"
+        with pytest.raises(SystemExit) as exc_cfg:
+            dl.resolve_extra_read_paths(cfg_paths=[str(bad)], cli_paths=[])
+        assert exc_cfg.value.code == dl.EXIT_USAGE, f"cfg must reject {bad}"
+
+    assert dl.resolve_extra_read_paths(cfg_paths=[], cli_paths=[str(other / ".env.example")]) == (other / ".env.example",)
+    assert dl.resolve_extra_read_paths(cfg_paths=[str(other / "sub" / ".env.template")], cli_paths=[]) == (
+        other / "sub" / ".env.template",
+    )
+
+    out_dir = dl.RUNS / "20260301-120002"
+    out_dir.mkdir(parents=True)
+
+    # 2. executor_config (opencode): deny .env* и **/.env*, шаблоны разрешены, но .git остаётся ПОСЛЕ всего
+    oc = dl.executor_config(dl.PROTECTED, out_dir=out_dir, extra_read_paths=(link_other,))["permission"]
+    ext_dir = oc["external_directory"]
+    ext_keys = list(ext_dir)
+    for p in (link_other, other.resolve()):
+        assert ext_dir[f"{p}/.env*"] == "deny"
+        assert ext_dir[f"{p}/**/.env*"] == "deny"
+        assert ext_keys.index(f"{p}/.env*") > ext_keys.index(f"{p}/**")
+        assert ext_keys.index(f"{p}/**/.env*") > ext_keys.index(f"{p}/**")
+        assert ext_dir[f"{p}/.env*.example"] == "allow"
+        assert ext_dir[f"{p}/**/.env*.example"] == "allow"
+        assert ext_keys.index(f"{p}/.env*.example") > ext_keys.index(f"{p}/.env*")
+        assert ext_dir[str(p / ".env.d")] == "deny"
+        assert ext_dir[f"{p / '.env.d'}/**"] == "deny"
+        assert ext_keys.index(f"{p / '.env.d'}/**") > ext_keys.index(f"{p}/**/.env*.example")
+        assert ext_dir[f"{p / '.git'}/**"] == "deny"
+        assert ext_keys.index(f"{p / '.git'}/**") > ext_keys.index(f"{p / '.env.d'}/**")
+
+    # 3. executor_claude_tools (claude): Read(//<pat>/.env*), Read(//<pat>/.env*/**) и **-аналоги + относительные внутри ROOT
+    docs_in_root = repo / "docs-env"
+    docs_in_root.mkdir()
+    _, disallowed = dl.executor_claude_tools(out_dir, extra_read_paths=(link_other, docs_in_root))
+    for p in (link_other, other.resolve()):
+        pat = "//" + str(p).lstrip("/")
+        assert f"Read({pat}/.env*)" in disallowed
+        assert f"Read({pat}/.env*/**)" in disallowed
+        assert f"Read({pat}/**/.env*)" in disallowed
+        assert f"Read({pat}/**/.env*/**)" in disallowed
+    assert "Read(docs-env/.env*)" in disallowed
+    assert "Read(docs-env/.env*/**)" in disallowed
+    assert "Read(docs-env/**/.env*)" in disallowed
+    assert "Read(docs-env/**/.env*/**)" in disallowed
+
+    # 4. executor_agy_settings (agy): read_file/write_file deny для .env и существующих не-шаблонных .env*
+    empty_dir = ext_base / "empty-no-env"
+    empty_dir.mkdir()
+    agy = dl.executor_agy_settings(out_dir, extra_read_paths=(link_other, empty_dir))
+    agy_deny = agy["permissions"]["deny"]
+    for p in (link_other, other.resolve()):
+        for rel in (".env", ".env.local", ".env.d", "sub/.env.prod"):
+            assert f"read_file({p / rel})" in agy_deny
+            assert f"write_file({p / rel})" in agy_deny
+        assert f"read_file({p / '.env.example'})" not in agy_deny
+        assert f"read_file({p / 'sub' / '.env.template'})" not in agy_deny
+    # Безусловный запрет .env даже если файла .env в каталоге ещё нет (F6)
+    assert f"read_file({empty_dir / '.env'})" in agy_deny
+    assert f"write_file({empty_dir / '.env'})" in agy_deny
+
+
+def test_extra_read_paths_scan_env_files_invariants_and_metachars(dl, repo, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("ext-env-scan")
+    root = ext_base / "proj"
+    root.mkdir()
+    # Верхний уровень
+    (root / ".env.top").write_text("1\n")
+    (root / ".env.example").write_text("tpl\n")
+    # Каталог .env.dir с глубокими файлами внутри: сам каталог попадает в found, но внутрь не спускаемся (F5)
+    env_dir = root / ".env.dir"
+    env_dir.mkdir()
+    for i in range(20):
+        (env_dir / f".env.inner{i}").write_text("x\n")
+    # Пропускаемые каталоги
+    for skip in (".git", "node_modules", ".venv", "target", ".cache"):
+        d = root / skip
+        d.mkdir()
+        (d / ".env.skipped").write_text("x\n")
+    # Симлинк-каталог не обходится
+    outside = ext_base / "outside-secret"
+    outside.mkdir()
+    (outside / ".env.outside").write_text("x\n")
+    (root / "symdir").symlink_to(outside)
+    # Глубина: max_depth=4 -> глубина 4 видна, глубина 5 не видна
+    d4 = root / "a" / "b" / "c" / "d"
+    d4.mkdir(parents=True)
+    (d4 / ".env.d4").write_text("x\n")
+    d5 = d4 / "e"
+    d5.mkdir()
+    (d5 / ".env.d5").write_text("x\n")
+
+    found = dl._scan_extra_env_files(root)
+    assert Path(".env.top") in found
+    assert Path(".env.dir") in found
+    assert Path(".env.dir/.env.inner0") not in found  # не спускаемся внутрь уже закрытого .env* каталога
+    assert Path("a/b/c/d/.env.d4") in found
+    assert Path("a/b/c/d/e/.env.d5") not in found
+    assert all(".env.skipped" not in str(p) for p in found)
+    assert all(".env.outside" not in str(p) for p in found)
+    assert Path(".env.example") not in found
+
+    # max_entries ограничивает глубже depth=0, но верхний уровень покрывается полностью (F5, F6)
+    wide = ext_base / "wide"
+    wide.mkdir()
+    for i in range(15):
+        (wide / f"f{i:02d}.txt").write_text("x\n")
+    (wide / ".env.zlast").write_text("x\n")
+    sub = wide / "sub"
+    sub.mkdir()
+    (sub / ".env.sub").write_text("x\n")
+    found_limited = dl._scan_extra_env_files(wide, max_entries=5)
+    assert Path(".env.zlast") in found_limited
+    assert Path("sub/.env.sub") not in found_limited
+
+    # Метасимвол в имени найденного .env* файла -> fail-closed EXIT_USAGE (F3)
+    bad_dir = ext_base / "bad-env-name"
+    bad_dir.mkdir()
+    (bad_dir / ".env.local)").write_text("SECRET=1\n")
+    out_dir = dl.RUNS / "20260301-120003"
+    out_dir.mkdir(parents=True)
+    with pytest.raises(SystemExit) as exc:
+        dl.executor_agy_settings(out_dir, extra_read_paths=(bad_dir,))
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_extra_read_paths_continue_invalid_read_paths_type(dl, repo, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"bad-rp-{tag}\n"), lambda tag: CHANGES)
+    rc1 = dl.run(ns(task="шаг 1", rounds=0))
+    assert rc1 == dl.EXIT_OPEN
+    run1_dir = sorted(d for d in dl.RUNS.iterdir() if d.is_dir() and d.name != "wt")[-1]
+    res_path = run1_dir / "result.json"
+    orig_meta = json.loads(res_path.read_text())
+
+    for bad_val in ("../plans", 123, ["ok", 456], {"a": "b"}):
+        meta = json.loads(json.dumps(orig_meta))
+        meta["args"]["read_paths"] = bad_val
+        res_path.write_text(json.dumps(meta))
+        with pytest.raises(SystemExit) as exc:
+            dl.run(ns(cont=run1_dir.name, task=None))
+        assert exc.value.code == dl.EXIT_USAGE, f"must reject read_paths={bad_val!r}"
+
+
+@pytest.mark.parametrize("done_state", ["done", "DONE"])
+def test_exec_agy_read_file_denied_recovers_with_nonempty_response_and_delta_tokens(
+    dl, repo, tmp_path, monkeypatch, done_state
+):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-read-rec"}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 1, "step_type": "tool", "state": {done_state!r},
+        "tool_name": "read_file",
+        "tool_info": {{"parameters": {{"Path": "/outside/secret-plan.md"}}}}
+    }}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-read-rec", "status": "SUCCESS",
+        "response": "промежуточный текст до отказа",
+        "usage": {{"input_tokens": 100, "output_tokens": 20, "thinking_tokens": 5, "cache_read_tokens": 10}},
+        "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-read-rec"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-read-rec", "status": "SUCCESS",
+        "response": "итоговый отчёт без чтения внешнего файла",
+        "usage": {{"input_tokens": 150, "output_tokens": 45, "thinking_tokens": 15, "cache_read_tokens": 70}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / f"run-agy-read-rec-{done_state}"
+    run_dir.mkdir(parents=True)
+
+    sid, text = dl.exec_agy("реализуй задачу", run_dir, "impl")
+    assert (sid, text) == ("conv-read-rec", "итоговый отчёт без чтения внешнего файла")
+    assert counter.read_text() == "2"
+    assert dl.RUN["retries"] == 0
+    assert (run_dir / "impl.jsonl").is_file()
+    assert (run_dir / "impl-recover-1.jsonl").is_file()
+
+    # Токены учтены строго по дельте (без двойного счёта)
+    assert dl.RUN["executor_tokens"] == {
+        "input": 150, "output": 45, "reasoning": 15, "cache_read": 70, "cache_write": 0,
+    }
+    assert dl.RUN["tokens"] == dl.RUN["executor_tokens"]
+
+    args_calls = [blk.strip().splitlines() for blk in args_file.read_text().split("---\n") if blk.strip()]
+    assert "--conversation" not in args_calls[0]
+    assert "--conversation" in args_calls[1] and "conv-read-rec" in args_calls[1]
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert "/outside/secret-plan.md" in stdin_calls[1]
+    assert "shell" in stdin_calls[1].lower() or "cat" in stdin_calls[1].lower()
+
+
+def test_exec_agy_resets_last_denied_path_on_agent_response_and_records_outer_tag_background(
+    dl, repo, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-bg-rec"}}))
+    # Первый отклонённый read_file, затем agent_response должен его сбросить, затем новый отклонённый read_file
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 1, "step_type": "tool", "state": "DONE",
+        "tool_name": "read_file",
+        "tool_info": {{"parameters": {{"Path": "/stale/old-path.md"}}}}
+    }}}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 2, "step_type": "agent_response", "state": "DONE"
+    }}}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 3, "step_type": "tool", "state": "DONE",
+        "tool_name": "read_file",
+        "tool_info": {{"parameters": {{"AbsolutePath": "/fresh/real-denied.md"}}}}
+    }}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-bg-rec", "status": "SUCCESS", "response": "",
+        "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+    }}}}))
+elif c == 2:
+    # В догоне recover-1 запускается фоновая команда -> в RUN['background'] должен попасть внешний tag 'impl'
+    print(json.dumps({{"event": "init", "conversation_id": "conv-bg-rec"}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 4, "step_type": "tool", "state": "DONE",
+        "tool_name": "run_command",
+        "tool_info": {{
+            "parameters": {{"CommandLine": "pytest", "IsDaemon": True}},
+            "output": "Tool is running as a background task"
+        }}
+    }}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-bg-rec", "status": "SUCCESS", "response": "запустил в фоне",
+    }}}}))
+else:
+    # BACKGROUND_NUDGE из turn() -> impl-bg
+    print(json.dumps({{"event": "init", "conversation_id": "conv-bg-rec"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-bg-rec", "status": "SUCCESS", "response": "перезапустил в переднем плане",
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-bg-rec"
+    run_dir.mkdir(parents=True)
+
+    sid, text = dl.turn("задача", run_dir, "impl", "agy")
+    assert (sid, text) == ("conv-bg-rec", "перезапустил в переднем плане")
+    assert counter.read_text() == "3"
+    assert "impl" in dl.RUN["background"]
+    assert "impl-recover-1" not in dl.RUN["background"]
+    assert (run_dir / "impl-recover-1.jsonl").is_file()
+    assert (run_dir / "impl-bg.jsonl").is_file()
+
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert "/fresh/real-denied.md" in stdin_calls[1]
+    assert "/stale/old-path.md" not in stdin_calls[1]
+
+
+def test_exec_agy_read_file_denied_exhausts_two_recoveries_and_fails_infra(dl, repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+print(json.dumps({{"event": "init", "conversation_id": "conv-exhaust-rf"}}))
+print(json.dumps({{"event": "step_update", "step_update": {{
+    "step_index": c, "step_type": "tool", "state": "DONE",
+    "tool_name": "read_file",
+    "tool_info": {{"parameters": {{"path": f"/forbidden/file-{{c}}.txt"}}}}
+}}}}))
+print(json.dumps({{"event": "result", "result": {{
+    "conversation_id": "conv-exhaust-rf", "status": "SUCCESS", "response": "пробую снова",
+    "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-rf-exhaust"
+    run_dir.mkdir(parents=True)
+
+    with pytest.raises(dl.Stop) as exc:
+        dl.exec_agy("задача", run_dir, "impl")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert counter.read_text() == str(1 + dl.AGY_DENIED_READ_RECOVERIES)
+    assert dl.RUN["retries"] == 0
+    assert (run_dir / "impl-recover-1.jsonl").is_file()
+    assert (run_dir / "impl-recover-2.jsonl").is_file()
+    assert "denied_actions=read_file" in exc.value.reason
+    assert "/forbidden/file-3.txt" in exc.value.reason
+
+
+@pytest.mark.parametrize("action,sandbox,expect_hint", [
+    ("write_file", False, False),
+    ("command", True, True),
+])
+def test_exec_agy_non_read_denied_with_nonempty_response_is_immediate_infra(
+    dl, repo, tmp_path, monkeypatch, action, sandbox, expect_hint
+):
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "AGY_SANDBOX", sandbox)
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    tool_name = "run_command" if action == "command" else "write_file"
+    params = {"CommandLine": "git commit -m x"} if action == "command" else {"Path": ".env"}
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+print(json.dumps({{"event": "init", "conversation_id": "conv-non-rf"}}))
+print(json.dumps({{"event": "step_update", "step_update": {{
+    "step_index": 1, "step_type": "tool", "state": "DONE",
+    "tool_name": {tool_name!r},
+    "tool_info": {{"parameters": {params!r}}}
+}}}}))
+print(json.dumps({{"event": "result", "result": {{
+    "conversation_id": "conv-non-rf", "status": "SUCCESS",
+    "response": "непустой промежуточный текст, который нельзя принимать за готовый отчёт",
+    "denied_actions": [{{"action": {action!r}, "display_name": "Tool"}}],
+}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / f"run-agy-non-rf-{action}"
+    run_dir.mkdir(parents=True)
+
+    with pytest.raises(dl.Stop) as exc:
+        dl.exec_agy("задача", run_dir, "impl")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert counter.read_text() == "1"
+    assert dl.RUN["retries"] == 0
+    assert not (run_dir / "impl-recover-1.jsonl").exists()
+    assert f"denied_actions={action}" in exc.value.reason
+    if expect_hint:
+        assert "LLM_LOOP_AGY_SANDBOX=0" in exc.value.reason
+        assert "git commit -m x" in exc.value.reason
+    else:
+        assert "LLM_LOOP_AGY_SANDBOX=0" not in exc.value.reason
+
+
+def test_agy_transient_model_error_cases(dl):
+    # Деградированный каталог (<= 2 моделей) -> True независимо от num_turns
+    assert dl._agy_transient_model_error(
+        "invalid model selection 'x'\nAvailable models:\n  Gemini 4 Hydrogen (High)",
+        num_turns=None,
+    )
+    assert dl._agy_transient_model_error(
+        "model 'x' not recognized. Available models: Model A, Model B",
+        num_turns=1,
+    )
+    # Нет Available models: и строго num_turns == 0 -> True для модельных ошибок
+    assert dl._agy_transient_model_error("invalid model selection 'x'", num_turns=0)
+    assert dl._agy_transient_model_error("model 'x' not recognized", num_turns=0)
+    # Нет Available models: и num_turns == 0, но ошибка не про модель -> False
+    assert not dl._agy_transient_model_error("flag --sandbox not recognized", num_turns=0)
+    assert not dl._agy_transient_model_error("command not recognized", num_turns=0)
+    # Нет Available models: и num_turns is None / bool / > 0 -> False
+    assert not dl._agy_transient_model_error("invalid model selection 'x'", num_turns=None)
+    assert not dl._agy_transient_model_error("invalid model selection 'x'", num_turns=False)
+    assert not dl._agy_transient_model_error("invalid model selection 'x'", num_turns=1)
+    # Полный каталог (> 2 моделей) -> False даже при num_turns == 0
+    assert not dl._agy_transient_model_error(
+        "invalid model selection 'x'\nAvailable models: A, B, C",
+        num_turns=0,
+    )
+    # Не модельная ошибка -> False
+    assert not dl._agy_transient_model_error("quota exceeded", num_turns=0)
+
+
+def test_exec_agy_transient_model_error_num_turns_zero_resends_prompt_and_rolls_back_session(
+    dl, repo, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-dead-0"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "ERROR", "num_turns": 0,
+        "error": "invalid model selection 'gemini-neon-high'",
+    }}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-alive-1"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "SUCCESS", "response": "выполнено со второй попытки",
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-nt0"
+    run_dir.mkdir(parents=True)
+
+    # Сначала проверим напрямую exec_agy: откат RUN["session"] и Transient.resend_prompt=True
+    with pytest.raises(dl.Transient) as t_exc:
+        dl.exec_agy("исходная задача", run_dir, "impl-direct")
+    assert t_exc.value.resend_prompt is True
+    assert t_exc.value.sid is None
+    assert dl.RUN["session"] is None
+
+    # Сбросим счётчик и проверим полный цикл через turn()
+    counter.unlink()
+    args_file.unlink()
+    stdin_file.unlink()
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    sid, text = dl.turn("исходная задача", run_dir, "impl", "agy")
+    assert (sid, text) == ("conv-alive-1", "выполнено со второй попытки")
+    assert dl.RUN["retries"] == 1
+    assert dl.RUN["session"] == "conv-alive-1"
+
+    args_calls = [blk.strip().splitlines() for blk in args_file.read_text().split("---\n") if blk.strip()]
+    assert "--conversation" not in args_calls[0]
+    assert "--conversation" not in args_calls[1]
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert stdin_calls[1] == "исходная задача"
+    assert "сбоя связи" not in stdin_calls[1]
+
+
+@pytest.mark.parametrize("stderr_msg,should_retry", [
+    ("error: invalid model selection 'x'\nAvailable models:\n  Gemini 4 Hydrogen (High)\n", True),
+    ("error: invalid model selection 'typo-model'\n", False),
+])
+def test_exec_agy_no_result_no_init_model_error_retry_only_on_degraded_catalog(
+    dl, repo, tmp_path, monkeypatch, stderr_msg, should_retry
+):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    sys.stderr.write({stderr_msg!r})
+    sys.exit(1)
+print(json.dumps({{"event": "init", "conversation_id": "conv-ok"}}))
+print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "ок"}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / f"run-agy-noinit-{should_retry}"
+    run_dir.mkdir(parents=True)
+
+    if should_retry:
+        sid, text = dl.turn("задача с нуля", run_dir, "impl", "agy")
+        assert (sid, text) == ("conv-ok", "ок")
+        assert dl.RUN["retries"] == 1
+        stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+        assert stdin_calls[1] == "задача с нуля"
+    else:
+        with pytest.raises(dl.Stop) as exc:
+            dl.turn("задача с нуля", run_dir, "impl", "agy")
+        assert exc.value.code == dl.EXIT_INFRA
+        assert dl.RUN["retries"] == 0
+        assert counter.read_text() == "1"
+
+
+@pytest.mark.parametrize("err_msg,should_retry", [
+    ("invalid model selection 'x'", True),
+    ("invalid model selection 'x'\nAvailable models: A, B, C", False),
+])
+def test_review_agy_num_turns_zero_model_error_retry_vs_full_catalog(
+    dl, repo, tmp_path, monkeypatch, err_msg, should_retry
+):
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "ERROR", "num_turns": 0, "error": {err_msg!r},
+    }}}}))
+else:
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "SUCCESS", "conversation_id": "conv-rev-ok",
+        "response": {REVIEW_OK!r},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = repo / ".llm-loop" / f"r-agy-nt0-{should_retry}"
+    run_dir.mkdir(parents=True)
+
+    if should_retry:
+        text = dl.review_agy("ревью", run_dir, "review-1")
+        assert text.endswith("VERDICT: APPROVE")
+        assert dl.RUN["retries"] == 1
+        assert (run_dir / "review-1-retry.raw.json").is_file()
+    else:
+        with pytest.raises(dl.Stop) as exc:
+            dl.review_agy("ревью", run_dir, "review-1")
+        assert exc.value.code == dl.EXIT_INFRA
+        assert exc.value.num_turns == 0
+        assert dl.RUN["retries"] == 0
+        assert counter.read_text() == "1"
+        assert not (run_dir / "review-1-retry.raw.json").exists()
+
+
+def test_exec_agy_transient_model_error_during_read_file_recovery_resends_nudge_not_task_prompt(
+    dl, repo, tmp_path, monkeypatch
+):
+    """F1: Transient с num_turns == 0 на impl-recover-1 повторяет AGY_READ_DENIED_NUDGE, а не исходный prompt."""
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "args.txt", tmp_path / "stdin.txt"
+    counter = tmp_path / "cnt.txt"
+    behavior = f"""
+c = int(open({str(counter)!r}).read()) + 1 if os.path.exists({str(counter)!r}) else 1
+open({str(counter)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rec-tr"}}))
+    print(json.dumps({{"event": "step_update", "step_update": {{
+        "step_index": 1, "step_type": "tool", "state": "ERROR",
+        "tool_name": "read_file",
+        "tool_info": {{"parameters": {{"Path": "/blocked/plan.md"}},
+                      "error": {{"type": "TOOL_ERROR", "message": "read denied"}}}}
+    }}}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-tr", "status": "SUCCESS", "response": "",
+        "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+    }}}}))
+elif c == 2:
+    # На догоне impl-recover-1 падает каталог моделей с num_turns=0
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rec-tr"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-tr", "status": "ERROR", "num_turns": 0,
+        "error": "invalid model selection 'gemini-neon-high'",
+    }}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rec-tr"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rec-tr", "status": "SUCCESS",
+        "response": "догон успешен после повтора",
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, behavior))
+    run_dir = dl.RUNS / "run-agy-rec-transient"
+    run_dir.mkdir(parents=True)
+
+    sid, text = dl.turn("ПОЛНЫЙ ИСХОДНЫЙ ПРОМПТ ЗАДАЧИ", run_dir, "impl", "agy")
+    assert (sid, text) == ("conv-rec-tr", "догон успешен после повтора")
+    assert dl.RUN["retries"] == 1
+    assert counter.read_text() == "3"
+
+    args_calls = [blk.strip().splitlines() for blk in args_file.read_text().split("---\n") if blk.strip()]
+    assert "--conversation" in args_calls[2] and "conv-rec-tr" in args_calls[2]
+    stdin_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_file.read_text().split("---\n") if blk.strip()]
+    assert "/blocked/plan.md" in stdin_calls[2]
+    assert "ПОЛНЫЙ ИСХОДНЫЙ ПРОМПТ ЗАДАЧИ" not in stdin_calls[2]
+
+
+def test_exec_agy_quota_with_warning_not_recognized_and_warning_catalog_do_not_retry(
+    dl, repo, tmp_path, monkeypatch
+):
+    """F2: квота + warning 'not recognized' при num_turns=0 и warning с Available models не ретраятся."""
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+    assert not dl._agy_transient_model_error("quota exceeded; warning: flag not recognized", num_turns=0)
+    assert not dl._agy_transient_model_error("unauthorized; invalid model 'x'\nAvailable models: A", num_turns=0)
+
+    # 1) status=ERROR, num_turns=0, error="quota exceeded", stderr="warning: flag not recognized"
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    counter1 = tmp_path / "cnt1.txt"
+    beh1 = f"""
+c = int(open({str(counter1)!r}).read()) + 1 if os.path.exists({str(counter1)!r}) else 1
+open({str(counter1)!r}, 'w').write(str(c))
+sys.stderr.write("warning: flag not recognized\\n")
+print(json.dumps({{"event": "init", "conversation_id": "conv-q"}}))
+print(json.dumps({{"event": "result", "result": {{
+    "status": "ERROR", "num_turns": 0, "error": "quota exceeded",
+}}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "a1.txt", tmp_path / "s1.txt", beh1))
+    run_dir1 = dl.RUNS / "run-agy-quota-warn"
+    run_dir1.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc1:
+        dl.turn("задача", run_dir1, "impl", "agy")
+    assert exc1.value.code == dl.EXIT_INFRA
+    assert dl.RUN["retries"] == 0
+    assert counter1.read_text() == "1"
+
+    # 2) result is None, stderr имеет warning-блок с Available models: A, но реальная ошибка — опечатка без каталога
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    counter2 = tmp_path / "cnt2.txt"
+    beh2 = f"""
+c = int(open({str(counter2)!r}).read()) + 1 if os.path.exists({str(counter2)!r}) else 1
+open({str(counter2)!r}, 'w').write(str(c))
+sys.stderr.write("warning: deprecated\\n  Available models: A\\nFix: update\\nerror: invalid model selection 'typo'\\n")
+sys.exit(1)
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "a2.txt", tmp_path / "s2.txt", beh2))
+    run_dir2 = dl.RUNS / "run-agy-warn-cat"
+    run_dir2.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc2:
+        dl.turn("задача", run_dir2, "impl", "agy")
+    assert exc2.value.code == dl.EXIT_INFRA
+    assert dl.RUN["retries"] == 0
+    assert counter2.read_text() == "1"
+
+
+def test_exec_agy_preserves_tool_error_across_agent_response_and_rollback_state_json(
+    dl, repo, tmp_path, monkeypatch
+):
+    """F3, F4, F5: сохранение TOOL_ERROR после agent_response; откат RUN['session'] и state.json (None и conv-old);
+    ev_type='error' с деградированным каталогом; смешанный denied_actions и пустой sid."""
+    monkeypatch.setattr(dl, "RETRY_PAUSE", 0)
+
+    # F3: write_file TOOL_ERROR -> agent_response -> result с denied_actions сохраняет TOOL_ERROR
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    beh_f3 = (
+        'print(json.dumps({"event": "init", "conversation_id": "conv-f3"}))\n'
+        'print(json.dumps({"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", '
+        '"tool_name": "write_file", "state": "ERROR", '
+        '"tool_info": {"error": {"type": "TOOL_ERROR", "message": "policy blocked write"}}}}))\n'
+        'print(json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "agent_response", "state": "DONE"}}))\n'
+        'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "пытался записать", '
+        '"denied_actions": [{"action": "write_file", "display_name": "Edit"}]}}))\n'
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "a3.txt", tmp_path / "s3.txt", beh_f3))
+    run_dir3 = dl.RUNS / "run-agy-f3"
+    run_dir3.mkdir(parents=True)
+    with pytest.raises(dl.Stop) as exc3:
+        dl.exec_agy("задача", run_dir3, "impl")
+    assert exc3.value.code == dl.EXIT_INFRA
+    assert "policy blocked write" in exc3.value.reason
+
+    # F4 + state.json: откат RUN['session'] и state.json при session=None и при session="conv-old"
+    beh_f4 = (
+        'print(json.dumps({"event": "init", "conversation_id": "conv-new-dead"}))\n'
+        'print(json.dumps({"event": "result", "result": {"status": "ERROR", "num_turns": 0, '
+        '"error": "invalid model selection \'x\'"}}))\n'
+    )
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / "a4.txt", tmp_path / "s4.txt", beh_f4))
+    run_dir4 = dl.RUNS / "run-agy-f4"
+    run_dir4.mkdir(parents=True)
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Transient) as exc4a:
+        dl.exec_agy("задача", run_dir4, "impl-a", session=None)
+    assert exc4a.value.sid is None and exc4a.value.resend_prompt is True
+    assert dl.RUN["session"] is None
+    assert json.loads((run_dir4 / "state.json").read_text())["session"] is None
+
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Transient) as exc4b:
+        dl.exec_agy("задача", run_dir4, "impl-b", session="conv-old")
+    assert exc4b.value.sid == "conv-old" and exc4b.value.resend_prompt is True
+    assert dl.RUN["session"] == "conv-old"
+    assert json.loads((run_dir4 / "state.json").read_text())["session"] == "conv-old"
+
+    # F5: ev_type="error" с деградированным каталогом до init -> ретрай с исходным prompt
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    cnt_err = tmp_path / "cnt-err.txt"
+    beh_err = f"""
+c = int(open({str(cnt_err)!r}).read()) + 1 if os.path.exists({str(cnt_err)!r}) else 1
+open({str(cnt_err)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "error", "error": {{"message": "invalid model 'x'\\nAvailable models: ModelA"}}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-ev-ok"}}))
+    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "ок после error"}}}}))
+"""
+    args_e, stdin_e = tmp_path / "ae.txt", tmp_path / "se.txt"
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_e, stdin_e, beh_err))
+    run_dir5 = dl.RUNS / "run-agy-ev-err"
+    run_dir5.mkdir(parents=True)
+    sid5, text5 = dl.turn("задача ev", run_dir5, "impl", "agy")
+    assert (sid5, text5) == ("conv-ev-ok", "ок после error")
+    assert dl.RUN["retries"] == 1
+    stdin_e_calls = [json.loads(blk.strip())["message"]["content"] for blk in stdin_e.read_text().split("---\n") if blk.strip()]
+    assert stdin_e_calls[1] == "задача ev"
+
+    # F5: смешанный denied_actions (read_file + write_file) и пустой conversation_id -> немедленный INFRA без догона
+    for case_name, cid, denied in (
+        ("mixed", "conv-mix", [{"action": "read_file"}, {"action": "write_file"}]),
+        ("no-sid", "", [{"action": "read_file"}]),
+    ):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        cnt_m = tmp_path / f"cnt-{case_name}.txt"
+        beh_m = f"""
+c = int(open({str(cnt_m)!r}).read()) + 1 if os.path.exists({str(cnt_m)!r}) else 1
+open({str(cnt_m)!r}, 'w').write(str(c))
+if {cid!r}:
+    print(json.dumps({{"event": "init", "conversation_id": {cid!r}}}))
+print(json.dumps({{"event": "result", "result": {{
+    "conversation_id": {cid!r}, "status": "SUCCESS", "response": "текст",
+    "denied_actions": {denied!r},
+}}}}))
+"""
+        fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(tmp_path / f"a-{case_name}.txt", tmp_path / f"s-{case_name}.txt", beh_m))
+        rd = dl.RUNS / f"run-agy-{case_name}"
+        rd.mkdir(parents=True)
+        with pytest.raises(dl.Stop) as exc_m:
+            dl.exec_agy("задача", rd, "impl")
+        assert exc_m.value.code == dl.EXIT_INFRA
+        assert cnt_m.read_text() == "1"
+        assert not (rd / "impl-recover-1.jsonl").exists()
+
+
+# ---------- Пакет 3: snapshot_tree, REVIEW/VALIDATE_PROMPT, NONBLOCKING, парсеры ID ----------
+
+def test_snapshot_tree_preserves_force_tracked_ignored_file(dl, repo):
+    gi = repo / ".gitignore"
+    gi.write_text((gi.read_text() if gi.exists() else "") + "\narchive/\n")
+    (repo / "archive").mkdir()
+    (repo / "archive" / "item.yaml").write_text("k: v\n")
+    (repo / "db").mkdir()
+    (repo / "db" / "schema.sql").write_text("CREATE TABLE t(id INT);\n")
+    subprocess.run(["git", "add", ".gitignore", "db/schema.sql"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-f", "archive/item.yaml"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add force-tracked ignored file"], cwd=repo, check=True)
+
+    (repo / "db" / "schema.sql").write_text("CREATE TABLE t(id INT, name TEXT);\n")
+    assert dl.changed_files("HEAD^{tree}", dl.snapshot_tree()) == ["db/schema.sql"]
+
+
+def test_snapshot_tree_unborn_head_empty_repo(dl, tmp_path, monkeypatch):
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=empty_repo, check=True)
+    (empty_repo / ".gitignore").write_text("ignored.tmp\n")
+    (empty_repo / "hello.txt").write_text("hi\n")
+    (empty_repo / "ignored.tmp").write_text("skip\n")
+    monkeypatch.setattr(dl, "ROOT", empty_repo)
+
+    tree = dl.snapshot_tree()
+    assert len(tree) == 40
+    files = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", tree], cwd=empty_repo, text=True
+    ).splitlines()
+    assert sorted(files) == [".gitignore", "hello.txt"]
+
+
+def test_review_and_validate_prompt_rules_and_worktree_root(dl, repo, monkeypatch):
+    import string
+
+    # REVIEW_PROMPT сохраняет совместимый набор плейсхолдеров
+    fields = {fname for _, fname, _, _ in string.Formatter().parse(dl.REVIEW_PROMPT) if fname is not None}
+    assert fields == {"review_skill", "task", "report", "diff", "scope", "stat", "review_rules"}
+
+    for prompt in (dl.REVIEW_PROMPT, dl.VALIDATE_PROMPT):
+        assert "EndLine >= StartLine" in prompt
+        assert "git status" in prompt and "git diff --stat" in prompt and "git log" in prompt
+        assert "git diff/log/show/status/grep" in prompt
+
+    # VALIDATE_PROMPT: minor/nit -> NONBLOCKING без блокировки PASS, F<n>, приоритет delta, порядок строк
+    vp = dl.VALIDATE_PROMPT
+    assert "NONBLOCKING:" in vp
+    assert "minor" in vp and "nit" in vp
+    assert "F<n>" in vp
+    assert "первым" in vp.lower() or "в первую очередь" in vp.lower()
+    nb_idx = vp.rfind("NONBLOCKING:")
+    of_idx = vp.rfind("OPEN_FINDINGS:")
+    vd_idx = vp.rfind("VERDICT: PASS")
+    assert 0 < nb_idx < of_idx < vd_idx
+
+    # REVIEW_FMT_NUDGE упоминает NONBLOCKING для валидации
+    val_part = dl.REVIEW_FMT_NUDGE.split("для валидации", 1)[1]
+    assert "NONBLOCKING:" in val_part
+    assert val_part.index("NONBLOCKING:") < val_part.index("OPEN_FINDINGS:") < val_part.index("VERDICT:")
+
+    # В worktree оба промпта содержат фактический ROOT worktree
+    prompts = {}
+    wt_roots = []
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        wt_roots.append(str(dl.ROOT))
+        if tag == "impl":
+            (dl.ROOT / "a.txt").write_text("wt impl\n")
+            return "s1", "done"
+        (dl.ROOT / "a.txt").write_text("wt fix\n")
+        return "s1", "FINDING F1: FIXED — a.txt\n"
+
+    def fake_review(prompt, od, tag):
+        prompts[tag] = prompt
+        if tag == "review-1":
+            return "**F1 (major) — a.txt:1**: issue\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        return "NONBLOCKING: none\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", fake_review)
+    assert dl.run(ns(worktree="pkt-root", rounds=1)) == dl.EXIT_PASS
+    actual_wt_root = wt_roots[0]
+    assert actual_wt_root != str(repo.resolve())
+    for tag in ("review-1", "validate-1"):
+        assert f"Корень рабочего дерева (worktree): {actual_wt_root}" in prompts[tag]
+        assert f"не используй пути основного репозитория {repo.resolve()}" in prompts[tag]
+
+
+def test_pipeline_validate_nonblocking_saved_to_leftover_findings(dl, repo, monkeypatch):
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        if tag == "impl":
+            (repo / "a.txt").write_text("impl\n")
+            return "s1", "done"
+        (repo / "a.txt").write_text("fixed\n")
+        return "s1", "FINDING F1: FIXED — a.txt\nFINDING F2: FIXED — a.txt\n"
+
+    def fake_review(prompt, od, tag):
+        if tag == "review-1":
+            return (
+                "**F1 (major) — a.txt:1**: main\n"
+                "**F2 (minor) — a.txt:1**: m2\n"
+                "**F3 (nit) — a.txt:1**: m3\n"
+                "COVERAGE: full\nNONBLOCKING: F2,F3\nVERDICT: CHANGES_REQUESTED\n"
+            )
+        # F2 снова помечена валидатором как NONBLOCKING (не должна стереться из-за fixed_ids!), F4 — новая minor
+        return (
+            "**F2 (minor) — a.txt:1**: осталась мелочь\n"
+            "**F4 (nit) — a.txt:1**: новая мелочь\n"
+            "NONBLOCKING: F2,F4\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+        )
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", fake_review)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["rounds"] == 1
+    assert res["leftover_findings"] == ["F2", "F3", "F4"]
+
+
+def test_merge_reviews_validate_merges_nonblocking_and_order(dl):
+    a = "ок\nNONBLOCKING: F2,F4\nOPEN_FINDINGS: none\nVERDICT: PASS"
+    b = "ок\nNONBLOCKING: F4,F5\nOPEN_FINDINGS: none\nVERDICT: PASS"
+    merged = dl.merge_reviews(a, b, mode="validate")
+    assert dl.parse_ids(merged, "NONBLOCKING") == ["F2", "F4", "F5"]
+    assert dl.parse_ids(merged, "OPEN_FINDINGS") == []
+    assert dl.last_verdict(merged) == "PASS"
+    tail = merged.rsplit("\n\n", 1)[-1]
+    assert tail.splitlines() == [
+        "NONBLOCKING: F2,F4,F5",
+        "OPEN_FINDINGS: none",
+        "VERDICT: PASS",
+    ]
+
+
+def test_parse_responses_generalized_ids(dl):
+    text = "\n".join([
+        "FINDING F1: FIXED — a.py",
+        "`FINDING N1: FIXED — b.py`",
+        "- FINDING NF1: REJECTED — не баг",
+        "FINDING R1: CLARIFY — нужен контракт",
+        "FINDING BL1: FIXED — c.py",
+        "FINDING CR1: REJECTED — дубль",
+    ])
+    got = {r["id"]: r for r in dl.parse_responses(text)}
+    assert set(got) == {"F1", "N1", "NF1", "R1", "BL1", "CR1"}
+    assert got["N1"]["status"] == "FIXED"
+    assert got["NF1"]["status"] == "REJECTED"
+    assert got["R1"]["status"] == "CLARIFY"
+    assert got["BL1"]["status"] == "FIXED"
+    assert got["CR1"]["status"] == "REJECTED"
+
+
+def test_finding_ids_and_finding_text_generalized_and_safe(dl):
+    text = "\n".join([
+        "**F1 (major) — a.py:1**: первая находка",
+        "Детали F1.",
+        "**N1 (major) — b.py:2**: вторая находка",
+        "### NF1 · minor · c.py:3",
+        "Контекст находки NF1:",
+        "- S3 bucket не очищается при ошибке",
+        "- S3-bucket и L2-кэш не сбрасываются",
+        "- V2 endpoint возвращает 500",
+        "- L2 кэш протухает",
+        "- SHA256-хеш и UTF8-кодировка проверяются отдельно",
+        "SHA256 хеш проверяется отдельно, UTF8 и HTTP2 поддерживаются.",
+        "SHA256",
+        "- следующая строка после SHA256",
+        "- **R1**: проблема регрессии",
+        "[BL1] major d.py:4 — блокер",
+        "N2 - заголовок через дефис с пробелом",
+        "NONBLOCKING: NF1",
+        "VERDICT: CHANGES_REQUESTED",
+    ])
+    assert dl.finding_ids(text) == ["F1", "N1", "NF1", "R1", "BL1", "N2"]
+    nf1_body = dl.finding_text(text, "NF1")
+    assert "- S3 bucket не очищается" in nf1_body
+    assert "- S3-bucket и L2-кэш не сбрасываются" in nf1_body
+    assert "- V2 endpoint возвращает 500" in nf1_body
+    assert "- L2 кэш протухает" in nf1_body
+    assert "- SHA256-хеш и UTF8-кодировка проверяются отдельно" in nf1_body
+    assert "SHA256 хеш проверяется" in nf1_body
+    assert "- следующая строка после SHA256" in nf1_body
+    assert "**R1**" not in nf1_body
+    assert "проблема регрессии" in dl.finding_text(text, "R1")
+    assert "блокер" in dl.finding_text(text, "BL1")
+    assert "заголовок через дефис с пробелом" in dl.finding_text(text, "N2")
+
+
+def test_merge_reviews_review_mode_does_not_crash_on_non_f_ids(dl):
+    a = side(
+        findings=[
+            "**N1 (major) — src/a.rs:1**: нестандартный id N1",
+            "**NF1 (minor) — src/b.rs:2**: нестандартный id NF1",
+            "**F1 (minor) — src/c.rs:3**: обычный F1",
+        ],
+        nb="NONBLOCKING: NF1,F1",
+        verdict="VERDICT: CHANGES_REQUESTED",
+    )
+    b = side(
+        findings=["**F1 (major) — src/d.rs:4**: находка стороны B"],
+        verdict="VERDICT: CHANGES_REQUESTED",
+    )
+    merged = dl.merge_reviews(a, b)
+    assert "находка стороны B" in dl.finding_text(merged, "F2")
+    assert "нестандартный id NF1" in dl.finding_text(merged, "NF1")
+
+
+def test_merge_reviews_confirmed_by_both_matches_exact_heading(dl):
+    a = side(
+        findings=[
+            "**F1 (major) — src/a.rs:1**: первая находка\n- N1 упоминается ниже в контексте другой находки",
+            "**N1 (major) — src/b.rs:10**: дубликат N1",
+        ],
+        verdict="VERDICT: CHANGES_REQUESTED",
+    )
+    b = side(
+        findings=["**F1 (major) — src/b.rs:10**: совпадающая находка стороны B"],
+        verdict="VERDICT: CHANGES_REQUESTED",
+    )
+    merged = dl.merge_reviews(a, b)
+    assert "- N1 упоминается ниже в контексте другой находки — подтверждено двумя" not in merged
+    assert "**N1 (major) — src/b.rs:10**: дубликат N1 — подтверждено двумя (N1≈F2)" in merged
+
+
+def test_pipeline_non_f_finding_id_response_and_fmt_nudge(dl, repo, monkeypatch):
+    # 1. Ответ на NF1 разбирается без запуска respond-2-fmt
+    tags_seen = []
+
+    def fake_turn_ok(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        tags_seen.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("v2\n")
+            return "s1", "FINDING F1: FIXED — a.txt\n"
+        (repo / "a.txt").write_text("v3\n")
+        return "s1", "FINDING NF1: FIXED — a.txt\n"
+
+    def fake_review_ok(prompt, od, tag):
+        if tag == "review-1":
+            return "**F1 (major) — a.txt:1**: issue\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        if tag == "validate-1":
+            return "F1 закрыта.\n**NF1 (major) — a.txt:2**: new issue\nNONBLOCKING: none\nOPEN_FINDINGS: NF1\nVERDICT: FAIL\n"
+        return "NONBLOCKING: none\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn_ok)
+    monkeypatch.setattr(dl, "claude", fake_review_ok)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_PASS
+    assert "respond-2-fmt" not in tags_seen
+
+    # 2. Если исполнитель забыл строки FINDING на ревью только с NF1 (без F\d+), respond-2-fmt срабатывает
+    tags_missing = []
+
+    def fake_turn_missing(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        tags_missing.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("m1\n")
+            return "s1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("m2\n")
+            return "s1", "FINDING F1: FIXED — a.txt\n"
+        if tag == "respond-2":
+            (repo / "a.txt").write_text("m3\n")
+            return "s1", "починил всё, забыл формат\n"
+        if tag == "respond-2-fmt":
+            return "s1", "FINDING NF1: FIXED — a.txt\n"
+        return "s1", "ok"
+
+    def fake_review_only_nf1(prompt, od, tag):
+        if tag == "review-1":
+            return "**F1 (major) — a.txt:1**: issue\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        if tag == "validate-1":
+            return "**NF1 (major) — a.txt:2**: new issue\nNONBLOCKING: none\nOPEN_FINDINGS: NF1\nVERDICT: FAIL\n"
+        return "NONBLOCKING: none\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn_missing)
+    monkeypatch.setattr(dl, "claude", fake_review_only_nf1)
+    assert dl.run(ns(rounds=2, allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    assert "respond-2-fmt" in tags_missing
+
+    # 3. Ветка parse_ids(review, "OPEN_FINDINGS"): validate-1 указывает NF1 только в OPEN_FINDINGS без заголовка
+    tags_open_only = []
+
+    def fake_turn_open_only(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        tags_open_only.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("o1\n")
+            return "s1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("o2\n")
+            return "s1", "FINDING F1: FIXED — a.txt\n"
+        if tag == "respond-2":
+            (repo / "a.txt").write_text("o3\n")
+            return "s1", "починил без списка FINDING\n"
+        if tag == "respond-2-fmt":
+            return "s1", "FINDING NF1: FIXED — a.txt\n"
+        return "s1", "ok"
+
+    def fake_review_open_only(prompt, od, tag):
+        if tag == "review-1":
+            return "**F1 (major) — a.txt:1**: issue\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        if tag == "validate-1":
+            return "Замечание не закрыто.\nNONBLOCKING: none\nOPEN_FINDINGS: NF1\nVERDICT: FAIL\n"
+        return "NONBLOCKING: none\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn_open_only)
+    monkeypatch.setattr(dl, "claude", fake_review_open_only)
+    assert dl.run(ns(rounds=2, allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    assert "respond-2-fmt" in tags_open_only
+
+
+# ---------- Пакет 2.3: git ls-files в ревьюерах, промпты/limits_text и подсказка dev-клона в check_guards ----------
+
+def test_reviewer_profiles_allow_git_ls_files_and_rg_quoting_hint(dl):
+    agy_allow = dl.reviewer_agy_settings()["permissions"]["allow"]
+    assert "command(git ls-files)" in agy_allow
+    assert "Bash(git ls-files:*)" in dl.REVIEWER_TOOLS
+    oc_bash = dl.reviewer_config()["permission"]["bash"]
+    assert oc_bash.get("git ls-files*") == "allow"
+
+    for prompt in (dl.REVIEW_PROMPT, dl.VALIDATE_PROMPT, dl.AGY_CMD_DENIED_NUDGE):
+        assert "git diff/log/show/status/grep" in prompt
+        assert "git diff/log/show/status/grep/ls-files" in prompt
+        assert 'rg -n "a|b"' in prompt
+
+
+def test_impl_and_respond_prompts_forbid_full_suites_and_limits_text_mcp_status(dl, repo, monkeypatch):
+    for prompt in (dl.IMPL_PROMPT, dl.RESPOND_PROMPT):
+        assert "cargo clippy" in prompt
+        assert "mypy" in prompt
+        assert "pytest" in prompt
+        assert "cargo test --workspace" in prompt
+        assert "verification-before-completion" in prompt
+        assert "timeout 120" in prompt
+
+    # RESPOND_PROMPT не требует новых плейсхолдеров
+    rendered = dl.RESPOND_PROMPT.format(respond_skill="receiving-code-review", review="F1")
+    assert "receiving-code-review" in rendered and "F1" in rendered
+
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", set())
+    txt_empty = dl.limits_text(ns())
+    assert "MCP" in txt_empty and "отключены" in txt_empty
+
+    monkeypatch.setattr(dl, "EXECUTOR_MCP_ALLOW", {"token-savior", "context7"})
+    txt_allow = dl.limits_text(ns())
+    assert "context7, token-savior" in txt_allow
+    assert "отключены" in txt_allow
+
+
+def test_check_guards_dev_clone_hint(dl, repo, tmp_path, monkeypatch):
+    tool = Path(dl.__file__).resolve().parent.parent
+    assert (tool / ".git").exists()
+    head = dl.git("rev-parse", "HEAD").strip()
+
+    # 1. Абсолютный ключ внутри dev-клона с .git -> SAFETY + подсказка
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    abs_key = str(tool / "bin" / "llm-loop")
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: {abs_key: "new-hash"})
+    with pytest.raises(dl.Stop) as exc:
+        dl.check_guards(head, {abs_key: "old-hash"}, None, step="impl", role="executor")
+    assert exc.value.code == dl.EXIT_SAFETY
+    assert dl.RUN["safety_step"] == "impl" and dl.RUN["safety_role"] == "executor"
+    assert "dev-клон" in exc.value.reason and "llm-loop-coder" in exc.value.reason
+
+    # 2. Относительный ключ "bin/llm-loop" при запуске внутри самого llm-loop-coder (ROOT == tool)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "ROOT", tool)
+    monkeypatch.setattr(dl, "git", lambda *a, **k: head if a[:2] == ("rev-parse", "HEAD") else "")
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: {"bin/llm-loop": "new-hash"})
+    with pytest.raises(dl.Stop) as exc_rel:
+        dl.check_guards(head, {"bin/llm-loop": "old-hash"}, None, step="review-1", role="reviewer")
+    assert exc_rel.value.code == dl.EXIT_SAFETY
+    assert dl.RUN["safety_step"] == "review-1" and dl.RUN["safety_role"] == "reviewer"
+    assert "dev-клон" in exc_rel.value.reason and "llm-loop-coder" in exc_rel.value.reason
+
+    # 2b. ROOT == tool, но изменён .env / .llm-loop.toml / .claude/settings.json -> ложной подсказки про dev-клон нет
+    for non_tool_key in (".env", ".llm-loop.toml", ".claude/settings.json"):
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        monkeypatch.setattr(dl, "protected_state", lambda skip=None, k=non_tool_key: {k: "new-hash"})
+        with pytest.raises(dl.Stop) as exc_nt:
+            dl.check_guards(head, {non_tool_key: "old-hash"}, None, step="impl", role="executor")
+        assert exc_nt.value.code == dl.EXIT_SAFETY
+        assert "dev-клон" not in exc_nt.value.reason, f"false dev-clone hint for {non_tool_key}"
+
+    # 3. Изменился чужой файл (.env вне tool) вместе с dev-клоном -> подсказки нет
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    monkeypatch.setattr(dl, "ROOT", repo)
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: {abs_key: "new-hash", ".env": "dirty"})
+    with pytest.raises(dl.Stop) as exc_mix:
+        dl.check_guards(head, {abs_key: "old-hash", ".env": "clean"}, None, step="impl", role="executor")
+    assert exc_mix.value.code == dl.EXIT_SAFETY
+    assert "dev-клон" not in exc_mix.value.reason
+
+    # 4. Нет tool/.git (релизная установка) -> подсказки нет
+    rel_tool = tmp_path / "release-install"
+    (rel_tool / "bin").mkdir(parents=True)
+    fake_script = rel_tool / "bin" / "llm-loop"
+    fake_script.write_text("#!/usr/bin/env python3\n")
+    monkeypatch.setattr(dl, "__file__", str(fake_script))
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    rel_key = str(fake_script)
+    monkeypatch.setattr(dl, "protected_state", lambda skip=None: {rel_key: "new-hash"})
+    with pytest.raises(dl.Stop) as exc_nogit:
+        dl.check_guards(head, {rel_key: "old-hash"}, None, step="impl", role="executor")
+    assert exc_nogit.value.code == dl.EXIT_SAFETY
+    assert "dev-клон" not in exc_nogit.value.reason
+
+
+# ---------- Пакет 2.4: немедленная отмена в review_dual() и компактный GATE_DELTA ----------
+
+def test_review_dual_immediate_cancel_and_first_failed_attribution(dl, repo, tmp_path, monkeypatch):
+    dual_setup(dl, monkeypatch)
+    run_dir = repo / ".llm-loop" / "r-cancel"
+    run_dir.mkdir(parents=True)
+
+    # Сторона B падает первой (квота), пока сторона A работает -> A получает cancelled=True и kill_marked,
+    # а Stop строго указывает сторону B (не отменённую A).
+    killed = []
+    a_entered = threading.Event()
+    a_cancelled = threading.Event()
+    monkeypatch.setattr(dl, "kill_marked", lambda m: (killed.append(m), a_cancelled.set()))
+
+    def fake_side(transport, model, prompt, out_dir, tag, guards=True, sink=None):
+        if tag.endswith("-a"):
+            sink["mark"] = "mark-a"
+            a_entered.set()
+            assert a_cancelled.wait(3), "сторона A не получила немедленную отмену"
+            assert sink.get("cancelled") is True
+            raise dl.Stop(dl.EXIT_INFRA, "opencode завершился с кодом -9")
+        a_entered.wait(3)
+        raise dl.Stop(dl.EXIT_INFRA, "insufficient_quota: 429")
+
+    monkeypatch.setattr(dl, "run_reviewer_side", fake_side)
+    with pytest.raises(dl.Stop) as exc:
+        dl.review_dual("ревью", run_dir, "review-1")
+    assert exc.value.code == dl.EXIT_INFRA
+    assert "сторона B" in exc.value.reason and "insufficient_quota" in exc.value.reason
+    assert "mark-a" in killed
+
+    # Обратный случай: сторона A падает первой, сторона B немедленно отменяется
+    killed.clear()
+    b_entered = threading.Event()
+    b_cancelled = threading.Event()
+    monkeypatch.setattr(dl, "kill_marked", lambda m: (killed.append(m), b_cancelled.set()))
+
+    def fake_side_rev(transport, model, prompt, out_dir, tag, guards=True, sink=None):
+        if tag.endswith("-b"):
+            sink["mark"] = "mark-b"
+            b_entered.set()
+            assert b_cancelled.wait(3), "сторона B не получила немедленную отмену"
+            assert sink.get("cancelled") is True
+            raise dl.Stop(dl.EXIT_INFRA, "opencode завершился с кодом -9")
+        b_entered.wait(3)
+        raise dl.Stop(dl.EXIT_INFRA, "auth error: 401")
+
+    monkeypatch.setattr(dl, "run_reviewer_side", fake_side_rev)
+    with pytest.raises(dl.Stop) as exc2:
+        dl.review_dual("ревью", run_dir, "review-2")
+    assert exc2.value.code == dl.EXIT_INFRA
+    assert "сторона A" in exc2.value.reason and "auth error" in exc2.value.reason
+    assert "mark-b" in killed
+
+
+def test_review_dual_post_popen_cancel_closes_process_and_retires_opencode_session(dl, repo, tmp_path, monkeypatch):
+    run_dir = repo / ".llm-loop" / "r-post-popen"
+    run_dir.mkdir(parents=True)
+    real_popen = subprocess.Popen
+
+    # 1. _run_ndjson_stream: cancelled выставляется в гонке сразу после Popen -> процесс убит, on_finally вызван
+    sink1 = dl.metric_sink()
+    spawned1 = []
+    finally_called = []
+
+    def popen_flip1(*a, **kw):
+        p = real_popen(*a, **kw)
+        spawned1.append(p)
+        sink1["cancelled"] = True
+        return p
+
+    monkeypatch.setattr(subprocess, "Popen", popen_flip1)
+    with pytest.raises(dl.Stop) as exc1:
+        dl._run_ndjson_stream(
+            [dl.sys.executable, "-c", "import time; time.sleep(30)"],
+            None, run_dir / "s1.raw.json", "agy", "review", 30,
+            dl.child_env(**{dl.TURN_MARK: "m1"}), sink1["timings"],
+            lambda line, to: True,
+            on_finally=lambda: finally_called.append(1),
+            sink=sink1,
+        )
+    assert exc1.value.code == dl.EXIT_INFRA and "отменена" in exc1.value.reason
+    assert len(spawned1) == 1 and spawned1[0].poll() is not None
+    assert finally_called == [1]
+    assert not (run_dir / "s1.raw.json").exists()
+
+    # 2. opencode(): cancelled выставляется сразу после Popen -> процесс убит и сессия удалена через retire_session
+    fake_opencode_bin(tmp_path, monkeypatch, "sleep 30\n")
+    sink2 = dl.metric_sink()
+    spawned2 = []
+    retired = []
+    monkeypatch.setattr(dl, "retire_session", lambda sid, od, tag: retired.append((sid, tag)))
+
+    def popen_flip2(*a, **kw):
+        p = real_popen(*a, **kw)
+        spawned2.append(p)
+        sink2["cancelled"] = True
+        return p
+
+    monkeypatch.setattr(subprocess, "Popen", popen_flip2)
+    with pytest.raises(dl.Stop) as exc2:
+        dl.opencode("ревью", run_dir, "review-1-a", "p/m", session="ses_prev",
+                    config=dl.REVIEWER_CONFIG, timeout=30, executor=False, sink=sink2)
+    assert exc2.value.code == dl.EXIT_INFRA and "отменена" in exc2.value.reason
+    assert len(spawned2) == 1 and spawned2[0].poll() is not None
+    assert retired == [("ses_prev", "review-1-a")]
+
+
+def test_gate_delta_compact_review_over_12kb(dl, repo, tmp_path, monkeypatch):
+    # Подготавливаем ветку с двумя коммитами относительно base
+    base_sha = dl.git("rev-parse", "HEAD").strip()
+    (repo / "a.txt").write_text("commit 1\n")
+    subprocess.run(["git", "commit", "-am", "c1"], cwd=repo, check=True)
+    prev_head = dl.git("rev-parse", "HEAD").strip()
+    prev_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    base_tree = dl.git("rev-parse", f"{base_sha}^{{tree}}").strip()
+
+    (repo / "a.txt").write_text("commit 2\n")
+    subprocess.run(["git", "commit", "-am", "c2"], cwd=repo, check=True)
+
+    def make_prev_gate(name, verdict, review_text):
+        pdir = dl.RUNS / name
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "review-1.md").write_text(review_text)
+        (pdir / "result.json").write_text(json.dumps({
+            "run_dir": str(pdir),
+            "review_only": True,
+            "base_tree": base_tree,
+            "tree": prev_tree,
+            "head": prev_head,
+            "verdicts": [{"step": "review-1", "verdict": verdict, "coverage": "full"}],
+        }))
+        return pdir
+
+    captured = {}
+
+    def fake_claude(prompt, od, tag):
+        captured["prompt"] = prompt
+        return "Ок.\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: APPROVE\n"
+
+    monkeypatch.setattr(dl, "claude", fake_claude)
+
+    # 1. Маленький review-1.md (<= 12 КБ) -> вставляется целиком
+    small_text = "**F1 (major) — a.txt:1**: короткая находка\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+    make_prev_gate("prev-small", "CHANGES_REQUESTED", small_text)
+    assert dl.run(ns(review_only=True, after="prev-small", base=base_sha)) == dl.EXIT_PASS
+    assert small_text in captured["prompt"]
+
+    # 2. Большой review-1.md (> 12 КБ) с APPROVE -> _clip_report(..., max_bytes=12288)
+    big_body = "Подробное описание неблокирующей детали.\n" * 600
+    approve_text = f"**F1 (minor) — a.txt:1**: мелочь\n{big_body}\nCOVERAGE: full\nNONBLOCKING: F1\nVERDICT: APPROVE\n"
+    assert len(approve_text.encode("utf-8")) > 20000
+    p_app = make_prev_gate("prev-approve-big", "APPROVE", approve_text)
+    assert dl.run(ns(review_only=True, after="prev-approve-big", base=base_sha)) == dl.EXIT_PASS
+    assert f"отчёт подрезан до 12 КБ; полный файл: {p_app / 'review-1.md'}" in captured["prompt"]
+    assert len(captured["prompt"].encode("utf-8")) < len(approve_text.encode("utf-8"))
+
+    # 3. Большой review-1.md (~24 КБ) с CHANGES_REQUESTED -> индекс всех находок (вкл. середину),
+    # итоговые строки и директива читать полный файл через read_file
+    filler = "Длинный разбор и цитата кода из прошлого dual-ревью. " * 25 + "\n"
+    blocks = []
+    for idx in range(1, 16):
+        sev = "blocker" if idx == 7 else ("minor" if idx == 15 else "major")
+        blocks.append(f"**F{idx} ({sev}) — src/mod{idx}.py:{idx * 10}**: проблема номер {idx}\n{filler}")
+    cr_text = "\n".join(blocks) + "\nCOVERAGE: full\nNONBLOCKING: F15\nVERDICT: CHANGES_REQUESTED\n"
+    assert len(cr_text.encode("utf-8")) > 20000
+    p_cr = make_prev_gate("prev-cr-big", "CHANGES_REQUESTED", cr_text)
+    assert dl.run(ns(review_only=True, after="prev-cr-big", base=base_sha)) == dl.EXIT_PASS
+    p = captured["prompt"]
+    for idx in range(1, 16):
+        assert f"F{idx}" in p and f"src/mod{idx}.py:{idx * 10}" in p
+    assert "COVERAGE: full" in p
+    assert "NONBLOCKING: F15" in p
+    assert "VERDICT: CHANGES_REQUESTED" in p
+    assert "read_file" in p and str(p_cr / "review-1.md") in p
+    assert len(p.encode("utf-8")) < 12288
+
+    # 4. Dual-отчёт с дублирующимся не-F ID (N1 minor + N1 blocker), F1 внутри fenced-блока,
+    # длинной однострочной находкой (>300 символов) и строчным "verdict:" в тексте
+    long_line = "**F2 (major) — big.py:1**: " + ("очень длинное описание " * 30)
+    edge_text = (
+        "```python\n"
+        "F1 = 'not a finding heading'\n"
+        "```\n"
+        "**F1 (blocker) — real.py:42**: настоящий блокер после code fence\n"
+        + long_line + "\n"
+        + "**N1 (minor) — side_a.py:1**: мелочь стороны A\n"
+        + filler * 15
+        + "**N1 (blocker) — side_b.py:99**: критический блокер стороны B\n"
+        + "COVERAGE: full\nNONBLOCKING: N1\nVERDICT: CHANGES_REQUESTED\n"
+        + "verdict: строчная строка не должна подменять VERDICT\n"
+    )
+    assert len(edge_text.encode("utf-8")) > 12288
+    digest = dl._format_prev_gate_review(tmp_path / "review-1.md", edge_text, "CHANGES_REQUESTED")
+    assert "F1 = 'not a finding heading'" not in digest
+    assert "real.py:42" in digest and "настоящий блокер после code fence" in digest
+    assert "side_a.py:1" in digest and "side_b.py:99" in digest and "критический блокер стороны B" in digest
+    assert "VERDICT: CHANGES_REQUESTED" in digest
+    assert "вердикт: строчная" not in digest and "verdict: строчная" not in digest
+    f2_lines = [ln for ln in digest.splitlines() if "big.py:1" in ln]
+    assert len(f2_lines) == 1 and len(f2_lines[0]) <= 305 and f2_lines[0].endswith("…")
+
+
+# ---------- пакет 6: -C, _UsageArgumentParser, --task-file, --after без --base, show, config ----------
+
+
+def test_flag_c_chdir_home_config_epic_and_errors(repo, tmp_path, tmp_path_factory):
+    other = tmp_path_factory.mktemp("other-repo")
+    sh(other, "git", "init", "-q")
+    sh(other, "git", "config", "user.email", "t@t")
+    sh(other, "git", "config", "user.name", "t")
+    (other / "README.md").write_text("other\n")
+    (other / ".llm-loop.toml").write_text(
+        'check_cmd = "echo other-check"\n'
+        'forbidden_extra = ["secret-lock.toml"]\n'
+    )
+    sh(other, "git", "add", "README.md")
+    sh(other, "git", "commit", "-qm", "init other")
+
+    # 1. -C <dir>, -C=<dir>, -C<dir> для home и config --json
+    r_main_home = subprocess.run([str(SCRIPT), "home"], cwd=repo, capture_output=True, text=True)
+    assert r_main_home.returncode == 0, r_main_home.stderr
+
+    r_space = subprocess.run([str(SCRIPT), "-C", str(other), "home"], cwd=repo, capture_output=True, text=True)
+    assert r_space.returncode == 0, r_space.stderr
+    assert f"{other.name}-" in r_space.stdout.strip()
+    assert r_space.stdout.strip() != r_main_home.stdout.strip()
+
+    r_eq = subprocess.run([str(SCRIPT), f"-C={other}", "config", "--json"], cwd=repo, capture_output=True, text=True)
+    assert r_eq.returncode == 0, r_eq.stderr
+    cfg_data = json.loads(r_eq.stdout)
+    assert Path(cfg_data["main_root"]).resolve() == other.resolve()
+    assert cfg_data["check_cmd"] == "echo other-check"
+    assert "secret-lock.toml" in cfg_data["forbidden"]
+
+    r_attached = subprocess.run([str(SCRIPT), f"-C{other}", "home"], cwd=repo, capture_output=True, text=True)
+    assert r_attached.returncode == 0, r_attached.stderr
+    assert r_attached.stdout.strip() == r_space.stdout.strip()
+
+    # 2. Все три формы -C перед epic ... -- --continue
+    bindir = tmp_path / "fake-claude-c"
+    bindir.mkdir()
+    log = tmp_path / "claude-c.log"
+    exe = bindir / "claude"
+    exe.write_text(f'#!/bin/sh\n{{ pwd; printf "%s\\n" "$@"; }} > {log}\n')
+    exe.chmod(0o755)
+    run_env = {k: v for k, v in os.environ.items()
+               if k not in ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "LLM_LOOP_EPIC_AUTOCOMPACT")}
+    run_env["PATH"] = f"{bindir}:{os.environ['PATH']}"
+
+    for flag_args in (["-C", str(other)], [f"-C={other}"], [f"-C{other}"]):
+        log.unlink(missing_ok=True)
+        p = subprocess.run(
+            [str(SCRIPT), *flag_args, "epic", "задание", "--", "--continue"],
+            cwd=repo, env=run_env, capture_output=True, text=True,
+        )
+        assert p.returncode == 0, (flag_args, p.stderr)
+        lines = log.read_text().splitlines()
+        assert Path(lines[0]).resolve() == other.resolve()
+        assert "--continue" in lines[1:]
+
+    # 3. Несуществующий каталог -> код 64
+    r_missing = subprocess.run([str(SCRIPT), "-C", str(tmp_path / "no-such-dir"), "home"],
+                               cwd=repo, capture_output=True, text=True)
+    assert r_missing.returncode == 64
+    assert r_missing.stderr.strip()
+
+    # 4. Каталог вне git-репозитория -> код 64
+    non_git = tmp_path_factory.mktemp("plain-dir")
+    r_nongit = subprocess.run([str(SCRIPT), "-C", str(non_git), "home"],
+                              cwd=repo, capture_output=True, text=True)
+    assert r_nongit.returncode == 64
+    assert "git" in r_nongit.stderr.lower()
+
+
+def test_usage_parser_returns_exit_64(repo):
+    for argv in (
+        ["run", "--unknown-flag"],
+        ["--unknown-global"],
+        ["commit"],
+        ["run", "--rounds", "not-an-int"],
+    ):
+        r = subprocess.run([str(SCRIPT), *argv], cwd=repo, capture_output=True, text=True)
+        assert r.returncode == 64, (argv, r.returncode, r.stderr)
+
+
+def test_task_file_alias_matches_dash_f(dl, repo, tmp_path_factory, monkeypatch):
+    tf = tmp_path_factory.mktemp("tasks") / "my-task.md"
+    tf.write_text("Задача из --task-file\n")
+    monkeypatch.setenv("LLM_LOOP_CHECK_CMD", "true")
+    stub(dl, monkeypatch, executor=edit_a(repo), reviewer=lambda tag: APPROVE)
+    monkeypatch.setattr("sys.argv", ["llm-loop", "run", "--task-file", str(tf)])
+    with pytest.raises(SystemExit) as exc:
+        dl.main()
+    assert exc.value.code == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["task"] == "Задача из --task-file"
+    assert (Path(res["run_dir"]) / "task.md").read_text() == "Задача из --task-file\n"
+
+
+def test_after_base_inferred_and_missing_gives_64(dl, repo, monkeypatch):
+    base_sha = dl.git("rev-parse", "HEAD").strip()
+    (repo / "a.txt").write_text("c1\n")
+    sh(repo, "git", "commit", "-am", "c1")
+    prev_head = dl.git("rev-parse", "HEAD").strip()
+    prev_tree = dl.git("rev-parse", "HEAD^{tree}").strip()
+    base_tree = dl.git("rev-parse", f"{base_sha}^{{tree}}").strip()
+
+    (repo / "a.txt").write_text("c2\n")
+    sh(repo, "git", "commit", "-am", "c2")
+
+    pdir = dl.RUNS / "prev-gate"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "review-1.md").write_text("F1 minor\nCOVERAGE: full\nNONBLOCKING: F1\nVERDICT: APPROVE\n")
+    (pdir / "result.json").write_text(json.dumps({
+        "run_dir": str(pdir),
+        "review_only": True,
+        "base_tree": base_tree,
+        "tree": prev_tree,
+        "head": prev_head,
+        "args": {"base": base_sha, "scope": [], "unlock": [], "rounds": 0},
+        "verdicts": [{"step": "review-1", "verdict": "APPROVE", "coverage": "full"}],
+    }))
+
+    monkeypatch.setattr(dl, "claude", lambda prompt, od, tag: APPROVE)
+    assert dl.run(ns(review_only=True, after="prev-gate", base=None)) == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["args"]["base"] == base_sha
+
+    # Без сохранённой базы в result.json -> код 64
+    pdir2 = dl.RUNS / "prev-gate-nobase"
+    pdir2.mkdir(parents=True, exist_ok=True)
+    (pdir2 / "review-1.md").write_text(APPROVE + "\n")
+    (pdir2 / "result.json").write_text(json.dumps({
+        "run_dir": str(pdir2),
+        "review_only": True,
+        "base_tree": base_tree,
+        "tree": prev_tree,
+        "head": prev_head,
+        "args": {},
+        "verdicts": [{"step": "review-1", "verdict": "APPROVE", "coverage": "full"}],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(review_only=True, after="prev-gate-nobase", base=None))
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_cmd_show_main_root_worktree_numeric_validate_and_json(dl, repo, capsys):
+    # 1. Запуск в MAIN_ROOT с validate-2.md, validate-10.md, validate-10-a.md, validate-10-fmt.md и leftover
+    rdir = dl.RUNS / "20260101-100000"
+    rdir.mkdir(parents=True, exist_ok=True)
+    (rdir / "review-1.md").write_text(
+        "**F1 (major) — a.txt:1**: починено\n"
+        "**F2 (minor) — a.txt:2**: мелкое замечание в ревью\n"
+        "COVERAGE: full\nNONBLOCKING: F2\nVERDICT: CHANGES_REQUESTED\n"
+    )
+    (rdir / "validate-2.md").write_text("OPEN_FINDINGS: F1\nVERDICT: FAIL\n")
+    (rdir / "validate-10.md").write_text(
+        "**F2 (minor) — a.txt:2**: актуальный текст из validate-10\n"
+        "NONBLOCKING: F2\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+    )
+    (rdir / "validate-10-a.md").write_text("side a\n")
+    (rdir / "validate-10-fmt.md").write_text("fmt\n")
+    (rdir / "checks-0.log").write_text("ok\n")
+    res_data = {
+        "status": "PASS",
+        "reason": "все проверки и ревью пройдены",
+        "run_dir": str(rdir),
+        "head": "1234567890abcdef",
+        "tree": "fedcba0987654321",
+        "checks_rc": 0,
+        "checks_log": "checks-0.log",
+        "diff_bytes": 512,
+        "files": [f"f{i}.py" for i in range(12)],
+        "open_findings": [],
+        "leftover_findings": ["F2"],
+        "tokens": {"input": 1000, "output": 200, "reasoning": 50, "cache_read": 300, "cache_write": 10},
+        "cost_usd": 0.123,
+        "executor_cost_usd": 0.05,
+        "review_cost_usd": 0.073,
+        "timings": {"total": 42.5},
+        "review_only": False,
+        "worktree": None,
+        "worktree_name": None,
+        "commit": None,
+    }
+    (rdir / "result.json").write_text(json.dumps(res_data))
+
+    assert dl.show(types.SimpleNamespace(run=None, as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "PASS" in out
+    assert str(rdir) in out
+    assert str(rdir / "review-1.md") in out
+    assert str(rdir / "validate-10.md") in out
+    assert "validate-2.md" not in out
+    assert "validate-10-a.md" not in out
+    assert "validate-10-fmt.md" not in out
+    assert str(rdir / "checks-0.log") in out
+    assert "F2" in out and "актуальный текст из validate-10" in out
+    assert "f0.py" in out and "f9.py" in out and "f10.py" not in out
+    assert "commit" in out
+
+    # --json по ID
+    assert dl.show(types.SimpleNamespace(run="20260101-100000", as_json=True)) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["status"] == "PASS" and parsed["run_dir"] == str(rdir)
+
+    # 2. Слот --worktree (короткое имя pkt-1)
+    wt_dir = dl.RUNS / "wt" / "pkt-1" / "20260101-110000-pkt-1"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    wt_res = {
+        **res_data,
+        "status": "OPEN",
+        "reason": "открыты F1",
+        "run_dir": str(wt_dir),
+        "open_findings": ["F1"],
+        "leftover_findings": [],
+        "worktree": "/tmp/fake-wt/pkt-1/repo",
+        "worktree_name": "pkt-1",
+    }
+    (wt_dir / "result.json").write_text(json.dumps(wt_res))
+
+    assert dl.show(types.SimpleNamespace(run="pkt-1", as_json=False)) == 0
+    wt_out = capsys.readouterr().out
+    assert "OPEN" in wt_out
+    assert "pkt-1" in wt_out
+    assert "F1" in wt_out
+    assert "llm-loop run --continue pkt-1" in wt_out
+
+
+def test_cmd_show_red_checks_fallback_log(dl, repo, tmp_path, capsys):
+    rdir = dl.RUNS / "20260101-120000"
+    rdir.mkdir(parents=True, exist_ok=True)
+    log0 = rdir / "checks-0.log"
+    log1 = rdir / "checks-0-fix1.log"
+    log0.write_text("fail 0\n")
+    log1.write_text("fail 1\n")
+    os.utime(log0, (1000, 1000))
+    os.utime(log1, (2000, 2000))
+    ext = tmp_path / "outside.log"
+    ext.write_text("secret\n")
+    (rdir / "checks-9.log").symlink_to(ext)
+    (rdir / "result.json").write_text(json.dumps({
+        "status": "OPEN",
+        "reason": "проверки упали",
+        "run_dir": str(rdir),
+        "checks_rc": 1,
+        "checks_log": None,
+        "files": ["a.txt"],
+        "diff_bytes": 10,
+        "worktree": None,
+        "worktree_name": None,
+    }))
+
+    assert dl.show(types.SimpleNamespace(run="20260101-120000", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert str(log1) in out
+    assert "checks-9.log" not in out
+
+
+def test_cmd_show_incomplete_state_json_after_sigkill(dl, repo, capsys):
+    # 1. MAIN_ROOT только со state.json (находится и без аргументов через latest_run(allow_state=True))
+    sdir = dl.RUNS / "20260101-130000"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "checks-0.log").write_text("partial\n")
+    state_data = {
+        "run_dir": str(sdir),
+        "head": "abcdef1234567890",
+        "base_tree": "1111111111111111",
+        "args": {"scope": [], "unlock": [], "base": None, "rounds": 2},
+        "review_only": False,
+        "rounds": 0,
+        "worktree": None,
+        "worktree_name": None,
+    }
+    (sdir / "state.json").write_text(json.dumps(state_data))
+
+    assert dl.show(types.SimpleNamespace(run=None, as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "INCOMPLETE" in out and "state.json" in out
+    assert str(sdir / "checks-0.log") in out
+    assert "llm-loop run --continue" in out
+
+    assert dl.show(types.SimpleNamespace(run=None, as_json=True)) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed == state_data
+
+    # 2. Слот worktree только со state.json по имени слота
+    wt_sdir = dl.RUNS / "wt" / "pkt-sig" / "20260101-130500-pkt-sig"
+    wt_sdir.mkdir(parents=True, exist_ok=True)
+    (wt_sdir / "state.json").write_text(json.dumps({
+        **state_data,
+        "run_dir": str(wt_sdir),
+        "worktree": "/tmp/fake-wt/pkt-sig/repo",
+        "worktree_name": "pkt-sig",
+    }))
+    assert dl.show(types.SimpleNamespace(run="pkt-sig", as_json=False)) == 0
+    wt_out = capsys.readouterr().out
+    assert "INCOMPLETE" in wt_out and "pkt-sig" in wt_out
+    assert "llm-loop run --continue pkt-sig" in wt_out
+
+
+def test_cmd_show_symlinks_exit_safety(dl, repo, tmp_path):
+    real_dir = tmp_path / "real-run"
+    real_dir.mkdir()
+    real_json = real_dir / "result.json"
+    real_json.write_text(json.dumps({"status": "PASS", "run_dir": str(real_dir)}))
+
+    # 1. Симлинк на каталог запуска по пути
+    sym_dir = tmp_path / "sym-run"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run=str(sym_dir), as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # 2. Симлинк на каталог запуска по имени в RUNS
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    (dl.RUNS / "sym-in-runs").symlink_to(real_dir)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="sym-in-runs", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # 3. Симлинк на result.json (в обоих режимах)
+    bad_res = dl.RUNS / "20260101-140000"
+    bad_res.mkdir(parents=True, exist_ok=True)
+    (bad_res / "result.json").symlink_to(real_json)
+    for as_json in (False, True):
+        with pytest.raises(SystemExit) as exc:
+            dl.show(types.SimpleNamespace(run="20260101-140000", as_json=as_json))
+        assert exc.value.code == dl.EXIT_SAFETY
+
+    # 4. Симлинк на state.json при отсутствии result.json
+    bad_st = dl.RUNS / "20260101-140100"
+    bad_st.mkdir(parents=True, exist_ok=True)
+    (bad_st / "state.json").symlink_to(real_json)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-140100", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # 5. Симлинк на артефакт review-1.md / validate-1.md
+    bad_art = dl.RUNS / "20260101-140200"
+    bad_art.mkdir(parents=True, exist_ok=True)
+    (bad_art / "result.json").write_text(json.dumps({"status": "PASS", "run_dir": str(bad_art)}))
+    (bad_art / "review-1.md").symlink_to(real_json)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-140200", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+
+def test_cmd_config_merged_no_secrets_and_missing_extra_read_path(repo, tmp_path):
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "python3 -m pytest -q"\n'
+        'forbidden_extra = ["infra/*.tf"]\n'
+        'extra_read_paths = ["/definitely/missing/path/for-config-test"]\n'
+        'executor_mcp_allow = ["context7"]\n'
+        'impl_model = "agy:gemini-neon-high"\n'
+    )
+    env = {
+        **os.environ,
+        "TOKEN_PLAN_API_KEY": "sk-super-secret-token-plan",
+        "ANTHROPIC_AUTH_TOKEN": "tok-super-secret-anthropic",
+    }
+    r_json = subprocess.run([str(SCRIPT), "config", "--json"], cwd=repo, env=env, capture_output=True, text=True)
+    assert r_json.returncode == 0, r_json.stderr
+    data = json.loads(r_json.stdout)
+    assert data["check_cmd"] == "python3 -m pytest -q"
+    assert "infra/*.tf" in data["forbidden"] and "Cargo.toml" in data["forbidden"]
+    assert data["extra_read_paths"] == ["/definitely/missing/path/for-config-test"]
+    assert data["executor_mcp_allow"] == ["context7"]
+    assert data["impl_model"] == "agy:gemini-neon-high"
+    for key in ("root", "main_root", "runs", "config_file", "global_config", "forbidden_ignore",
+                "escalate_model", "review_transport", "review_model", "review_models", "gate_review_models",
+                "serialize_checks", "worktree_setup_cmd", "agy_sandbox", "claude_sandbox",
+                "reuse_green_checks", "epic_transport", "epic_model", "epic_endpoint"):
+        assert key in data
+    assert "sk-super-secret-token-plan" not in r_json.stdout + r_json.stderr
+    assert "tok-super-secret-anthropic" not in r_json.stdout + r_json.stderr
+
+    r_txt = subprocess.run([str(SCRIPT), "config"], cwd=repo, env=env, capture_output=True, text=True)
+    assert r_txt.returncode == 0, r_txt.stderr
+    assert "check_cmd: python3 -m pytest -q" in r_txt.stdout
+    assert "infra/*.tf" in r_txt.stdout
+    assert "/definitely/missing/path/for-config-test" in r_txt.stdout
+    assert "sk-super-secret-token-plan" not in r_txt.stdout + r_txt.stderr
+    assert "tok-super-secret-anthropic" not in r_txt.stdout + r_txt.stderr
+
+
+def test_show_unsafe_checks_log_ignored_and_mtime_ns_fallback(dl, repo, tmp_path, capsys):
+    # F1: небезопасный путь в checks_log игнорируется и откатывается к checks-*.log в out_dir
+    # F6: сортировка fallback-логов по st_mtime_ns (субсекундная разница)
+    ext = tmp_path / "outside.log"
+    ext.write_text("outside secret\n")
+    rdir = dl.RUNS / "20260101-150000"
+    rdir.mkdir(parents=True, exist_ok=True)
+    log_a = rdir / "checks-b.log"
+    log_b = rdir / "checks-a.log"
+    log_a.write_text("older\n")
+    log_b.write_text("newer\n")
+    base_ns = 1_700_000_000_000_000_000
+    os.utime(log_a, ns=(base_ns + 100_000, base_ns + 100_000))
+    os.utime(log_b, ns=(base_ns + 900_000, base_ns + 900_000))
+    (rdir / "result.json").write_text(json.dumps({
+        "status": "OPEN",
+        "reason": "проверки упали",
+        "run_dir": str(rdir),
+        "checks_rc": 1,
+        "checks_log": str(ext),
+        "worktree": None,
+        "worktree_name": None,
+    }))
+
+    assert dl.show(types.SimpleNamespace(run="20260101-150000", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert str(ext) not in out
+    assert str(log_b) in out
+
+
+def test_show_no_args_with_symlinked_runs_parent(dl, repo, tmp_path, monkeypatch, capsys):
+    # F2: show без аргументов работает, если путь к RUNS проходит через симлинк
+    real_home = tmp_path / "real-home"
+    real_runs = real_home / "runs"
+    real_runs.mkdir(parents=True)
+    sym_home = tmp_path / "sym-home"
+    sym_home.symlink_to(real_home)
+    monkeypatch.setattr(dl, "RUNS", sym_home / "runs")
+
+    rdir_real = (real_runs / "20260101-151000").resolve()
+    rdir_real.mkdir(parents=True)
+    (rdir_real / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "reason": "ok",
+        "run_dir": str(rdir_real),
+        "worktree": None,
+        "worktree_name": None,
+    }))
+
+    assert dl.show(types.SimpleNamespace(run=None, as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "PASS" in out and str(rdir_real) in out
+
+
+def test_show_next_cmd_review_only_edge_cases(dl, repo, capsys):
+    # F3: review_only обрабатывается раньше from_state; --after только при review-1.md и coverage == "full"
+    # 1. Прерванный review_only (state.json) с сохранённым base -> --review-only --base <base>
+    sdir = dl.RUNS / "20260101-152000"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "state.json").write_text(json.dumps({
+        "run_dir": str(sdir),
+        "review_only": True,
+        "args": {"base": "main", "scope": [], "unlock": [], "rounds": 0},
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-152000", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "next: llm-loop run --review-only --base main" in out
+    assert "--continue" not in out
+
+    # 2. Завершённый review_only с partial coverage -> --review-only --base <base>, не --after
+    pdir = dl.RUNS / "20260101-152100"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "review-1.md").write_text("COVERAGE: partial\nVERDICT: CHANGES_REQUESTED\n")
+    (pdir / "result.json").write_text(json.dumps({
+        "status": "OPEN",
+        "run_dir": str(pdir),
+        "review_only": True,
+        "args": {"base": "abc123"},
+        "verdicts": [{"step": "review-1", "verdict": "CHANGES_REQUESTED", "coverage": "partial"}],
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-152100", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "next: llm-loop run --review-only --base abc123" in out
+    assert "--after" not in out
+
+    # 3. Завершённый review_only без review-1.md -> --review-only --base <base>
+    ndir = dl.RUNS / "20260101-152200"
+    ndir.mkdir(parents=True, exist_ok=True)
+    (ndir / "result.json").write_text(json.dumps({
+        "status": "INFRA",
+        "run_dir": str(ndir),
+        "review_only": True,
+        "args": {"base": "def456"},
+        "verdicts": [{"step": "review-1", "verdict": "CHANGES_REQUESTED", "coverage": "full"}],
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-152200", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "next: llm-loop run --review-only --base def456" in out
+    assert "--after" not in out
+
+    # 4. Завершённый review_only с review-1.md и coverage == "full" -> --after
+    fdir = dl.RUNS / "20260101-152300"
+    fdir.mkdir(parents=True, exist_ok=True)
+    (fdir / "review-1.md").write_text("COVERAGE: full\nVERDICT: CHANGES_REQUESTED\n")
+    (fdir / "result.json").write_text(json.dumps({
+        "status": "OPEN",
+        "run_dir": str(fdir),
+        "review_only": True,
+        "args": {"base": "abc123"},
+        "verdicts": [{"step": "review-1", "verdict": "CHANGES_REQUESTED", "coverage": "full"}],
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-152300", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "next: llm-loop run --review-only --after 20260101-152300" in out
+
+
+def test_show_extra_symlinks_and_bad_worktree_types(dl, repo, tmp_path, monkeypatch):
+    # F4: RUNS.is_symlink(), (RUNS / "wt").is_symlink(), .llm-loop/<name> с симлинком .llm-loop -> EXIT_SAFETY
+    real_runs = tmp_path / "real-runs"
+    real_runs.mkdir()
+    real_art = tmp_path / "real.txt"
+    real_art.write_text("secret\n")
+
+    # validate-1.md и checks_log симлинки -> EXIT_SAFETY (F7)
+    vdir = dl.RUNS / "20260101-153000"
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "result.json").write_text(json.dumps({"status": "PASS", "run_dir": str(vdir)}))
+    (vdir / "validate-1.md").symlink_to(real_art)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153000", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    cdir = dl.RUNS / "20260101-153100"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "checks-0.log").symlink_to(real_art)
+    (cdir / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "run_dir": str(cdir),
+        "checks_log": "checks-0.log",
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153100", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+    # F6: невалидные типы worktree / worktree_name -> EXIT_USAGE (64)
+    bdir = dl.RUNS / "20260101-153200"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "run_dir": str(bdir),
+        "worktree": 123,
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153200", as_json=False))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    (bdir / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "run_dir": str(bdir),
+        "worktree_name": ["bad"],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153200", as_json=False))
+    assert exc.value.code == dl.EXIT_USAGE
+
+    # F4: .llm-loop — симлинк
+    monkeypatch.chdir(repo)
+    (repo / ".llm-loop").symlink_to(real_runs)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run=".llm-loop/20260101-153000", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+    (repo / ".llm-loop").unlink()
+
+    # F4: RUNS / "wt" — симлинк
+    (dl.RUNS / "wt").symlink_to(real_runs)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="pkt-1", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+    (dl.RUNS / "wt").unlink()
+
+    # F4: RUNS — симлинк
+    sym_runs = tmp_path / "sym-runs"
+    sym_runs.symlink_to(real_runs)
+    monkeypatch.setattr(dl, "RUNS", sym_runs)
+    with pytest.raises(SystemExit) as exc:
+        dl.show(types.SimpleNamespace(run="20260101-153000", as_json=False))
+    assert exc.value.code == dl.EXIT_SAFETY
+
+
+def test_after_base_non_dict_args_returns_usage(dl, repo):
+    # F5: повреждённый result.json с не-dict args не падает с AttributeError, а даёт код 64
+    pdir = dl.RUNS / "prev-gate-bad-args"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "result.json").write_text(json.dumps({
+        "run_dir": str(pdir),
+        "review_only": True,
+        "args": ["not-a-dict"],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.run(ns(review_only=True, after="prev-gate-bad-args", base=None))
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_latest_run_default_ignores_state_only_dir(dl, repo):
+    # F7: latest_run() с дефолтным allow_state=False игнорирует каталог с одним state.json -> код 64
+    sdir = dl.RUNS / "20260101-154000"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "state.json").write_text(json.dumps({
+        "run_dir": str(sdir),
+        "worktree": None,
+        "worktree_name": None,
+    }))
+    with pytest.raises(SystemExit) as exc:
+        dl.latest_run()
+    assert exc.value.code == dl.EXIT_USAGE
+
+
+def test_show_legacy_runs_and_slot_latest_run_symlinks(dl, repo, tmp_path, monkeypatch):
+    real_dir = tmp_path / "real-target"
+    real_dir.mkdir()
+    (real_dir / "result.json").write_text(json.dumps({"status": "PASS", "run_dir": str(real_dir)}))
+
+    # 1. LEGACY_RUNS != RUNS и LEGACY_RUNS — симлинк -> EXIT_SAFETY
+    sym_legacy = tmp_path / "sym-legacy"
+    sym_legacy.symlink_to(real_dir)
+    monkeypatch.setattr(dl, "LEGACY_RUNS", sym_legacy)
+    with pytest.raises(SystemExit) as exc_leg:
+        dl.show(types.SimpleNamespace(run="20260101-160000", as_json=False))
+    assert exc_leg.value.code == dl.EXIT_SAFETY
+
+    # 2. LEGACY_RUNS != RUNS и LEGACY_RUNS / name — симлинк -> EXIT_SAFETY
+    real_legacy = tmp_path / "real-legacy"
+    real_legacy.mkdir()
+    (real_legacy / "20260101-160100").symlink_to(real_dir)
+    monkeypatch.setattr(dl, "LEGACY_RUNS", real_legacy)
+    with pytest.raises(SystemExit) as exc_leg_item:
+        dl.show(types.SimpleNamespace(run="20260101-160100", as_json=False))
+    assert exc_leg_item.value.code == dl.EXIT_SAFETY
+
+    # 3. Слот wt/<name>, у которого последний каталог запуска — симлинк -> EXIT_SAFETY
+    # (даже если рядом лежит обычный каталог без маркера result.json/state.json с именем после него)
+    slot = dl.RUNS / "wt" / "pkt-sym"
+    old_run = slot / "20260101-160000-pkt-sym"
+    old_run.mkdir(parents=True)
+    (old_run / "result.json").write_text(json.dumps({"status": "PASS", "run_dir": str(old_run)}))
+    (slot / "20260101-170000-pkt-sym").symlink_to(real_dir)
+    (slot / "notes").mkdir()
+    with pytest.raises(SystemExit) as exc_slot_latest:
+        dl.show(types.SimpleNamespace(run="pkt-sym", as_json=False))
+    assert exc_slot_latest.value.code == dl.EXIT_SAFETY
+
+
+def test_show_leftover_findings_searches_all_validate_files(dl, repo, capsys):
+    rdir = dl.RUNS / "20260101-180000"
+    rdir.mkdir(parents=True, exist_ok=True)
+    (rdir / "review-1.md").write_text(
+        "**F1 (major) — a.txt:1**: исходное замечание\n"
+        "COVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+    )
+    (rdir / "validate-1.md").write_text(
+        "**F2 (minor) — a.txt:5**: текст замечания только в validate-1\n"
+        "OPEN_FINDINGS: F1\nNONBLOCKING: F2\nVERDICT: FAIL\n"
+    )
+    (rdir / "validate-2.md").write_text(
+        "OPEN_FINDINGS: none\nNONBLOCKING: F2\nVERDICT: PASS\n"
+    )
+    (rdir / "result.json").write_text(json.dumps({
+        "status": "PASS",
+        "run_dir": str(rdir),
+        "leftover_findings": ["F2"],
+    }))
+    assert dl.show(types.SimpleNamespace(run="20260101-180000", as_json=False)) == 0
+    out = capsys.readouterr().out
+    assert "F2" in out and "текст замечания только в validate-1" in out
+
+
+def test_run_ndjson_stream_early_cancel_closes_pipes(dl, repo, tmp_path, monkeypatch):
+    sink = dl.metric_sink()
+    spawned = []
+    real_popen = dl.subprocess.Popen
+
+    def canceling_popen(*a, **kw):
+        proc = real_popen(*a, **kw)
+        spawned.append(proc)
+        sink["cancelled"] = True
+        return proc
+
+    monkeypatch.setattr(dl.subprocess, "Popen", canceling_popen)
+    out_path = tmp_path / "stream.jsonl"
+    clean_env = {k: v for k, v in os.environ.items() if k != dl.TURN_MARK}
+    with pytest.raises(dl.Stop) as exc:
+        dl._run_ndjson_stream(
+            [dl.sys.executable, "-c", "import time; time.sleep(5)"],
+            "hello\n",
+            out_path,
+            "fake-agent",
+            "review",
+            10,
+            clean_env,
+            {},
+            lambda line: None,
+            sink=sink,
+        )
+    assert exc.value.code == dl.EXIT_INFRA
+    assert len(spawned) == 1
+    proc = spawned[0]
+    assert proc.stdin.closed
+    assert proc.stdout.closed
+    assert proc.stderr.closed

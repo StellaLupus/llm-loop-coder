@@ -14,11 +14,11 @@
 - **THEN** текст `TASK_SCOPE` не запрещает читать окружающий код (игнорируются только посторонние незакоммиченные правки вне diff), а `REVIEW_PROMPT` содержит явный чеклист проверки связности с существующим кодом и правило не заводить `blocker`/`major` на несвязанный техдолг; строка `Сводка изменений (git diff --stat):` сохраняется
 
 ### Requirement: Передача дельты раунда в валидацию
-Перед вызовом `validate-{rnd}` (после `green_checks`) конвейер SHALL сохранять `delta-{rnd}.patch` (diff `prev_tree..cur_tree`) и `delta_stat` (с fallback при пустой дельте), передавая их в `VALIDATE_PROMPT` вместе с полным `diff-{rnd}.patch`, записывать `delta_bytes` в элемент `verdicts` и обновлять `prev_tree` в конце раунда.
+Перед `validate-{rnd}` конвейер SHALL сохранять `delta-{rnd}.patch` и `delta_stat`, передавая их в `VALIDATE_PROMPT` вместе с полным `diff-{rnd}.patch`, писать `delta_bytes` в `verdicts` и обновлять `prev_tree`. `REVIEW_PROMPT` и `VALIDATE_PROMPT` SHALL указывать читать дельту первой, передавать абсолютные пути внутри фактического `ROOT` (выводя `ROOT` в worktree) и `EndLine >= StartLine`, не дублировать `git status`/`diff --stat`/`log`, и запускать валидацию в новой независимой сессии.
 
 #### Scenario: Валидатор раунда получает дельту правок и полный diff
-- **WHEN** в раунде 1 исполнитель исправил находку (включая возможные правки в `checks-1-fix1`), дерево перешло из `T0` в `T1` и проверки зелёные
-- **THEN** в каталоге запуска создаётся `delta-1.patch` (diff `T0..T1`) наряду с `diff-1.patch` (`base..T1`), `VALIDATE_PROMPT` содержит пути обоих патчей и `delta_stat`, а запись `validate-1` в `verdicts` содержит `delta_bytes`
+- **WHEN** в раунде 1 (в `MAIN_ROOT` или управляемом worktree) исполнитель исправил находку, дерево перешло из `T0` в `T1` и проверки зелёные
+- **THEN** создаётся `delta-1.patch` (`T0..T1`) рядом с `diff-1.patch` (`base..T1`), `VALIDATE_PROMPT` содержит пути обоих патчей, `delta_stat`, фактический `ROOT` (для worktree), указание читать дельту первой и правило `NONBLOCKING`, валидатор стартует в новой сессии, а `verdicts` содержит `delta_bytes`
 
 #### Scenario: Чистый REJECTED передаёт пустую дельту и полный diff для проверки доводов
 - **WHEN** в раунде 1 исполнитель отклонил все блокирующие находки (`REJECTED`) без правок в дереве (`T1 == T0`)
@@ -49,3 +49,14 @@
 #### Scenario: Обратная совместимость парсера review_claude и отсутствующего сырого потока
 - **WHEN** `review_claude` запускается с `--output-format stream-json --verbose`, либо мок возвращает одиночный JSON без tool-событий, либо `claude()` подменён без записи сырого лога
 - **THEN** конвейер корректно извлекает текст/стоимость/токены, а при отсутствии потока событий `read_coverage` равен `None` без ложного предупреждения
+
+### Requirement: Согласованность критериев PASS/NONBLOCKING валидации и обобщённый разбор ID находок
+`VALIDATE_PROMPT` SHALL выравнивать `VERDICT: PASS` с `REVIEW_PROMPT`: `minor`/`nit` идут в `NONBLOCKING:` (разбираются в `pipeline()` после `- fixed_ids` и в `merge_reviews(mode="validate")` → `leftover_findings`), новые находки продолжают `F<n>`. `parse_responses()` SHALL принимать `[A-Z]{1,3}\d+`; `finding_ids()`/`finding_text()` — `F\d+` и заголовки `[A-Z]{1,3}\d+` (не разрываясь на `- S3`/`- V2`), `shift` строго по `F\d+`, а проверка находок — `finding_ids or parse_ids("OPEN_FINDINGS")`.
+
+#### Scenario: Валидация раунда 1 с оставшимися только minor/nit завершается PASS без эскалации в раунд 2
+- **WHEN** в раунде 1 закрыты все `blocker`/`major` находки, проверки зелёные, а валидатор (одиночный или `dual`) фиксирует только `minor`/`nit` замечание в `NONBLOCKING:` (в т.ч. по находке, которую исполнитель объявил `FIXED`) и выдаёт `VERDICT: PASS`
+- **THEN** конвейер завершает запуск в `PASS` без раунда 2 и сохраняет замечание из `NONBLOCKING:` валидации в `leftover_findings` (не стирая его вычитанием `fixed_ids`)
+
+#### Scenario: Ответ исполнителя на N1/NF1/R1 разбирается без respond-2-fmt, а - S3 и SHA256 не ломают парсеры
+- **WHEN** `validate-1.md` содержит `N1`/`NF1`/`R1` и внутри тела находки есть пункты `- S3 bucket` / `- V2 endpoint` и термины `SHA256`/`UTF8`/`HTTP2`, а исполнитель отвечает `FINDING NF1: FIXED — ...`
+- **THEN** `parse_responses()` разбирает `NF1`/`N1`/`R1`, `respond-2-fmt` не запускается, `finding_text()` извлекает находку целиком без обрыва на `- S3`, а `merge_reviews()` не падает с `ValueError`
