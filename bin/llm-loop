@@ -300,7 +300,7 @@ REVIEW_PROMPT = """Ты независимый ревьюер. Загрузи sk
 Правила:
 - Только чтение. Ничего не правь, сборку и тесты не запускай — их гоняют отдельно.
 - MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты.
-- Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк — он сам показывает размер и число строк); не используй в shell `wc`, `cat`, `head`, `tail`, `nl`, `sed`, `awk`, `find`, `bash -c` и запуск сборки/тестов (включая мутационные прогоны из skill). В shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep`, `rg`, `grep`, `ls`) без пайпов и редиректов: любая команда вне списка может немедленно прервать сессию.
+- Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк, всегда передавая `EndLine >= StartLine` — он сам показывает размер и число строк); абсолютные пути к файлам проекта передавай внутри фактического корня рабочего дерева (`ROOT`, если указан worktree — не читай файлы из основного репозитория). Не используй в shell `wc`, `cat`, `head`, `tail`, `nl`, `sed`, `awk`, `find`, `bash -c` и запуск сборки/тестов (включая мутационные прогоны из skill). Не запускай дублирующие `git status`, `git diff --stat` и `git log` — сводка изменений и diff уже даны в этом промпте и патчах (в гейт-режиме — также список коммитов). В shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep`, `rg`, `grep`, `ls`) без пайпов и редиректов: любая команда вне списка может немедленно прервать сессию.
 - Если задача ссылается на спеку, сценарии или документацию, сверь поведение с ними.
 - Если diff ослабляет, отключает или удаляет существующие тесты или проверки вместо исправления причины — это blocker/major.
 - Каждая находка: id (F1, F2, ...), severity (blocker|major|minor|nit), file:line, в чём проблема,
@@ -386,19 +386,20 @@ VALIDATE_PROMPT = """Ты независимый валидатор. Загру�
 Ответ исполнителя:
 {report}
 
-Правки этого раунда (дельта относительно прошлого ревью): {delta}
+Правки этого раунда (дельта относительно прошлого ревью — читай этот файл первым): {delta}
 Сводка правок раунда (git diff --stat):
 {delta_stat}
 
-Полный актуальный diff относительно начала работы (для контекста и проверки REJECTED): {diff}
+Полный актуальный diff относительно начала работы (открывай только при необходимости контекста или для проверки REJECTED при пустой дельте): {diff}
 
 Результат проверок проекта (`{check_cmd}`), код возврата {check_rc}:
 {check_tail}
 
-{outside}Правила: только чтение; пиши на языке задачи. MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты. Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк — он сам показывает число строк); не запускай сборку/тесты (`cargo`, `pytest` и т.п.), `bash -c`, `wc`, `nl`, `sed`, `awk`, `cat`, `head`/`tail`, `find` — в shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep`, `rg`, `grep`, `ls`) без пайпов и редиректов, иначе сессия может немедленно прерваться. Незакрытые пункты и новые проблемы — в том же формате
-(id, severity, file:line, суть, доказательство, исправление). Если проверки красные, PASS невозможен.
-Предпоследняя строка строго `OPEN_FINDINGS: F1,F3` (id незакрытых, включая необоснованные отказы)
-или `OPEN_FINDINGS: none`. Последняя строка строго `VERDICT: PASS` или `VERDICT: FAIL`.
+{outside}Правила: только чтение; пиши на языке задачи. MCP-инструменты и сеть в этом профиле отключены — не вызывай context7, deepwiki и веб-инструменты. Файлы и `*.patch` читай инструментом чтения файлов (`read_file`/`Read` с диапазонами строк, всегда передавая `EndLine >= StartLine` — он сам показывает число строк); абсолютные пути к файлам проекта передавай внутри фактического корня рабочего дерева (`ROOT`, если указан worktree — не читай файлы из основного репозитория). Не запускай дублирующие `git status`, `git diff --stat` и `git log` — сводка правок и патчи уже даны выше. Не запускай сборку/тесты (`cargo`, `pytest` и т.п.), `bash -c`, `wc`, `nl`, `sed`, `awk`, `cat`, `head`/`tail`, `find` — в shell вызывай напрямую только разрешённые read-only команды (`git diff/log/show/status/grep`, `rg`, `grep`, `ls`) без пайпов и редиректов, иначе сессия может немедленно прерваться. Незакрытые пункты и новые проблемы — в том же формате (id, severity, file:line, суть, доказательство, исправление); новые находки нумеруй в серии `F<n>` (продолжая существующую нумерацию из ревью, без произвольных префиксов).
+Критерий вердикта согласован с ревью: только `blocker` и `major` (и красные проверки) блокируют `VERDICT: PASS`; оставшиеся или новые `minor`/`nit` выноси в `NONBLOCKING:` и не блокируй ими `VERDICT: PASS`. Если проверки красные, PASS невозможен.
+Третья с конца строка строго `NONBLOCKING: F3,F5` (id оставшихся или новых `minor`/`nit`, не мешающих PASS) или `NONBLOCKING: none`.
+Предпоследняя строка строго `OPEN_FINDINGS: F1,F3` (id незакрытых или новых `blocker`/`major`, включая необоснованные отказы) или `OPEN_FINDINGS: none`.
+Последняя строка строго `VERDICT: PASS` или `VERDICT: FAIL`.
 """
 
 
@@ -2313,6 +2314,13 @@ def snapshot_tree():
     """Хеш дерева текущего состояния (с неотслеживаемыми, без игнорируемых), рабочее дерево не трогаем."""
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        # Инициализируем временный индекс из HEAD (если коммиты уже есть), чтобы force-tracked файлы
+        # под .gitignore не превращались в фантомные удаления в diff и check_scope().
+        if subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", "HEAD"],
+            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0:
+            git("read-tree", "HEAD", env=env)
         # Замок сессии оркестратора — не часть дерева проекта, даже если .claude не в .gitignore: иначе он
         # попадал бы в diff ревью и в «проверки изменили дерево».
         git("add", "-A", env=env)
@@ -2438,7 +2446,7 @@ def coverage_gap(text):
 
 def parse_responses(text):
     return [{"id": i, "status": s, "note": n.strip(" —-:`")}
-            for i, s, n in re.findall(r"^\W*FINDING\s+(F\d+)\s*:\s*(FIXED|REJECTED|CLARIFY)\b(.*)$", text, re.M)]
+            for i, s, n in re.findall(r"^\W*FINDING\s+([A-Z]{1,3}\d+)\s*:\s*(FIXED|REJECTED|CLARIFY)\b(.*)$", text, re.M)]
 
 
 def parse_ids(text, key):
@@ -2450,11 +2458,24 @@ def parse_ids(text, key):
 
 
 F_HEAD_DECOR = r"[\s#>*_`\-\[]*"  # разметка перед id находки (формат заголовков у ревьюера плавает)
+_FINDING_HEAD_RE = re.compile(
+    rf"^{F_HEAD_DECOR}(?:"
+    rf"(F\d+)\b"
+    rf"|"
+    rf"([A-Z]{{1,3}}\d+)\b(?=[ \t`*_\]\)]*(?:\(|[:·—–]|-(?=\s|$)|\b(?i:blocker|major|minor|nit)\b))"
+    rf")",
+    re.M,
+)
+
+
+def _finding_head_id(line):
+    m = _FINDING_HEAD_RE.match(line)
+    return (m.group(1) or m.group(2)) if m else None
 
 
 def finding_ids(text):
     """id находок в порядке появления заголовков."""
-    return list(dict.fromkeys(m.group(1) for m in re.finditer(rf"^{F_HEAD_DECOR}(F\d+)\b", text, re.M)))
+    return list(dict.fromkeys(m.group(1) or m.group(2) for m in _FINDING_HEAD_RE.finditer(text)))
 
 
 def file_lines(text):
@@ -2476,15 +2497,21 @@ def merge_reviews(a, b, mode="review"):
     только при обоих PASS, OPEN_FINDINGS объединены без сдвига (id общие из merged-ревью), покрытие не проверяется."""
     if mode == "validate":
         verdict = "PASS" if last_verdict(a) == "PASS" and last_verdict(b) == "PASS" else "FAIL"
+        nb = list(dict.fromkeys(parse_ids(a, "NONBLOCKING") + parse_ids(b, "NONBLOCKING")))
         ids = list(dict.fromkeys(parse_ids(a, "OPEN_FINDINGS") + parse_ids(b, "OPEN_FINDINGS")))
-        return f"{a}\n\n{b}\n\nOPEN_FINDINGS: {','.join(ids) or 'none'}\nVERDICT: {verdict}"
+        return (
+            f"{a}\n\n{b}\n\n"
+            f"NONBLOCKING: {','.join(nb) or 'none'}\n"
+            f"OPEN_FINDINGS: {','.join(ids) or 'none'}\n"
+            f"VERDICT: {verdict}"
+        )
     verdict = "APPROVE" if last_verdict(a) == "APPROVE" and last_verdict(b) == "APPROVE" else "CHANGES_REQUESTED"
     gap_a, gap_b = coverage_gap(a), coverage_gap(b)
     gaps = [f"сторона {s}: {g}" for s, g in (("A", gap_a), ("B", gap_b)) if g]
     coverage = "COVERAGE: partial — " + "; ".join(gaps) if gaps else "COVERAGE: full"
     a_ids = finding_ids(a)
-    a_nb = [x for x in parse_ids(a, "NONBLOCKING") if re.fullmatch(r"F\d+", x)]
-    shift = max((int(f[1:]) for f in a_ids + a_nb), default=0)  # и заголовки, и NONBLOCKING A (без коллизий)
+    a_nb = parse_ids(a, "NONBLOCKING")
+    shift = max((int(f[1:]) for f in a_ids + a_nb if re.fullmatch(r"F\d+", f)), default=0)  # и заголовки, и NONBLOCKING A (без коллизий)
 
     def shifted(fid):  # токены формата не по шаблону (аннотации, prose) passes through — не роняем слияние
         return f"F{int(fid[1:]) + shift}" if re.fullmatch(r"F\d+", fid) else fid
@@ -2558,6 +2585,17 @@ def outside_note(args):
     if not RUN["out_of_scope"]:
         return ""
     return OUTSIDE_SCOPE.format(scope=", ".join(args.scope), files=", ".join(RUN["out_of_scope"]))
+
+
+def worktree_root_note():
+    """Явный фактический ROOT при запуске в linked worktree, чтобы ревьюер/валидатор не читал MAIN_ROOT."""
+    if worktree_slug() is None:
+        return ""
+    return (
+        f"Корень рабочего дерева (worktree): {ROOT}\n"
+        f"Все абсолютные пути к файлам проекта при вызове `read_file`/`Read` передавай внутри {ROOT} "
+        f"(не используй пути основного репозитория {MAIN_ROOT}).\n\n"
+    )
 
 
 def base_review_rules(base, max_chars=8192, root=None):
@@ -4018,7 +4056,8 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None, ext
 REVIEW_FMT_NUDGE = """В твоём ответе нет итоговых строк формата. Закончи строго в формате:
 для ревью — третья с конца строка `COVERAGE: full` или `COVERAGE: partial — <что не просмотрено>`,
 предпоследняя `NONBLOCKING: F3,F5` или `NONBLOCKING: none`, последняя `VERDICT: APPROVE` или `VERDICT: CHANGES_REQUESTED`;
-для валидации — предпоследняя `OPEN_FINDINGS: F1,F2` или `OPEN_FINDINGS: none`, последняя `VERDICT: PASS` или `VERDICT: FAIL`.
+для валидации — третья с конца строка `NONBLOCKING: F3,F5` или `NONBLOCKING: none`,
+предпоследняя `OPEN_FINDINGS: F1,F2` или `OPEN_FINDINGS: none`, последняя `VERDICT: PASS` или `VERDICT: FAIL`.
 """
 
 AGY_DENIED_CMD_RECOVERIES = 2  # макс. догонов в той же беседе agy после denied_actions по command
@@ -7105,9 +7144,11 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None, extra_read_paths=())
         scope = TASK_SCOPE
     scope = outside_note(args) + scope + gate_decisions(args, prev)
     stat = git("diff", "--stat=120", stat_from, RUN["reviewed_tree"]).rstrip()
+    wt_root_note = worktree_root_note()
+    review_rules = (f"\n{wt_root_note}" if wt_root_note else "") + base_review_rules(base)
     review = write(out_dir, "review-1.md", claude(
         REVIEW_PROMPT.format(task=task, report=report, diff=patch, scope=scope, stat=stat,
-                             review_rules=base_review_rules(base), **skills),
+                             review_rules=review_rules, **skills),
         out_dir, "review-1"))
     gap = coverage_gap(review)
     RUN["verdicts"].append({"step": "review-1", "verdict": last_verdict(review),
@@ -7134,6 +7175,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None, extra_read_paths=())
         review = f"{review}\n\nПроверки проекта красные (код {rc}), хвост лога:\n{tail}"
 
     prev_tree = RUN["reviewed_tree"]
+    val_nonblocking = []
     for rnd in range(1, args.rounds + 1):
         if passed:
             break
@@ -7150,7 +7192,7 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None, extra_read_paths=())
         new_sid, report = turn(prompt, out_dir, f"respond-{rnd}", model, session=active_sid,
                                title="llm-loop: ревью", unlock=args.unlock, **extra_kw)
         session_state = (target_transport, new_sid)
-        if not parse_responses(report) and re.search(r"\bF\d+\b", review):
+        if not parse_responses(report) and bool(finding_ids(review) or parse_ids(review, "OPEN_FINDINGS")):
             # Без списка FINDING валидатор и оркестратор не видят, что исправлено, а что отклонено
             # (на tasklerq ход кончался фразой «дождусь make load…»): один ход за списком.
             log(f"  {target_transport}: в ответе нет списка FINDING, прошу итог")
@@ -7209,11 +7251,13 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None, extra_read_paths=())
         val = write(out_dir, f"validate-{rnd}.md", claude(
             VALIDATE_PROMPT.format(review=review, report=report, delta=delta_path, delta_stat=delta_stat,
                                    diff=diff(f"diff-{rnd}", cur=cur_val), check_cmd=CHECK_CMD,
-                                   check_rc=rc, check_tail=tail, outside=outside_note(args), **skills),
+                                   check_rc=rc, check_tail=tail, outside=worktree_root_note() + outside_note(args),
+                                   **skills),
             out_dir, f"validate-{rnd}"))
         RUN["verdicts"].append({"step": f"validate-{rnd}", "verdict": last_verdict(val),
                                 "checks_rc": rc, "delta_bytes": delta_bytes})
         RUN["open_findings"] = parse_ids(val, "OPEN_FINDINGS")
+        val_nonblocking = parse_ids(val, "NONBLOCKING")
         passed = rc == 0 and last_verdict(val) == "PASS"
         if passed:
             reason = f"валидация PASS после раунда {rnd}, проверки зелёные"
@@ -7231,9 +7275,9 @@ def pipeline(args, task, out_dir, prev_dir=None, prev=None, extra_read_paths=())
     if stray:
         raise Stop(EXIT_SAFETY, "после ревью дерево изменилось: " + ", ".join(stray[:10]))
     # PASS не отбрасывает находки, которые не мешали вердикту: оркестратор вынесет их в PR.
-    # Нефатальные id берутся из первого ревью, поэтому вычитаем то, что исполнитель исправил в раунде 1.
+    # Нефатальные id берутся из первого ревью (минус исправленные в раунде 1) и из NONBLOCKING валидации.
     fixed_ids = {f["id"] for r in RUN["responses"][:1] for f in r["findings"] if f["status"] == "FIXED"}
-    RUN["leftover_findings"] = sorted((set(nonblocking) - fixed_ids) | set(RUN["open_findings"]))
+    RUN["leftover_findings"] = sorted((set(nonblocking) - fixed_ids) | set(val_nonblocking) | set(RUN["open_findings"]))
     RUN["open_findings"] = []
     if RUN["out_of_scope"]:  # finish() допишет список файлов в reason
         RUN["open_findings"] = ["вне --scope: " + ", ".join(RUN["out_of_scope"])]
@@ -8202,11 +8246,11 @@ def finding_text(text, fid):
     строки или служебной. Формат заголовков у ревьюера плавает (`**F1 (major) — …`, `### F1 · major`)."""
     out, on = [], False
     for line in text.splitlines():
-        head = re.match(rf"{F_HEAD_DECOR}(F\d+)\b", line)
-        if head or re.match(r"\W*(COVERAGE|NONBLOCKING|OPEN_FINDINGS|VERDICT)\b", line):
+        head_id = _finding_head_id(line)
+        if head_id or re.match(r"\W*(COVERAGE|NONBLOCKING|OPEN_FINDINGS|VERDICT)\b", line):
             if on:
                 break
-            on = bool(head) and head.group(1) == fid
+            on = head_id == fid
         if on:
             out.append(line)
     return "\n".join(out).strip()

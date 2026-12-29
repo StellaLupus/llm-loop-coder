@@ -12117,5 +12117,303 @@ print(json.dumps({{"event": "result", "result": {{
         assert not (rd / "impl-recover-1.jsonl").exists()
 
 
+# ---------- Пакет 3: snapshot_tree, REVIEW/VALIDATE_PROMPT, NONBLOCKING, парсеры ID ----------
+
+def test_snapshot_tree_preserves_force_tracked_ignored_file(dl, repo):
+    gi = repo / ".gitignore"
+    gi.write_text((gi.read_text() if gi.exists() else "") + "\narchive/\n")
+    (repo / "archive").mkdir()
+    (repo / "archive" / "item.yaml").write_text("k: v\n")
+    (repo / "db").mkdir()
+    (repo / "db" / "schema.sql").write_text("CREATE TABLE t(id INT);\n")
+    subprocess.run(["git", "add", ".gitignore", "db/schema.sql"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "-f", "archive/item.yaml"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add force-tracked ignored file"], cwd=repo, check=True)
+
+    (repo / "db" / "schema.sql").write_text("CREATE TABLE t(id INT, name TEXT);\n")
+    assert dl.changed_files("HEAD^{tree}", dl.snapshot_tree()) == ["db/schema.sql"]
+
+
+def test_snapshot_tree_unborn_head_empty_repo(dl, tmp_path, monkeypatch):
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=empty_repo, check=True)
+    (empty_repo / ".gitignore").write_text("ignored.tmp\n")
+    (empty_repo / "hello.txt").write_text("hi\n")
+    (empty_repo / "ignored.tmp").write_text("skip\n")
+    monkeypatch.setattr(dl, "ROOT", empty_repo)
+
+    tree = dl.snapshot_tree()
+    assert len(tree) == 40
+    files = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", tree], cwd=empty_repo, text=True
+    ).splitlines()
+    assert sorted(files) == [".gitignore", "hello.txt"]
+
+
+def test_review_and_validate_prompt_rules_and_worktree_root(dl, repo, monkeypatch):
+    import string
+
+    # REVIEW_PROMPT сохраняет совместимый набор плейсхолдеров
+    fields = {fname for _, fname, _, _ in string.Formatter().parse(dl.REVIEW_PROMPT) if fname is not None}
+    assert fields == {"review_skill", "task", "report", "diff", "scope", "stat", "review_rules"}
+
+    for prompt in (dl.REVIEW_PROMPT, dl.VALIDATE_PROMPT):
+        assert "EndLine >= StartLine" in prompt
+        assert "git status" in prompt and "git diff --stat" in prompt and "git log" in prompt
+        assert "git diff/log/show/status/grep" in prompt
+
+    # VALIDATE_PROMPT: minor/nit -> NONBLOCKING без блокировки PASS, F<n>, приоритет delta, порядок строк
+    vp = dl.VALIDATE_PROMPT
+    assert "NONBLOCKING:" in vp
+    assert "minor" in vp and "nit" in vp
+    assert "F<n>" in vp
+    assert "первым" in vp.lower() or "в первую очередь" in vp.lower()
+    nb_idx = vp.rfind("NONBLOCKING:")
+    of_idx = vp.rfind("OPEN_FINDINGS:")
+    vd_idx = vp.rfind("VERDICT: PASS")
+    assert 0 < nb_idx < of_idx < vd_idx
+
+    # REVIEW_FMT_NUDGE упоминает NONBLOCKING для валидации
+    val_part = dl.REVIEW_FMT_NUDGE.split("для валидации", 1)[1]
+    assert "NONBLOCKING:" in val_part
+    assert val_part.index("NONBLOCKING:") < val_part.index("OPEN_FINDINGS:") < val_part.index("VERDICT:")
+
+    # В worktree оба промпта содержат фактический ROOT worktree
+    prompts = {}
+    wt_roots = []
+
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        wt_roots.append(str(dl.ROOT))
+        if tag == "impl":
+            (dl.ROOT / "a.txt").write_text("wt impl\n")
+            return "s1", "done"
+        (dl.ROOT / "a.txt").write_text("wt fix\n")
+        return "s1", "FINDING F1: FIXED — a.txt\n"
+
+    def fake_review(prompt, od, tag):
+        prompts[tag] = prompt
+        if tag == "review-1":
+            return "**F1 (major) — a.txt:1**: issue\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        return "NONBLOCKING: none\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", fake_review)
+    assert dl.run(ns(worktree="pkt-root", rounds=1)) == dl.EXIT_PASS
+    actual_wt_root = wt_roots[0]
+    assert actual_wt_root != str(repo.resolve())
+    for tag in ("review-1", "validate-1"):
+        assert f"Корень рабочего дерева (worktree): {actual_wt_root}" in prompts[tag]
+        assert f"не используй пути основного репозитория {repo.resolve()}" in prompts[tag]
+
+
+def test_pipeline_validate_nonblocking_saved_to_leftover_findings(dl, repo, monkeypatch):
+    def fake_turn(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        if tag == "impl":
+            (repo / "a.txt").write_text("impl\n")
+            return "s1", "done"
+        (repo / "a.txt").write_text("fixed\n")
+        return "s1", "FINDING F1: FIXED — a.txt\nFINDING F2: FIXED — a.txt\n"
+
+    def fake_review(prompt, od, tag):
+        if tag == "review-1":
+            return (
+                "**F1 (major) — a.txt:1**: main\n"
+                "**F2 (minor) — a.txt:1**: m2\n"
+                "**F3 (nit) — a.txt:1**: m3\n"
+                "COVERAGE: full\nNONBLOCKING: F2,F3\nVERDICT: CHANGES_REQUESTED\n"
+            )
+        # F2 снова помечена валидатором как NONBLOCKING (не должна стереться из-за fixed_ids!), F4 — новая minor
+        return (
+            "**F2 (minor) — a.txt:1**: осталась мелочь\n"
+            "**F4 (nit) — a.txt:1**: новая мелочь\n"
+            "NONBLOCKING: F2,F4\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+        )
+
+    monkeypatch.setattr(dl, "turn", fake_turn)
+    monkeypatch.setattr(dl, "claude", fake_review)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_PASS
+    res = result_of(dl)
+    assert res["rounds"] == 1
+    assert res["leftover_findings"] == ["F2", "F3", "F4"]
+
+
+def test_merge_reviews_validate_merges_nonblocking_and_order(dl):
+    a = "ок\nNONBLOCKING: F2,F4\nOPEN_FINDINGS: none\nVERDICT: PASS"
+    b = "ок\nNONBLOCKING: F4,F5\nOPEN_FINDINGS: none\nVERDICT: PASS"
+    merged = dl.merge_reviews(a, b, mode="validate")
+    assert dl.parse_ids(merged, "NONBLOCKING") == ["F2", "F4", "F5"]
+    assert dl.parse_ids(merged, "OPEN_FINDINGS") == []
+    assert dl.last_verdict(merged) == "PASS"
+    tail = merged.rsplit("\n\n", 1)[-1]
+    assert tail.splitlines() == [
+        "NONBLOCKING: F2,F4,F5",
+        "OPEN_FINDINGS: none",
+        "VERDICT: PASS",
+    ]
+
+
+def test_parse_responses_generalized_ids(dl):
+    text = "\n".join([
+        "FINDING F1: FIXED — a.py",
+        "`FINDING N1: FIXED — b.py`",
+        "- FINDING NF1: REJECTED — не баг",
+        "FINDING R1: CLARIFY — нужен контракт",
+        "FINDING BL1: FIXED — c.py",
+        "FINDING CR1: REJECTED — дубль",
+    ])
+    got = {r["id"]: r for r in dl.parse_responses(text)}
+    assert set(got) == {"F1", "N1", "NF1", "R1", "BL1", "CR1"}
+    assert got["N1"]["status"] == "FIXED"
+    assert got["NF1"]["status"] == "REJECTED"
+    assert got["R1"]["status"] == "CLARIFY"
+    assert got["BL1"]["status"] == "FIXED"
+    assert got["CR1"]["status"] == "REJECTED"
+
+
+def test_finding_ids_and_finding_text_generalized_and_safe(dl):
+    text = "\n".join([
+        "**F1 (major) — a.py:1**: первая находка",
+        "Детали F1.",
+        "**N1 (major) — b.py:2**: вторая находка",
+        "### NF1 · minor · c.py:3",
+        "Контекст находки NF1:",
+        "- S3 bucket не очищается при ошибке",
+        "- S3-bucket и L2-кэш не сбрасываются",
+        "- V2 endpoint возвращает 500",
+        "- L2 кэш протухает",
+        "- SHA256-хеш и UTF8-кодировка проверяются отдельно",
+        "SHA256 хеш проверяется отдельно, UTF8 и HTTP2 поддерживаются.",
+        "SHA256",
+        "- следующая строка после SHA256",
+        "- **R1**: проблема регрессии",
+        "[BL1] major d.py:4 — блокер",
+        "N2 - заголовок через дефис с пробелом",
+        "NONBLOCKING: NF1",
+        "VERDICT: CHANGES_REQUESTED",
+    ])
+    assert dl.finding_ids(text) == ["F1", "N1", "NF1", "R1", "BL1", "N2"]
+    nf1_body = dl.finding_text(text, "NF1")
+    assert "- S3 bucket не очищается" in nf1_body
+    assert "- S3-bucket и L2-кэш не сбрасываются" in nf1_body
+    assert "- V2 endpoint возвращает 500" in nf1_body
+    assert "- L2 кэш протухает" in nf1_body
+    assert "- SHA256-хеш и UTF8-кодировка проверяются отдельно" in nf1_body
+    assert "SHA256 хеш проверяется" in nf1_body
+    assert "- следующая строка после SHA256" in nf1_body
+    assert "**R1**" not in nf1_body
+    assert "проблема регрессии" in dl.finding_text(text, "R1")
+    assert "блокер" in dl.finding_text(text, "BL1")
+    assert "заголовок через дефис с пробелом" in dl.finding_text(text, "N2")
+
+
+def test_merge_reviews_review_mode_does_not_crash_on_non_f_ids(dl):
+    a = side(
+        findings=[
+            "**N1 (major) — src/a.rs:1**: нестандартный id N1",
+            "**NF1 (minor) — src/b.rs:2**: нестандартный id NF1",
+            "**F1 (minor) — src/c.rs:3**: обычный F1",
+        ],
+        nb="NONBLOCKING: NF1,F1",
+        verdict="VERDICT: CHANGES_REQUESTED",
+    )
+    b = side(
+        findings=["**F1 (major) — src/d.rs:4**: находка стороны B"],
+        verdict="VERDICT: CHANGES_REQUESTED",
+    )
+    merged = dl.merge_reviews(a, b)
+    assert "находка стороны B" in dl.finding_text(merged, "F2")
+    assert "нестандартный id NF1" in dl.finding_text(merged, "NF1")
+
+
+def test_pipeline_non_f_finding_id_response_and_fmt_nudge(dl, repo, monkeypatch):
+    # 1. Ответ на NF1 разбирается без запуска respond-2-fmt
+    tags_seen = []
+
+    def fake_turn_ok(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        tags_seen.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("v1\n")
+            return "s1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("v2\n")
+            return "s1", "FINDING F1: FIXED — a.txt\n"
+        (repo / "a.txt").write_text("v3\n")
+        return "s1", "FINDING NF1: FIXED — a.txt\n"
+
+    def fake_review_ok(prompt, od, tag):
+        if tag == "review-1":
+            return "**F1 (major) — a.txt:1**: issue\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        if tag == "validate-1":
+            return "F1 закрыта.\n**NF1 (major) — a.txt:2**: new issue\nNONBLOCKING: none\nOPEN_FINDINGS: NF1\nVERDICT: FAIL\n"
+        return "NONBLOCKING: none\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn_ok)
+    monkeypatch.setattr(dl, "claude", fake_review_ok)
+    assert dl.run(ns(rounds=2)) == dl.EXIT_PASS
+    assert "respond-2-fmt" not in tags_seen
+
+    # 2. Если исполнитель забыл строки FINDING на ревью только с NF1 (без F\d+), respond-2-fmt срабатывает
+    tags_missing = []
+
+    def fake_turn_missing(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        tags_missing.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("m1\n")
+            return "s1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("m2\n")
+            return "s1", "FINDING F1: FIXED — a.txt\n"
+        if tag == "respond-2":
+            (repo / "a.txt").write_text("m3\n")
+            return "s1", "починил всё, забыл формат\n"
+        if tag == "respond-2-fmt":
+            return "s1", "FINDING NF1: FIXED — a.txt\n"
+        return "s1", "ok"
+
+    def fake_review_only_nf1(prompt, od, tag):
+        if tag == "review-1":
+            return "**F1 (major) — a.txt:1**: issue\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        if tag == "validate-1":
+            return "**NF1 (major) — a.txt:2**: new issue\nNONBLOCKING: none\nOPEN_FINDINGS: NF1\nVERDICT: FAIL\n"
+        return "NONBLOCKING: none\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn_missing)
+    monkeypatch.setattr(dl, "claude", fake_review_only_nf1)
+    assert dl.run(ns(rounds=2, allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    assert "respond-2-fmt" in tags_missing
+
+    # 3. Ветка parse_ids(review, "OPEN_FINDINGS"): validate-1 указывает NF1 только в OPEN_FINDINGS без заголовка
+    tags_open_only = []
+
+    def fake_turn_open_only(prompt, od, tag, model, session=None, title=None, unlock=None, **kw):
+        tags_open_only.append(tag)
+        if tag == "impl":
+            (repo / "a.txt").write_text("o1\n")
+            return "s1", "done"
+        if tag == "respond-1":
+            (repo / "a.txt").write_text("o2\n")
+            return "s1", "FINDING F1: FIXED — a.txt\n"
+        if tag == "respond-2":
+            (repo / "a.txt").write_text("o3\n")
+            return "s1", "починил без списка FINDING\n"
+        if tag == "respond-2-fmt":
+            return "s1", "FINDING NF1: FIXED — a.txt\n"
+        return "s1", "ok"
+
+    def fake_review_open_only(prompt, od, tag):
+        if tag == "review-1":
+            return "**F1 (major) — a.txt:1**: issue\nCOVERAGE: full\nNONBLOCKING: none\nVERDICT: CHANGES_REQUESTED\n"
+        if tag == "validate-1":
+            return "Замечание не закрыто.\nNONBLOCKING: none\nOPEN_FINDINGS: NF1\nVERDICT: FAIL\n"
+        return "NONBLOCKING: none\nOPEN_FINDINGS: none\nVERDICT: PASS\n"
+
+    monkeypatch.setattr(dl, "turn", fake_turn_open_only)
+    monkeypatch.setattr(dl, "claude", fake_review_open_only)
+    assert dl.run(ns(rounds=2, allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    assert "respond-2-fmt" in tags_open_only
+
+
+
 
 
