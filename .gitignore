@@ -7,3 +7,4 @@ opencode.json
 .agents/skills/openspec-*/
 .agents/workflows/opsx-*.md
 .claude/skills/openspec*
+.opencode/skills/openspec*
