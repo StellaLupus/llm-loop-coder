@@ -24,16 +24,67 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
 
 Источник пунктов — то, что назовёт пользователь: чекбоксы в `tasks.md` (OpenSpec и т.п.), TODO-файл,
 список в запросе. Источник с чекбоксами — правда о том, что сделано: пункт выполнен, когда его чекбокс
-отмечен в коммите пункта (кроме внешних read-only `*-plans/tasks.md`, см. §2). Остальное (`epic.md`, `git log`, `ledger.jsonl` журнала) — вспомогательное.
+отмечен в коммите пункта (кроме внешних OpenSpec Stores и read-only `*-plans/tasks.md`, см. §2). Остальное (`epic.md`, `git log`, `ledger.jsonl` журнала) — вспомогательное.
 Если чекбоксов нет (список в запросе, TODO без них), правда — коммиты пунктов, а проверки отметки ниже
 пропускай.
 
-**OpenSpec.** Если пункты — задачи OpenSpec change, состояние бери из
-`openspec instructions apply --change <имя> --json`: `progress`, у каждой задачи `description`, `done`,
-`sourcePath`, `line`, а в `contextFiles` — proposal, design, specs, tasks. Сам `/opsx-apply`
-(skill `openspec-apply-change`) не вызывай и исполнителю не поручай: он идёт по всем невыполненным
-задачам подряд и останавливается ждать ответа человека, тогда как в конвейере запуск идёт пакетом
-или одиночным пунктом без диалога.
+**OpenSpec (`2.5.0+`).** Сам `/openspec-apply-change` не вызывай и исполнителю не поручай: он идёт по всем
+невыполненным задачам подряд и останавливается ждать ответа человека, тогда как в конвейере запуск идёт
+пакетом или одиночным пунктом без диалога. Для работы с OpenSpec change соблюдай протокол:
+1. **Project Check (`openspec list --json`):** читай JSON **даже при ненулевом коде возврата** и проверяй
+   массив `status[]` (`severity`, `recovery`, `code`, `message`, `fix`) и код возврата **даже при ненулевом `root`**
+   (например `PresetError` завершается с кодом `1`, ненулевым `root` и ошибкой в `status[]`). Поля `recovery`,
+   `code`, `message`, `fix` лежат внутри элементов `status[]` (не на верхнем уровне): при `recovery: "agent"`
+   примени `fix` (если есть права), сообщи пользователю и повтори; при `recovery: "user"` остановись и покажи
+   `message`/`fix`. При `root: null` различай все 3 формы сбоя:
+   - сломанная декларация store (`Declared in` / `Invalid store declaration in`) → остановись и покажи ошибку;
+   - сломанный глобальный `defaultStore` (`Global defaultStore`) → остановись и покажи `message`/`fix`;
+   - неинициализированный репозиторий (`no_openspec_root` / `no_root_with_registered_stores`) → остановись и
+     спроси пользователя; **никогда** не запускай `openspec init` автоматически.
+2. **Store Selection:** если `root.source` равен `"declared"` или `"global_default"`, `root.store_id` уже
+   разрешён без вызова `openspec store list` (dedicated checkouts `openspec/.local/<id>` могут вообще не
+   появляться в `openspec store list --json`). Если нужен выбор среди зарегистрированных stores, перечисли их
+   через `openspec store list --json` и закрепи **sticky `--store <id>`** в `.llm-loop/epic.md` строго для
+   root-scoped команд (`new change`, `status`, `instructions`, `list`, `show`, `validate`, `archive`, `doctor`,
+   `context`, `schemas`, `view`, `lifecycle actions`) — **никогда** не передавай `--store` в `openspec store list`
+   (отклоняет `--store` с кодом `1`).
+3. **Status & Action Context (`openspec status --change "<name>" [--store <id>] --json`):** прочитай
+   `root` (`store_id`, `source`, `binding`), `planningHome`, `changeRoot`, `actionContext` (`allowedEditRoots`,
+   `constraints`) и `artifacts[]` (включая элементы со `status == "skipped"` при `skip_specs: true`). Для
+   standalone `--store <id>` (не declared store) `actionContext.allowedEditRoots` содержит только `[<storeRoot>]`
+   (без `<repo>`): не трактуй это как запрет правок кода в `<repo>`, а подтверди целевой `<repo>` с пользователем в §1.
+4. **Apply Instructions (`openspec instructions apply --change "<name>" [--store <id>] --json`):**
+   - `state` — обработай `"blocked"` (нехватка `missingArtifacts`, `missingPrerequisites` или
+     `unavailableTrackingFiles` / пустой tracking-файл → покажи эти поля и `instruction`, **пропусти
+     lifecycle-действия**, остановись и сообщи пользователю), стартовый `"all_done"` (пропусти `lifecycle.before`,
+     прочитай `contextFiles`, затем выполни `lifecycle.completed` по `lifecycle.handling`; при `lifecycleError`
+     сообщи и остановись) и `"ready"`. Учитывай `taskTrackingConfigured` (при `false` `state` остаётся `"ready"`
+     и никогда не переходит в `"all_done"`) и `preset`.
+   - `lifecycleError` (`message`, `issues`, `fix`) — если непустой до правок, выведи `message`/`issues`/`fix`
+     и остановись до запуска пакетов.
+   - `warnings` — если массив непустой, учти и донеси риски до пользователя.
+   - `contextFiles` (`Record<artifactId, string[]>`) — раскрывай массивы путей и бери в «Прочитай сначала»
+     только релевантное пакету.
+   - `trackingFiles: string[]` — канонический список **абсолютных** путей файлов трекинга задач (может содержать
+     несколько файлов или не-`tasks.md`). Для локальных планов внутри `<repo>` переводи абсолютные пути в
+     repo-относительные `<relpath>` для `<relpath>:<line>`, `--scope` и `git show <tree>:<relpath>`.
+   - `references[]` (`store_id`, `root`, `specs`, `fetch`, `status`) — пробрасывай `entry.root` через
+     `--read-path`/`extra_read_paths` и доноси предупреждения `status` до пользователя.
+   - `context` — обязательный проектный контекст из `openspec/config.yaml`: передавай краткую выжимку в задание
+     исполнителя (см. `docs/task-template.md`), не копируй дословно в код/артефакты; при конфликте со встроенными
+     инструкциями, решениями пользователя или CLI-контролируемыми значениями сообщай о конфликте (контролирующие
+     значения побеждают).
+   - `operationGuidance` — опциональные advisory-правила из `operations.apply.guidance`: прочитай и рассмотри все
+     пункты, объясняй пропуски/конфликты, не копируй дословно в код/артефакты, не считай доказательством выполнения
+     и не обходи ими `blocked`. Advisory-пункты, требующие полного прогона проверок проекта (`./scripts/check.sh`),
+     относятся к прямому `/openspec-apply-change`/оркестратору и **не** переносятся в задания исполнителя
+     `llm-loop run` (конвейер сам запускает `check_cmd`).
+   - `lifecycle` (`before`, `completed`, `handling`) — бери **строго из первого чтения `instructions apply`**
+     (не вызывай отдельно `openspec lifecycle actions` и **игнорируй оба `lifecycle` и `lifecycleError`** на всех
+     повторных вызовах `instructions apply`, включая §2 шаг 3 и §5): при `handling == "suggest"` предложи
+     пользователю и жди ответа до дальнейших действий/правок; при `handling == "auto"` выполни без запроса в
+     пределах прав инструментов. `lifecycle.before` выполни one-shot один раз до первого пакета и отметь в
+     `.llm-loop/epic.md` (не повторяй на каждом пакете).
 
 **Пакетное выполнение по умолчанию.** Связанные пункты OpenSpec (и аналогичного плана) по умолчанию
 группируй в пакеты по **2–4 последовательных пункта** в один запуск `llm-loop run`:
@@ -47,8 +98,9 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
 
 Выясни у пользователя одним вопросом (в Claude Code — `AskUserQuestion`, в Antigravity — `ask_question`,
 в OpenCode — аналогичный инструмент или обычный вопрос в чате), если это не сказано в запросе:
-- **Объём и нарезка на пакеты**: какие пункты (раздел, диапазон, «до конца плана»), предложенная тобой
-  нарезка на пакеты по 2–4 связанных пункта и одиночные запуски (например, `Пакет 1: 1.1–1.3`, `1.4` отдельно
+- **Объём и нарезка на пакеты**: какие пункты (раздел, диапазон, «до конца плана»), целевой `<repo>` (обязательно
+  подтвердить при standalone `--store <id>`, где `actionContext.allowedEditRoots` содержит только `[<storeRoot>]`),
+  предложенная тобой нарезка на пакеты по 2–4 связанных пункта и одиночные запуски (например, `Пакет 1: 1.1–1.3`, `1.4` отдельно
   с `--unlock`), а при наличии независимых пакетов — **параллельные волны по умолчанию по 2 слота**
   `llm-loop run --worktree <name>` (ASCII-имена по `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, например `pkt-2` и `pkt-3`),
   а также лимит на прогон (запусков / денег или кредитов — у Claude $, при `epic_endpoint = "token-plan"`
@@ -77,13 +129,13 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
   его каталог печатает `llm-loop -C <repo> home` (`llm-loop epic` уже даёт сессии доступ к нему).
 - Разрешены запуск `llm-loop`, `git commit`, `git push origin <префикс-ветки>/*` и, если нужен PR/MR,
   `gh pr create`/`gh pr edit`/`gh pr list` (GitHub) либо Forgejo MCP / `glab` (Forgejo/GitLab). В Claude Code — `Bash(...)` в `.claude/settings.local.json` или
-  `~/.claude/settings.json`; в OpenCode — правила `permission.bash`/`external_directory` в его конфиге;
-  в Antigravity — `command(llm-loop)`, `command(git commit)`, `command(git push)` и `command(gh pr)` (терминальная песочница
-  `agy` монтирует домашние каталоги read-only и режет сеть; `BypassSandbox: true` для этих команд с самого первого вызова). Сам
+  `~/.claude/settings.json` (для OpenSpec — `Bash(openspec:*)`); в OpenCode — правила `permission.bash` (включая `openspec`) / `external_directory` в его конфиге;
+  в Antigravity — `command(llm-loop)`, `command(openspec)`, `command(git commit)`, `command(git push)` и `command(gh pr)` (терминальная песочница
+  `agy` монтирует домашние каталоги read-only и режет сеть; `BypassSandbox: true` для этих команд с самого первого вызова, включая `openspec` для OpenSpec Stores и глобального конфига OpenSpec вне workspace). Сам
   добавлять разрешения не пытайся: классификатор блокирует правку своих настроек, попроси пользователя.
-  Для OpenSpec нужен ещё запуск `openspec instructions`.
 - Заведи `.llm-loop/epic.md` — свою записку (если он уже есть, это продолжение эпика: прочитай и сверь
   с источником, стартовый коммит не перезаписывай): согласованный объём, нарезку на пакеты и порядок запусков,
+  sticky `--store <id>` (если используется OpenSpec Store), отметки one-shot `lifecycle.before` / `lifecycle.completed`,
   лимиты, что требует человека, согласованные `--unlock`, время старта (`date +%Y-%m-%dT%H:%M:%S`) и стартовый коммит
   (`git rev-parse HEAD`) — от него считается финальный гейт. По ходу отмечай пакеты и пункты под заголовком
   пакета с общим `<sha>` (например, `### Пакет 1 (1.1–1.3) — готово, <sha>` и построчно пункты пакета;
@@ -115,21 +167,34 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
    **отдельный файл задания** на каждый слот (`task-pkt-1.md`, `task-pkt-2.md`),
    не переиспользуя один путь между параллельными слотами. Исполнитель стартует
    без контекста. Образец — `docs/task-template.md` в репозитории llm-loop-coder или прошлый
-   `<журнал>/<запуск>/task.md`. Для OpenSpec из `contextFiles` бери в «Прочитай сначала» только то, что
-   относится к пакету (design, нужные spec.md), а не всё подряд. Отметку в источнике поручай исполнителю
-   выборочно по каждому пункту пакета (для OpenSpec — перечисли `sourcePath:line` всех пунктов пакета):
+   `<журнал>/<запуск>/task.md`. Для OpenSpec из `contextFiles` (`Record<artifactId, string[]>`) раскрывай массивы
+   и бери в «Прочитай сначала» только то, что относится к пакету (design, нужные spec.md), а не всё подряд;
+   при непустом `context` включай краткую выжимку проектного контекста (не копируя дословно в код/артефакты и
+   не перенося advisory-пункты `operationGuidance` про `./scripts/check.sh`). Отметку в источнике поручай
+   исполнителю выборочно по каждому пункту пакета (для локального OpenSpec внутри `<repo>` переведи абсолютные
+   пути из `trackingFiles` в `<relpath>` и перечисли `<relpath>:<line>` всех пунктов пакета):
    - «Отметь `- [x]` только у тех пунктов пакета (файл, строка), указанное в которых поведение реализовано
      полностью. Чекбоксы других пунктов не трогай.»
    - Для параллельной волны с общим `tasks.md` обязательно добавь: «В общем `tasks.md` делай **только**
      монотонное переключение своих строк `- [ ] ` → `- [x] ` — не добавляй и не удаляй строки, не дописывай
      заметки и не меняй текст (иначе сведение чекбоксов при коммите вернёт `OPEN`).»
-   - **Протокол внешних read-only `*-plans/tasks.md` (например `../<project>-plans/.../tasks.md`):**
-     если план и `tasks.md` лежат в соседнем репозитории планов вне целевого `<repo>`, передавай путь к ним
-     строго через `--read-path <каталог-или-файл>` (или `extra_read_paths` в `.llm-loop.toml`), **не** добавляй
-     внешний `sourcePath` в `--scope`, прямо укажи исполнителю **не** отмечать чекбоксы во внешнем `tasks.md`
+   - **Протокол внешних планов (`*-plans/tasks.md`, OpenSpec Stores и `references[]`):**
+     единый протокол применяется к соседним `*-plans/tasks.md`, **OpenSpec Stores** (определяются по наличию
+     `root.store_id` в `status`/`instructions apply --json` — включая dedicated checkout `openspec/.local/<id>`,
+     который является отдельным git-репозиторием и игнорируется `<repo>` — либо по `changeRoot` вне `<repo>`;
+     в `2.5.0` `planningHome.kind` всегда `"repo"`) и внешним `references[]` (через `entry.root`). Передавай
+     внешний путь строго через `--read-path <каталог-или-файл>` (или `extra_read_paths` в `.llm-loop.toml`),
+     **не** включай внешние `trackingFiles` в `--scope`, прямо запрети исполнителю править внешние чекбоксы
      (у исполнителя туда только чтение; попытка `write_file` получит отказ) и пропускай проверку
-     `git show <tree>:<sourcePath>` на шаге 3 — чекбоксы во внешнем репо планов ведёт оркестратор или
-     пользователь отдельно.
+     `git show <tree>:<relpath>` на шаге 3.
+     Разведение чекбоксов внешнего Store/плана:
+     - если корень внешнего store входит в `actionContext.allowedEditRoots` и доступен оркестратору на запись —
+       оркестратор сам отмечает выполненные чекбоксы в `trackingFiles` стора после каждого `PASS`-коммита
+       (исполнитель остаётся строго read-only), благодаря чему в §5 подтверждается `state == "all_done"` и
+       запускается `lifecycle.completed`;
+     - если внешний план/store read-only или управляется пользователем (вне `allowedEditRoots` или недоступен на
+       запись) — оркестратор его не правит, а в §5 сообщает пользователю об оставшихся незакрытых внешних
+       чекбоксах и **не** запускает `lifecycle.completed` до фактического `state == "all_done"`.
    - «Если какой-то пункт пакета требует больше, чем в нём и спеке, или хочется сузить, отложить часть, сделать
      исключение — не решай молча: оставь его чекбокс пустым и напиши в отчёте „нужно решение по пункту N: …“.»
    Если задание переносит находки прошлых запусков (leftover, финальный гейт), сначала сверь каждую с
@@ -151,8 +216,9 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
    **Обязательные кавычки для glob в `--scope` / `--unlock`:** всегда оборачивай маски в одинарные кавычки
    (`--scope 'dir/**'`), иначе shell развернёт маску до передачи в CLI.
    `--scope` ставь, когда область пакета ясна, и всегда включай в него файл с чекбоксами источника
-   (для OpenSpec внутри `<repo>` — `sourcePath` пунктов, обычно `openspec/changes/<имя>/tasks.md`; для внешних
-   read-only `*-plans/tasks.md` — **не** включай в `--scope`, передавай через `--read-path`): иначе отметка
+   (для локального OpenSpec внутри `<repo>` — `<relpath>` из `trackingFiles`, обычно `openspec/changes/<имя>/tasks.md`;
+   для внешних OpenSpec Stores и `*-plans/tasks.md` — **не** включай `trackingFiles` в `--scope`, передавай
+   каталог через `--read-path`/`extra_read_paths`): иначе отметка
    исполнителя даст OPEN «вне --scope». `--unlock` — только если одиночный пункт заведомо требует правки
    запрещённого (зависимости, миграция) и это согласовано на старте; не смешивай `--unlock`-пункт с обычным пакетом
    и не ставь пакет с `--unlock` в параллельную волну.
@@ -166,9 +232,10 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
    ещё не были исключением), и каждый стоил ожидания человека. Исполнитель видит эти списки в промпте
    и на запрещённом пишет «нужно решение».
    Не поллить: дождись уведомления о завершении.
-   **Правила вызова `llm-loop` в Antigravity (автоодобрение и фон):**
+   **Правила вызова `llm-loop` и `openspec` в Antigravity (автоодобрение и фон):**
    - запускай **все** вызовы `llm-loop` (с шага 1: `config`, `run`, `run --worktree`, `show`, `worktree`, `commit`,
-     `leftovers`, `stats`, `spent`) с `BypassSandbox: true` (иначе домашние каталоги read-only `EROFS` и нет сети);
+     `leftovers`, `stats`, `spent`) и `openspec` (для OpenSpec Stores и чтения глобального конфига вне workspace)
+     с `BypassSandbox: true` (иначе домашние каталоги read-only `EROFS` и нет сети);
    - для фоновых запусков передавай `WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 2700` (для `run` пакетов)
      и `1800` (для `--review-only` гейтов);
    - **строго запрещены** редиректы (`>`, `2>&1`, `2>/dev/null`), командные подстановки (`$(...)`) и сцепки
@@ -190,7 +257,7 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
    (`ACTIVE` в `llm-loop -C <repo> worktree list`):
    - **Разрешено сразу (не дожидаясь `pkt-2`):** смотреть итог через `llm-loop -C <repo> show pkt-1 [--json]`,
      читать `result.json` и артефакты `pkt-1`, проверять его чекбоксы (для локального `tasks.md`)
-     через `git show <tree>:<sourcePath>`, коммитить `PASS` слота из чистого `MAIN_ROOT` командой
+     через `git show <tree>:<relpath>`, коммитить `PASS` слота из чистого `MAIN_ROOT` командой
      `llm-loop -C <repo> commit pkt-1 -m "..."`, запускать `llm-loop -C <repo> run --continue pkt-1 [--note "..."]` при `OPEN`/`INFRA`,
      запускать доделку `llm-loop -C <repo> run --worktree pkt-1 -f <fix.md> --allow-dirty --base HEAD ...` или удалять слот
      `llm-loop -C <repo> worktree rm pkt-1`, смотреть `llm-loop -C <repo> worktree list`, `leftovers`, `spent`, `stats`, обновлять `.llm-loop/epic.md`.
@@ -203,11 +270,13 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
    - **PASS** → проверь `git diff --stat` (для worktree — `git diff --stat <base_tree> <tree>`) против `files`,
      при необходимости пробеги `review-*.md`.
      **Единственная каноническая сверка чекбоксов до коммита** (для локального `tasks.md` внутри `<repo>`;
-     для внешних read-only `*-plans/tasks.md` этот шаг пропускается): проверь отметку в источнике по **всем** пунктам
-     пакета через снимок `tree` из `result.json` — `git show <tree>:<sourcePath>` (для worktree рабочее дерево
-     `MAIN_ROOT` и `openspec instructions apply` в `MAIN_ROOT` до `commit` правок слота не видят; для обычного
-     запуска в `MAIN_ROOT` `git show <tree>:<sourcePath>` работает точно так же единообразно, либо вместе с
-     `openspec instructions apply --json`).
+     для внешних OpenSpec Stores и `*-plans/tasks.md` этот шаг пропускается): проверь отметку в источнике по **всем** пунктам
+     пакета через снимок `tree` из `result.json` — `git show <tree>:<relpath>` (где `<relpath>` переведён из
+     абсолютного пути в `trackingFiles`; для worktree рабочее дерево `MAIN_ROOT` и `openspec instructions apply`
+     в `MAIN_ROOT` до `commit` правок слота не видят; для обычного запуска в `MAIN_ROOT` `git show <tree>:<relpath>`
+     работает точно так же единообразно, либо вместе с повторным
+     `openspec instructions apply --change "<name>" [--store <id>] --json` с обязательным игнорированием обоих
+     `lifecycle` и `lifecycleError`).
      При частичной отметке `llm-loop commit` **запрещён**:
      - если по неотмеченному пункту в отчёте исполнителя есть «нужно решение» → §3 (как CLARIFY);
      - если отметки нет без причины → это и есть единственный дополнительный запуск на доделку оставшихся
@@ -228,6 +297,9 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
        (`llm-loop -C <repo> run --worktree pkt-k -f <fix.md> --allow-dirty --base HEAD` с сохранёнными `--scope`/`--unlock`),
        после чего закоммить **новый** запуск `llm-loop -C <repo> commit pkt-k -m "..."`.
      Отметь пакет и его пункты построчно в `epic.md` под заголовком пакета с общим `<sha>`.
+     Если change хранится во внешнем OpenSpec Store, чей корень входит в `actionContext.allowedEditRoots` и
+     доступен оркестратору на запись, после `PASS`-коммита сам отметь выполненные чекбоксы пакета в
+     `trackingFiles` стора (исполнитель туда не пишет).
      До следующего пункта реши судьбу каждой находки из `leftover_findings`. Их текст и ответ исполнителя
      даёт `llm-loop -C <repo> leftovers <RUN|name>` — ревью ради этого не перечитывай. Касается следующего
      пункта → в его задание; нужна отдельная правка → новый пункт с согласия пользователя; не стоит
@@ -389,7 +461,19 @@ SAFETY; ревью просмотрело diff не целиком; второй
    `.llm-loop/`, номеров находок ревью (F1…) и журнала запусков: это процесс, его — пользователю в
    ответе. Тело PR/MR не должно содержать рекламной подписи клиента (`Generated with ...`) — ни Claude, ни
    OpenCode, ни Antigravity. Мерж не делай никогда.
-3. Итог пользователю: что сделано, ссылки на PR/MR, что пропущено, сводка оставшихся находок
+3. **Финал OpenSpec (если источник — OpenSpec change):**
+   - Подтверди закрытие всех задач повторным вызовом `openspec instructions apply --change "<name>" [--store <id>] --json`
+     (**игнорируя оба `lifecycle` и `lifecycleError`** в повторном ответе).
+   - Если подтверждено `state == "all_done"` (или для схемы с `taskTrackingConfigured == false` реализация
+     завершена без паузы), выполни one-shot `lifecycle.completed` из первичного чтения по `lifecycle.handling`
+     (`suggest` — предложи и жди ответа; `auto` — выполни без запроса в пределах прав) и отметь выполнение в
+     `.llm-loop/epic.md`.
+   - Если внешний план или store является read-only / управляется пользователем (вне `allowedEditRoots` или
+     недоступен на запись), сообщи пользователю об оставшихся незакрытых внешних чекбоксах и **не** запускай
+     `lifecycle.completed` до фактического `state == "all_done"`.
+   - Порекомендуй архивировать завершённый change через skill `/openspec-archive-change` (детерминированный merge
+     спеков в CLI `openspec archive` в OpenSpec `2.5+` переведён в maintenance mode).
+4. Итог пользователю: что сделано, ссылки на PR/MR, что пропущено, сводка оставшихся находок
    (`llm-loop -C <repo> leftovers --summary --no-gates --since <старт из epic.md>`), сколько стоило и на что
    ушло время (`llm-loop -C <repo> stats --since <старт из epic.md>`: статусы, токены, время шагов, worktree,
    причины остановок). Если планируется пост-эпик аудит прогонов, порекомендуй (или выполни) `/compact` либо
