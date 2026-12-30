@@ -12345,6 +12345,282 @@ def test_extra_read_paths_continue_invalid_read_paths_type(dl, repo, monkeypatch
         assert exc.value.code == dl.EXIT_USAGE, f"must reject read_paths={bad_val!r}"
 
 
+def test_epic_extra_dirs_unit_edge_cases(dl, repo, tmp_path_factory, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "builtin_protected", dl.real_builtin_protected)
+    ext_base = tmp_path_factory.mktemp("epic-extra-dirs")
+
+    # Fast-path на пустом входе: 0 вызовов git
+    orig_git = dl.git
+    monkeypatch.setattr(dl, "git", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("git must not be called")))
+    assert dl._epic_extra_dirs(()) == ()
+    monkeypatch.setattr(dl, "git", orig_git)
+
+    # Существующие каталоги, файлы -> .parent, дедупликация
+    store = ext_base / "external-store"
+    store.mkdir()
+    (store / "a.md").write_text("a\n")
+    contracts = ext_base / "contracts"
+    contracts.mkdir()
+    api_yaml = contracts / "openapi.yaml"
+    api_yaml.write_text("openapi: 3.1.0\n")
+    schema_json = contracts / "schema.json"
+    schema_json.write_text("{}\n")
+    assert dl._epic_extra_dirs((store, store / "a.md", api_yaml, schema_json)) == (store, contracts)
+    assert capsys.readouterr().err == ""
+
+    # Безопасный симлинк на файл: ../links/spec.md -> ../other-store/spec.md открывает оба каталога
+    links = ext_base / "links"
+    links.mkdir()
+    other_store = ext_base / "other-store"
+    other_store.mkdir()
+    other_spec = other_store / "spec.md"
+    other_spec.write_text("spec\n")
+    safe_link = links / "spec.md"
+    safe_link.symlink_to(other_spec)
+    assert dl._epic_extra_dirs((safe_link,)) == (links, other_store)
+    assert capsys.readouterr().err == ""
+
+    # Fail-closed симлинк на файл в ~: ../links/plan.md -> ~/plan.md пропускает ВСЮ запись (и links тоже)
+    home_plan = Path.home() / "plan.md"
+    home_plan.write_text("home plan\n")
+    evil_home_link = links / "plan.md"
+    evil_home_link.symlink_to(home_plan)
+    assert dl._epic_extra_dirs((evil_home_link,)) == ()
+    assert capsys.readouterr().err != ""
+
+    # Симлинк-каталог на ~: ../link-to-home/plan.md -> предупреждение и fail-closed пропуск
+    link_to_home = ext_base / "link-to-home"
+    link_to_home.symlink_to(Path.home())
+    assert dl._epic_extra_dirs((link_to_home / "plan.md",)) == ()
+    assert capsys.readouterr().err != ""
+
+    # Симлинк внутри симлинка на защищённый каталог: ../good-link/spec.md -> safe/spec.md при ../good-link -> ~/.ssh
+    ssh_dir = Path.home() / ".ssh"
+    ssh_dir.mkdir(exist_ok=True)
+    safe_tmp = tmp_path_factory.mktemp("safe-target")
+    safe_spec = safe_tmp / "spec.md"
+    safe_spec.write_text("safe\n")
+    (ssh_dir / "spec.md").symlink_to(safe_spec)
+    good_link = ext_base / "good-link"
+    good_link.symlink_to(ssh_dir)
+    assert dl._epic_extra_dirs((good_link / "spec.md",)) == ()
+    assert capsys.readouterr().err != ""
+
+    # Симлинк на ROOT: ../link-to-root/plan.md -> тихий пропуск без предупреждения
+    (repo / "plan.md").write_text("in root\n")
+    link_to_root = ext_base / "link-to-root"
+    link_to_root.symlink_to(repo)
+    assert dl._epic_extra_dirs((link_to_root / "plan.md",)) == ()
+    assert capsys.readouterr().err == ""
+
+    # Файл внутри ROOT (README.md): тихий пропуск без предупреждения
+    readme = repo / "README.md"
+    readme.write_text("# readme\n")
+    assert dl._epic_extra_dirs((readme,)) == ()
+    assert capsys.readouterr().err == ""
+
+    # ../plan.md в MAIN_ROOT.parent: предупреждение и fail-closed пропуск (MAIN_ROOT/.git внутри parent)
+    parent_plan = repo.parent / "plan.md"
+    parent_plan.write_text("parent plan\n")
+    assert dl._epic_extra_dirs((parent_plan,)) == ()
+    assert capsys.readouterr().err != ""
+
+    # Соседний защищённый файл в .parent: предупреждение и fail-closed пропуск
+    neigh_dir = ext_base / "neigh"
+    neigh_dir.mkdir()
+    neigh_plan = neigh_dir / "plan.md"
+    neigh_plan.write_text("ok\n")
+    neigh_secret = neigh_dir / "secret.txt"
+    neigh_secret.write_text("secret\n")
+    monkeypatch.setattr(dl, "PROTECTED", [*dl.PROTECTED, str(neigh_secret)])
+    assert dl._epic_extra_dirs((neigh_plan,)) == ()
+    assert capsys.readouterr().err != ""
+
+    # Симлинк на каталог: ../link-store -> ../real-store (оба) и ROOT/link-store -> ../real-store (только real-store)
+    real_store = ext_base / "real-store"
+    real_store.mkdir()
+    ext_link_store = ext_base / "link-store"
+    ext_link_store.symlink_to(real_store)
+    assert dl._epic_extra_dirs((ext_link_store,)) == (ext_link_store, real_store.resolve())
+    assert capsys.readouterr().err == ""
+    root_link_store = repo / "link-store"
+    root_link_store.symlink_to(real_store)
+    assert dl._epic_extra_dirs((root_link_store,)) == (real_store.resolve(),)
+    assert capsys.readouterr().err == ""
+
+    # Прямые вызовы _epic_extra_dirs() для исчезнувшего пути и битого симлинка: тихо пропускаются, не расширяются до .parent
+    vanished = ext_base / "vanished-file.md"
+    broken_link = ext_base / "broken-link.md"
+    broken_link.symlink_to(ext_base / "nonexistent-target.md")
+    assert dl._epic_extra_dirs((vanished, broken_link)) == ()
+    assert capsys.readouterr().err == ""
+
+    # Прямые вызовы _epic_extra_dirs() для RUNS (тихий пропуск) vs RUNS/sub (предупреждение в stderr)
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    runs_sub = dl.RUNS / "sub"
+    runs_sub.mkdir(exist_ok=True)
+    assert dl._epic_extra_dirs((dl.RUNS,)) == ()
+    assert capsys.readouterr().err == ""
+    assert dl._epic_extra_dirs((runs_sub,)) == ()
+    assert capsys.readouterr().err != ""
+
+
+def test_epic_extra_read_paths_claude_opencode_agy_and_env(repo, tmp_path, tmp_path_factory):
+    ext_base = tmp_path_factory.mktemp("epic-transports")
+    store = ext_base / "external-store"
+    store.mkdir()
+    contracts = ext_base / "contracts"
+    contracts.mkdir()
+    api_yaml = contracts / "openapi.yaml"
+    api_yaml.write_text("openapi: 3.1.0\n")
+    links = ext_base / "links"
+    links.mkdir()
+    other_store = ext_base / "other-store"
+    other_store.mkdir()
+    other_spec = other_store / "spec.md"
+    other_spec.write_text("spec\n")
+    safe_link = links / "spec.md"
+    safe_link.symlink_to(other_spec)
+    home_plan = Path.home() / "epic-home-plan.md"
+    home_plan.write_text("home\n")
+    bad_links = ext_base / "bad-links"
+    bad_links.mkdir()
+    evil_link = bad_links / "plan.md"
+    evil_link.symlink_to(home_plan)
+    (repo / "README.md").write_text("# readme\n")
+
+    paths = [
+        str(store),
+        str(api_yaml),
+        str(safe_link),
+        str(evil_link),
+        "README.md",
+        "../missing-epic-dir",
+    ]
+    paths_toml = json.dumps(paths)
+
+    # 1. claude: --add-dir=<dir> сразу после --add-dir=<RUNS>, предупреждения в stderr, ~ и bad-links не добавлены
+    r_cl = epic_client_launch(repo, tmp_path, "claude", "задача",
+                              config=f'extra_read_paths = {paths_toml}\n')
+    assert r_cl["rc"] == 0, r_cl["stderr"]
+    add_dirs = [a.split("=", 1)[1] for a in r_cl["args"] if a.startswith("--add-dir=")]
+    assert "/llm-loop/" in add_dirs[0]
+    assert add_dirs[1:] == [str(store), str(contracts), str(links), str(other_store)]
+    assert str(Path.home()) not in add_dirs and str(bad_links) not in add_dirs
+    assert "missing-epic-dir" in r_cl["stderr"]
+    assert "README.md" not in r_cl["stderr"]
+    assert str(evil_link) in r_cl["stderr"]
+
+    # 2. opencode: обе записи str(d) и f"{d}/**" в external_directory; при пустом extra_read_paths — строго RUNS/**
+    r_oc = epic_client_launch(repo, tmp_path, "opencode", "задача",
+                              config=f'epic_transport = "opencode"\nextra_read_paths = {paths_toml}\n')
+    assert r_oc["rc"] == 0, r_oc["stderr"]
+    ext_dir = json.loads(r_oc["config"])["permission"]["external_directory"]
+    for d in (store, contracts, links, other_store):
+        assert ext_dir[str(d)] == "allow"
+        assert ext_dir[f"{d}/**"] == "allow"
+    assert str(Path.home()) not in ext_dir and str(bad_links) not in ext_dir
+    assert "missing-epic-dir" in r_oc["stderr"]
+    assert str(evil_link) in r_oc["stderr"]
+
+    r_oc_empty = epic_client_launch(repo, tmp_path, "opencode", "задача",
+                                    config='epic_transport = "opencode"\n')
+    assert r_oc_empty["rc"] == 0, r_oc_empty["stderr"]
+    ext_dir_empty = json.loads(r_oc_empty["config"])["permission"]["external_directory"]
+    assert len(ext_dir_empty) == 1
+    (only_key, only_val), = ext_dir_empty.items()
+    assert only_key.endswith("/**") and "/llm-loop/" in only_key and only_val == "allow"
+
+    # 3. agy: allowNonWorkspaceAccess: true без --add-dir, единые предупреждения в stderr
+    r_agy = epic_client_launch(repo, tmp_path, "agy", "задача",
+                               config=f'epic_transport = "agy"\nextra_read_paths = {paths_toml}\n')
+    assert r_agy["rc"] == 0, r_agy["stderr"]
+    assert r_agy["args"][0] == "--settings" and json.loads(r_agy["args"][1])["allowNonWorkspaceAccess"] is True
+    assert not any(a.startswith("--add-dir") for a in r_agy["args"])
+    assert "missing-epic-dir" in r_agy["stderr"]
+    assert str(evil_link) in r_agy["stderr"]
+
+    # 4. LLM_LOOP_EXTRA_READ_PATHS через env
+    r_env = epic_client_launch(repo, tmp_path, "claude", "задача", config="",
+                               env={"LLM_LOOP_EXTRA_READ_PATHS": json.dumps([str(store)])})
+    assert r_env["rc"] == 0, r_env["stderr"]
+    env_add_dirs = [a.split("=", 1)[1] for a in r_env["args"] if a.startswith("--add-dir=")]
+    assert str(store) in env_add_dirs
+
+    # 5. epic_endpoint = "token-plan" + позиционный task
+    r_tp = epic_client_launch(
+        repo, tmp_path, "claude", "пункты", "1.1–1.2",
+        config=f'epic_endpoint = "token-plan"\nextra_read_paths = {json.dumps([str(store)])}\n',
+        env={"TOKEN_PLAN_API_KEY": "tp-key"},
+    )
+    assert r_tp["rc"] == 0, r_tp["stderr"]
+    assert r_tp["args"][:2] == ["--model", "opus"]
+    assert f"--add-dir={store}" in r_tp["args"]
+    assert r_tp["args"][-1] == "/llm-loop-epic пункты 1.1–1.2"
+
+
+def test_epic_extra_read_paths_linked_worktree(repo, tmp_path, tmp_path_factory):
+    wt_base = tmp_path_factory.mktemp("epic-wt")
+    wt = wt_base / "wt-epic"
+    sh(repo, "git", "worktree", "add", "-b", "br-epic-wt", str(wt))
+
+    (repo / "README.md").write_text("# main root readme\n")
+    local_store = repo / "openspec" / ".local" / "my-store"
+    local_store.mkdir(parents=True)
+    (local_store / "tasks.md").write_text("- [ ] 1.1\n")
+
+    r = epic_client_launch(
+        wt, tmp_path, "claude", "задача",
+        env={"LLM_LOOP_EXTRA_READ_PATHS": json.dumps(["README.md", "openspec/.local/my-store"])},
+    )
+    assert r["rc"] == 0, r["stderr"]
+    add_dirs = [a.split("=", 1)[1] for a in r["args"] if a.startswith("--add-dir=")]
+    assert str(local_store) in add_dirs
+    assert str(repo) not in add_dirs
+    assert "README.md" in r["stderr"]
+
+
+def test_epic_extra_read_paths_openspec_local_not_protected(dl, repo):
+    assert "openspec/.local" not in dl.DEFAULTS["protected"]
+    local_store = repo / "openspec" / ".local" / "my-store"
+    local_store.mkdir(parents=True)
+    (repo / "openspec" / ".local" / "store-checkout.yaml").write_text("store: my-store\n")
+    (local_store / "tasks.md").write_text("- [ ] 1.1\n")
+
+    before = dl.protected_state()
+    head = sh(repo, "git", "rev-parse", "HEAD").strip()
+    (local_store / "tasks.md").write_text("- [x] 1.1\n")
+    (repo / "openspec" / ".local" / "store-checkout.yaml").write_text("store: updated\n")
+    dl.check_guards(head, before, None)
+
+    assert dl.resolve_extra_read_paths(cfg_paths=["openspec/.local/my-store"], cli_paths=[]) == (local_store,)
+
+
+@pytest.mark.parametrize("transport", ["claude", "opencode", "agy"])
+@pytest.mark.parametrize("bad_kind", ["git", "env", "protected", "root", "runs"])
+def test_epic_extra_read_paths_forbidden_exit_64_before_runs(dl, repo, tmp_path, transport, bad_kind):
+    runs_dir = dl.RUNS
+    assert not runs_dir.exists()
+    (repo / ".env").write_text("SECRET=1\n")
+    if bad_kind == "git":
+        bad_path = str(repo / ".git")
+    elif bad_kind == "env":
+        bad_path = str(repo / ".env")
+    elif bad_kind == "protected":
+        bad_path = str(repo / ".claude")
+    elif bad_kind == "root":
+        bad_path = str(repo)
+    else:
+        bad_path = str(runs_dir)
+
+    r = epic_client_launch(
+        repo, tmp_path, transport, "задача",
+        config=f'epic_transport = "{transport}"\nextra_read_paths = {json.dumps([bad_path])}\n',
+    )
+    assert r["rc"] == 64, r["stderr"]
+    assert not runs_dir.exists()
+
+
 @pytest.mark.parametrize("done_state", ["done", "DONE"])
 def test_exec_agy_read_file_denied_recovers_with_nonempty_response_and_delta_tokens(
     dl, repo, tmp_path, monkeypatch, done_state

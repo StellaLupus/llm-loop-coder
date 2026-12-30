@@ -1291,14 +1291,9 @@ def _extra_read_entries(extra_read_paths):
 _EXTRA_READ_FORBIDDEN_CHARS_RE = re.compile(r"[\x00\n\r,()*?\[\]{}\\]")
 
 
-def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
-    """Нормализует и проверяет внешние read-only пути из конфига (extra_read_paths) и CLI (--read-path).
-    Вызывается строго в run() (не в load_config()). Возвращает дедуплицированный кортеж Path (p_norm)."""
-    cfg_items = list(EXTRA_READ_PATHS if cfg_paths is None else cfg_paths)
-    cli_items = list(cli_paths or ())
-    if not cfg_items and not cli_items:
-        return ()
-
+def _extra_read_guard_ctx():
+    """Строит guard-контекст (one_sided_banned, protected_cands) для проверки кандидатов
+    extra_read_paths и _epic_extra_dirs."""
     home_norm = Path(os.path.abspath(Path.home()))
     try:
         home_res = Path.home().resolve()
@@ -1345,6 +1340,40 @@ def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
         if br not in seen_prot:
             seen_prot.add(br)
             protected_cands.append(br)
+    return tuple(one_sided_banned), tuple(protected_cands)
+
+
+def _extra_read_candidate_violation(cands, guard_ctx):
+    """Проверяет инварианты безопасности для набора путей-кандидатов (например (p_norm, p_res) или (d, d_res)).
+    Возвращает текст нарушения или None, если все кандидаты безопасны."""
+    one_sided_banned, protected_cands = guard_ctx
+    for cand in cands:
+        if _EXTRA_READ_FORBIDDEN_CHARS_RE.search(str(cand)):
+            return f"({cand}): содержит недопустимые метасимволы или управляющие символы"
+        if ".git" in cand.parts:
+            return f"({cand}): нельзя открывать каталог или файлы внутри .git"
+        if any(fnmatch.fnmatchcase(part, ".env*") and not part.endswith(TEMPLATE_SUFFIXES)
+               for part in cand.parts):
+            return f"({cand}): нельзя открывать секретные файлы .env*"
+        for banned in one_sided_banned:
+            if cand == banned or banned.is_relative_to(cand):
+                return f"({cand}): нельзя открывать корень или домашний каталог ({banned})"
+        for b in protected_cands:
+            if cand.is_relative_to(b) or b.is_relative_to(cand):
+                return f"({cand}): пересекается с защищённым путём {b}"
+    return None
+
+
+def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True, guard_ctx=None):
+    """Нормализует и проверяет внешние read-only пути из конфига (extra_read_paths) и CLI (--read-path).
+    Вызывается в run() и epic() (не в load_config()/config). Возвращает дедуплицированный кортеж Path (p_norm)."""
+    cfg_items = list(EXTRA_READ_PATHS if cfg_paths is None else cfg_paths)
+    cli_items = list(cli_paths or ())
+    if not cfg_items and not cli_items:
+        return ()
+
+    if guard_ctx is None:
+        guard_ctx = _extra_read_guard_ctx()
 
     resolved = []
     seen = set()
@@ -1367,25 +1396,9 @@ def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
             usage(f"extra_read_paths/--read-path {raw_s!r}: не удалось разрешить путь ({e})")
 
         cands = [p_norm] + ([p_res] if p_res != p_norm else [])
-        for cand in cands:
-            if _EXTRA_READ_FORBIDDEN_CHARS_RE.search(str(cand)):
-                usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
-                      "содержит недопустимые метасимволы или управляющие символы")
-            if ".git" in cand.parts:
-                usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
-                      "нельзя открывать каталог или файлы внутри .git")
-            if any(fnmatch.fnmatchcase(part, ".env*") and not part.endswith(TEMPLATE_SUFFIXES)
-                   for part in cand.parts):
-                usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
-                      "нельзя открывать секретные файлы .env*")
-            for banned in one_sided_banned:
-                if cand == banned or banned.is_relative_to(cand):
-                    usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
-                          f"нельзя открывать корень или домашний каталог ({banned})")
-            for b in protected_cands:
-                if cand.is_relative_to(b) or b.is_relative_to(cand):
-                    usage(f"запрещённый read-only путь {raw_s!r} ({cand}): "
-                          f"пересекается с защищённым путём {b}")
+        err = _extra_read_candidate_violation(cands, guard_ctx)
+        if err is not None:
+            usage(f"запрещённый read-only путь {raw_s!r} {err}")
 
         if not p_norm.exists():
             if is_cli:
@@ -1399,6 +1412,94 @@ def resolve_extra_read_paths(cfg_paths=None, cli_paths=(), *, warn=True):
             seen.add(p_norm)
             resolved.append(p_norm)
     return tuple(resolved)
+
+
+def _epic_extra_dirs(extra_paths, *, guard_ctx=None):
+    """Преобразует проверенные пути extra_read_paths в уникальные внешние каталоги для llm-loop epic.
+    Файлы и симлинки на файлы расширяются до .parent (и resolve().parent для симлинков) с атомарной
+    fail-closed проверкой всей записи целиком. Пути внутри ROOT и exact RUNS пропускаются тихо."""
+    if not extra_paths:
+        return ()
+    if guard_ctx is None:
+        guard_ctx = _extra_read_guard_ctx()
+
+    root_norm = Path(os.path.abspath(ROOT))
+    try:
+        root_res = root_norm.resolve()
+    except (OSError, RuntimeError):
+        root_res = root_norm
+    runs_norm = Path(os.path.abspath(RUNS))
+    try:
+        runs_res = runs_norm.resolve()
+    except (OSError, RuntimeError):
+        runs_res = runs_norm
+
+    result = []
+    seen = set()
+    for p in extra_paths:
+        p = Path(p)
+        if not p.exists():
+            continue
+
+        raw_cands = []
+        if p.is_dir():
+            try:
+                p_res = p.resolve()
+            except (OSError, RuntimeError) as e:
+                print(f"llm-loop: предупреждение: epic extra_read_paths: не удалось разрешить {p} ({e}), пропускаю",
+                      file=sys.stderr, flush=True)
+                continue
+            raw_cands.append(p)
+            if p_res != p:
+                raw_cands.append(p_res)
+        else:
+            try:
+                p_parent_res = p.parent.resolve()
+                p_res = p.resolve() if p.is_symlink() else None
+            except (OSError, RuntimeError) as e:
+                print(f"llm-loop: предупреждение: epic extra_read_paths: не удалось разрешить {p} ({e}), пропускаю",
+                      file=sys.stderr, flush=True)
+                continue
+            for cand in (p.parent, p_parent_res, *([p_res.parent] if p_res is not None else [])):
+                if cand not in raw_cands:
+                    raw_cands.append(cand)
+
+        entry_dirs = []
+        entry_failed = False
+        for d in raw_cands:
+            try:
+                d_res = d.resolve()
+            except (OSError, RuntimeError) as e:
+                print(f"llm-loop: предупреждение: epic extra_read_paths: не удалось разрешить {d} для {p} ({e}), пропускаю",
+                      file=sys.stderr, flush=True)
+                entry_failed = True
+                break
+
+            # Шаг 1: тихий пропуск каталогов внутри/совпадающих с ROOT и exact RUNS (RUNS/sub идёт на шаг 2).
+            if (d == root_norm or d.is_relative_to(root_norm)
+                    or d == root_res or d.is_relative_to(root_res)
+                    or d_res == root_res or d_res.is_relative_to(root_res)
+                    or d == runs_norm or d == runs_res or d_res == runs_res):
+                continue
+
+            # Шаг 2: атомарная fail-closed валидация пары (d, d_res); нарушение отклоняет всю запись целиком.
+            pair = (d, d_res) if d_res != d else (d,)
+            err = _extra_read_candidate_violation(pair, guard_ctx)
+            if err is not None:
+                print(f"llm-loop: предупреждение: epic extra_read_paths: пропускаю {p} — "
+                      f"производный каталог {d} небезопасен {err}",
+                      file=sys.stderr, flush=True)
+                entry_failed = True
+                break
+            entry_dirs.append(d)
+
+        if entry_failed:
+            continue
+        for d in entry_dirs:
+            if d not in seen:
+                seen.add(d)
+                result.append(d)
+    return tuple(result)
 
 
 def executor_config(protected, mcp=(), deny=(), forbidden=(), unlock=(), forbidden_ignore=(),
@@ -9772,6 +9873,9 @@ def epic(args):
     resuming = epic_resume_flags(args.claude_args)
     prompt = f"/llm-loop-epic {task}".rstrip()
     env = epic_child_env()
+    guard_ctx = _extra_read_guard_ctx() if EXTRA_READ_PATHS else None
+    extra_paths = resolve_extra_read_paths(EXTRA_READ_PATHS, (), warn=True, guard_ctx=guard_ctx)
+    extra_dirs = _epic_extra_dirs(extra_paths, guard_ctx=guard_ctx)
     RUNS.mkdir(parents=True, exist_ok=True)
     if transport == "claude":
         flags = ["--model", model] if model else []
@@ -9787,7 +9891,11 @@ def epic(args):
             flags = ["--model", "opus"]  # алиас opus маппится на модель плана (ANTHROPIC_DEFAULT_OPUS_MODEL)
         # Журнал вне проекта: без этого каждое чтение result.json оркестратором спрашивало бы разрешение.
         # Форма с «=»: после «--add-dir путь» claude принял бы за каталог и позиционное задание.
+        # В отличие от read-only llm-loop run, --add-dir в интерактивном epic открывает каталоги
+        # на чтение и запись без вложенных <dir>/.git/.env* deny-правил (одиночные файлы расширены до .parent).
         flags.append(f"--add-dir={RUNS}")
+        for d in extra_dirs:
+            flags.append(f"--add-dir={d}")
         if window:
             env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = window
             env[EPIC_COMPACT_MARK] = "1"  # skill по нему видит, что автосжатие включено (флаги ему не видны)
@@ -9799,9 +9907,15 @@ def epic(args):
         # --standalone: только в приватном сервере opencode читает клиентский OPENCODE_CONFIG_CONTENT (модель,
         # автосжатие, доступ к журналу); без него TUI подключился бы к общему фоновому сервису без этих правил
         # и разбудил бы его прерванные сессии. Флага -m у интерактивного opencode нет — модель из конфига.
+        ext_dir = {f"{RUNS}/**": "allow"}
+        for d in extra_dirs:
+            # В интерактивном epic external_directory без edit-deny открывает каталог на чтение и запись
+            # без вложенных <dir>/.git/.env* deny-правил; обе записи нужны для list/glob по корню d.
+            ext_dir[str(d)] = "allow"
+            ext_dir[f"{d}/**"] = "allow"
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
             "compaction": {"auto": True},
-            "permission": {"external_directory": {f"{RUNS}/**": "allow"}},
+            "permission": {"external_directory": ext_dir},
             **({"model": model} if model else {})})
         cmd = ["opencode", "--standalone", *args.claude_args]
         if task or not resuming:
