@@ -2215,7 +2215,8 @@ def fresh_run():
             "checks_load": [], "impl_models": [], "impl_tree": None, "check_timeouts": 0,
             "impl_transport": None, "_agy_usage_by_conv": {},
             "reviewer": None, "review_transport": None,
-            "safety_step": None, "safety_role": None, "short_circuit": None}
+            "safety_step": None, "safety_role": None, "short_circuit": None,
+            "recover_count": 0}
 
 
 def metric_sink():
@@ -2224,7 +2225,8 @@ def metric_sink():
     return {"cost_usd": 0.0, "opencode_cost_usd": 0.0,
             "tokens": zero_tokens(),
             "timings": {},
-            "retries": 0}
+            "retries": 0,
+            "recover_count": 0}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -4081,6 +4083,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
                     and isinstance(sid, str) and sid.strip()
                     and rec_idx < AGY_DENIED_READ_RECOVERIES):
                 rec_idx += 1
+                RUN["recover_count"] = RUN.get("recover_count", 0) + 1
                 path_s = diag.get("denied_path") or ""
                 path_part = f" (`{path_s[:200]}`)" if path_s else ""
                 path_log = f": {path_s[:120]}" if path_s else ""
@@ -4684,6 +4687,10 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
             if not isinstance(conv, str) or not conv.strip():
                 break
             rec_idx += 1
+            if sink is not None:
+                sink["recover_count"] = sink.get("recover_count", 0) + 1
+            else:
+                RUN["recover_count"] = RUN.get("recover_count", 0) + 1
             cmd_s = diag.get("denied_cmd") or ""
             cmd_part = f" (`{cmd_s[:200]}`)" if cmd_s else ""
             cmd_log = f": {cmd_s[:120]}" if cmd_s else ""
@@ -4899,6 +4906,7 @@ def review_dual(prompt, out_dir, tag, models=None):
             RUN["cost_usd"] += c
             RUN["opencode_cost_usd"] += s["opencode_cost_usd"]
             RUN["retries"] += s.get("retries", 0)
+            RUN["recover_count"] = RUN.get("recover_count", 0) + s.get("recover_count", 0)
             for k, v in s["tokens"].items():
                 RUN["tokens"][k] += v
                 RUN["review_tokens"][k] += v
@@ -5965,6 +5973,7 @@ def finish(out_dir, task, code, reason):
         "after": RUN.get("after"), "note": RUN.get("note"),
         "timings": {**RUN["timings"], "total": round(time.monotonic() - RUN["started"], 1)},
         "executor": RUN["executor"], "check_fixes": RUN["check_fixes"], "retries": RUN["retries"],
+        "recover_count": RUN.get("recover_count", 0),
         "diff_bytes": RUN["diff_bytes"], "raw_diff_bytes": RUN.get("raw_diff_bytes", 0),
         "collapsed_files": RUN.get("collapsed_files", []), "out_of_scope": RUN["out_of_scope"],
         "check_cmd": CHECK_CMD, "checks_tree": RUN["checks_tree"], "checks_log": RUN["checks_log"],
@@ -6034,7 +6043,7 @@ def finish(out_dir, task, code, reason):
                    "session", "impl_transport", "reviewer", "review_transport",
                    "run_dir", "review_only",
                    "timings", "executor",
-                   "check_fixes", "retries", "diff_bytes",
+                   "check_fixes", "retries", "recover_count", "diff_bytes",
                    "raw_diff_bytes", "collapsed_files", "short_circuit",
                    "read_coverage",
                    "checks_reused_from", "checks_load", "impl_models",
@@ -8801,6 +8810,74 @@ def cost_breakdown(rows):
     return total, executor, review
 
 
+def _fmt_tok(n):
+    """Человекочитаемое форматирование числа токенов: 1.2M, 340.0K, 850."""
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def full_token_breakdown(rows):
+    """Полная разбивка токенов {input, output, reasoning, cache_read} по ролям (total/executor/review)
+    и категориям (tasks/gates по bool(review_only)). Для agy reasoning — подмножество output, не складывается."""
+    keys = ("input", "output", "reasoning", "cache_read")
+
+    def _acc(dst, src):
+        if not isinstance(src, dict):
+            return
+        for k in keys:
+            v = src.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+                dst[k] += int(v)
+
+    out = {g: {k: 0 for k in keys} for g in ("total", "executor", "review", "tasks", "gates")}
+    for r in rows:
+        tot = r.get("tokens")
+        _acc(out["total"], tot)
+        _acc(out["executor"], r.get("executor_tokens"))
+        _acc(out["review"], r.get("review_tokens"))
+        _acc(out["gates"] if bool(r.get("review_only")) else out["tasks"], tot)
+    return out
+
+
+def _fmt_tok_group(t):
+    think = f" ({_fmt_tok(t['reasoning'])} think)" if t.get("reasoning", 0) > 0 else ""
+    return (f"{_fmt_tok(t.get('input', 0))} in · {_fmt_tok(t.get('output', 0))} out{think} · "
+            f"{_fmt_tok(t.get('cache_read', 0))} cache")
+
+
+def _transport_summary(rows):
+    impl_c = collections.Counter(r.get("impl_transport") for r in rows if r.get("impl_transport"))
+    rev_c = collections.Counter(r.get("review_transport") for r in rows if r.get("review_transport"))
+    parts = []
+    if impl_c:
+        parts.append("исполнитель " + ", ".join(f"{k} {v}" for k, v in sorted(impl_c.items())))
+    if rev_c:
+        parts.append("ревью " + ", ".join(f"{k} {v}" for k, v in sorted(rev_c.items())))
+    return "; ".join(parts)
+
+
+def _print_token_and_transport_summary(rows):
+    ft = full_token_breakdown(rows)
+    if any(ft["total"].values()) or any(ft["executor"].values()) or any(ft["review"].values()):
+        print(f"токены всего: {_fmt_tok_group(ft['total'])} — "
+              f"исполнитель {_fmt_tok_group(ft['executor'])}, "
+              f"ревьюер {_fmt_tok_group(ft['review'])}")
+        tg_parts = []
+        if any(ft["tasks"].values()):
+            tg_parts.append(f"задачи: {_fmt_tok_group(ft['tasks'])}")
+        if any(ft["gates"].values()):
+            tg_parts.append(f"гейты: {_fmt_tok_group(ft['gates'])}")
+        if tg_parts:
+            print("  " + "; ".join(tg_parts))
+    tr_s = _transport_summary(rows)
+    if tr_s:
+        print(f"транспорты: {tr_s}")
+
+
 def spent(args):
     rows = ledger_rows(args.since)
     total, executor, review, legacy = token_breakdown(rows)
@@ -8810,6 +8887,7 @@ def spent(args):
           f"opencode: ${sum(r.get('opencode_cost_usd', 0) or 0 for r in rows):.2f} "
           f"(у подписки cost=0; токены output: {total} — исполнитель {executor}, ревьюер {review}, "
           f"до разделения {legacy})")
+    _print_token_and_transport_summary(rows)
     return 0
 
 
@@ -8833,16 +8911,24 @@ def stats(args):
     total_tokens, executor_tokens, review_tokens, legacy_tokens = token_breakdown(rows)
     print(f"токены output: {total_tokens} — исполнитель {executor_tokens}, ревьюер {review_tokens}, "
           f"до разделения {legacy_tokens}")
+    _print_token_and_transport_summary(rows)
+
     def _is_num(v):
-        return isinstance(v, (int, float)) and not isinstance(v, bool)
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
     timed_pairs = []
     for r in rows:
         t_raw = r.get("timings")
+        if (r.get("status") == "SAFETY"
+                and isinstance(t_raw, dict)
+                and set(t_raw) == {"total"}
+                and _is_num(t_raw.get("total"))
+                and t_raw["total"] <= 2.0):
+            continue
         t = dict(t_raw) if isinstance(t_raw, dict) else {}
         if r.get("worktree") and isinstance(r.get("run_dir"), str) and r["run_dir"]:
             res_p = Path(r["run_dir"]) / "result.json"
-            if not res_p.is_symlink():
+            if not res_p.parent.is_symlink():
                 try:
                     res_data = json.loads(_read_text_nofollow(res_p))
                 except (OSError, ValueError):
@@ -8885,6 +8971,15 @@ def stats(args):
                   f"{sum(x.get('memory_stall_s', 0) for x in loads) / 60:.1f} мин, диска "
                   f"{sum(x.get('io_stall_s', 0) for x in loads) / 60:.1f} мин; "
                   f"прогонов, где машина ждала больше 20% времени: {len(slow)}")
+    wt_count = sum(1 for r in rows if r.get("worktree"))
+    if wt_count:
+        wt_setup_n = sum(1 for _, t in timed_pairs if "worktree_setup" in t and _is_num(t["worktree_setup"]))
+        wt_cc_n = sum(1 for _, t in timed_pairs if "checks_commit" in t and _is_num(t["checks_commit"]))
+        print(f"worktree: запусков {wt_count} (worktree_setup: {wt_setup_n}, checks_commit: {wt_cc_n})")
+    rec_vals = [int(r["recover_count"]) for r in rows
+                if _is_num(r.get("recover_count")) and r["recover_count"] > 0]
+    if rec_vals:
+        print(f"восстановительных догонов (recover_count): {sum(rec_vals)} в {len(rec_vals)} запусках")
     models = collections.defaultdict(list)
     for r in rows:
         if not r.get("review_only") and r.get("impl_models"):
@@ -8914,10 +9009,9 @@ def stats(args):
         print("ранние остановки (short_circuit): " + ", ".join(f"{k} {v}" for k, v in sorted(sc.items())))
     covs = [r["read_coverage"] for r in rows if isinstance(r.get("read_coverage"), dict)]
     if covs:
-        is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
-        valid_covs = [c for c in covs if is_num(c.get("ratio")) or is_num(c.get("context_reads"))]
-        ratios = [c["ratio"] for c in valid_covs if is_num(c.get("ratio"))]
-        ctx_reads = [c["context_reads"] for c in valid_covs if is_num(c.get("context_reads"))]
+        valid_covs = [c for c in covs if _is_num(c.get("ratio")) or _is_num(c.get("context_reads"))]
+        ratios = [c["ratio"] for c in valid_covs if _is_num(c.get("ratio"))]
+        ctx_reads = [c["context_reads"] for c in valid_covs if _is_num(c.get("context_reads"))]
         cov_parts = []
         if ratios:
             cov_parts.append(f"медиана ratio {statistics.median(ratios):.2f}")
@@ -8955,15 +9049,34 @@ def finding_text(text, fid):
 def leftovers(args):
     """Находки, пережившие PASS (не мешали вердикту, отклонены, приняты арбитром), — с текстом и ответом
     исполнителя: оркестратору не нужно перечитывать ревью каждого запуска и вести их список руками."""
+    summary = bool(getattr(args, "summary", False))
+    committed_only = bool(getattr(args, "committed_only", False))
+    no_gates = bool(getattr(args, "no_gates", False))
     dirs = [resolve_run_dir(r) for r in args.runs] if args.runs else iter_run_dirs(require_result=True)
     shown = 0
+    total_findings = 0
     for out_dir in dirs:
         try:
             res = json.loads(_read_text_nofollow(out_dir / "result.json"))
         except (OSError, ValueError):
             usage(f"{out_dir}: нет result.json — это не каталог запуска")
-        ids = res.get("leftover_findings") or (res.get("accepted_open") or {}).get("open_findings") or []
+        ids = list(dict.fromkeys([
+            *(res.get("leftover_findings") or []),
+            *((res.get("accepted_open") or {}).get("open_findings") or []),
+        ]))
         if not ids or (args.since and res.get("ts", "") < args.since and not args.runs):
+            continue
+        if committed_only and not res.get("commit"):
+            continue
+        if no_gates and bool(res.get("review_only")):
+            continue
+        if summary:
+            commit_s = res["commit"][:9] if res.get("commit") else "uncommitted"
+            gate_s = "/gate" if bool(res.get("review_only")) else ""
+            ids_s = ", ".join(str(x) for x in ids)
+            print(f"{out_dir.name} [{res['status']}/{commit_s}{gate_s}]: {len(ids)} шт. ({ids_s})")
+            total_findings += len(ids)
+            shown += 1
             continue
         answers = {f["id"]: f for r in res.get("responses", []) for f in r["findings"]}
         # Сначала последняя валидация: в ней находка описана по состоянию после ответа исполнителя.
@@ -8980,12 +9093,17 @@ def leftovers(args):
         commit = f", коммит {res['commit'][:9]}" if res.get("commit") else ""
         print(f"## {out_dir.name} — {res.get('task', '')} ({res['status']}{commit})\n")
         for fid in ids:
-            body = next((t for t in (finding_text(x, fid) for x in texts) if t), "(текста в ревью не нашлось)")
+            if isinstance(fid, str) and re.fullmatch(r"[A-Z]{1,3}\d+", fid):
+                body = next((t for t in (finding_text(x, fid) for x in texts) if t), "(текста в ревью не нашлось)")
+            else:
+                body = str(fid)
             a = answers.get(fid)
             print(body + (f"\nОтвет исполнителя: {a['status']} — {a['note']}" if a else "") + "\n")
         shown += 1
     if not shown:
         print("оставшихся находок нет")
+    elif summary:
+        print(f"всего: {shown} запусков, {total_findings} находок")
     return 0
 
 
@@ -9846,6 +9964,12 @@ def main():
     lf.add_argument("runs", nargs="*", metavar="RUN|NAME",
                     help="каталоги/ID запусков или имена слотов worktree (по умолчанию все)")
     lf.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
+    lf.add_argument("--summary", action="store_true",
+                    help="компактная сводка: 1 строка на запуск и итог")
+    lf.add_argument("--committed-only", action="store_true",
+                    help="показывать только закоммиченные запуски")
+    lf.add_argument("--no-gates", action="store_true",
+                    help="исключить гейты (--review-only)")
     lf.set_defaults(fn=leftovers)
     e = sub.add_parser("epic", help="сессия оркестратора: claude, opencode или agy со skill llm-loop-epic",
                        description="Клиент — epic_transport или --transport (claude|opencode|agy). Аргументы после -- "

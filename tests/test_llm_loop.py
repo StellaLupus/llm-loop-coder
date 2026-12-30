@@ -14530,7 +14530,7 @@ def test_serialize_checks_global_config_env_queue_and_symlink(dl, repo, tmp_path
     ):
         (repo / ".llm-loop.toml").write_text(f'check_cmd = "true"\nserialize_checks = {raw_toml}\n')
         cfg = dl.load_config()
-        assert cfg["serialize_checks"] is expected or cfg["serialize_checks"] == expected
+        assert type(cfg["serialize_checks"]) is type(expected) and cfg["serialize_checks"] == expected
 
     # config_cmd при "global": текст и --json
     dl.apply_config(dl.load_config(), discover_mcp=False)
@@ -14560,7 +14560,7 @@ def test_serialize_checks_global_config_env_queue_and_symlink(dl, repo, tmp_path
     ):
         monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", raw_env)
         cfg = dl.load_config()
-        assert cfg["serialize_checks"] is expected or cfg["serialize_checks"] == expected
+        assert type(cfg["serialize_checks"]) is type(expected) and cfg["serialize_checks"] == expected
 
     for bad_env in ("bad", "", "2", "yes"):
         monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", bad_env)
@@ -14687,7 +14687,7 @@ def test_commit_managed_worktree_records_checks_commit_timings_without_mutating_
     ledger_before = ledger_path.read_bytes()
     run_dir = sorted(wt_slot_journal.glob("2*"))[-1]
 
-    # Держим checks.lock 0.35с, чтобы зафиксировать и checks_commit, и checks_commit_wait
+    # Держим checks.lock 0.5с, чтобы чётко развести checks_commit и checks_commit_wait
     checks_lock = dl.git_common_dir(repo) / "llm-loop-checks.lock"
     holder = subprocess.Popen(
         [dl.sys.executable, "-c", (
@@ -14695,7 +14695,7 @@ def test_commit_managed_worktree_records_checks_commit_timings_without_mutating_
             "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
             "print('HELD', flush=True)\n"
-            "time.sleep(0.35)\n"
+            "time.sleep(0.5)\n"
             "fcntl.flock(fd, fcntl.LOCK_UN)\n"
             "os.close(fd)\n"
         ), str(checks_lock)],
@@ -14704,16 +14704,17 @@ def test_commit_managed_worktree_records_checks_commit_timings_without_mutating_
     assert holder.stdout.readline().strip() == "HELD"
     try:
         monkeypatch.setattr(dl, "SERIALIZE_CHECKS", True)
-        monkeypatch.setattr(dl, "CHECK_CMD", "python3 -c 'import time; time.sleep(0.1)'")
+        monkeypatch.setattr(dl, "CHECK_CMD", "python3 -c 'import time; time.sleep(0.25)'")
         assert dl.commit(commit_args(run="pkt-c-time", message="land pkt-c-time")) == 0
     finally:
         holder.wait(timeout=5)
 
     res = json.loads((run_dir / "result.json").read_text())
     assert "checks_commit" in res["timings"]
-    assert res["timings"]["checks_commit"] >= 0.0
+    assert res["timings"]["checks_commit"] >= 0.2
     assert "checks_commit_wait" in res["timings"]
-    assert res["timings"]["checks_commit_wait"] >= 0.2
+    assert res["timings"]["checks_commit_wait"] >= 0.35
+    assert res["timings"]["checks_commit"] != res["timings"]["checks_commit_wait"]
     # Append-only ledger.jsonl не должен модифицироваться при коммите
     assert ledger_path.read_bytes() == ledger_before
 
@@ -14880,5 +14881,325 @@ def test_package1_review_followups_f1_to_f6(dl, repo, tmp_path, monkeypatch, cap
         dl._run_worktree_setup(repo, "pkt-f6", check_dirty=True)
     assert "worktree_reflink_dirs/worktree_setup_cmd" in exc_f6.value.reason
     (repo / "stray-f6.txt").unlink(missing_ok=True)
+
+
+# ---------- 2.3 recover_count, pre-flight SAFETY, spent/stats & F2/F4/F5 ----------
+
+def test_recover_count_in_exec_agy_review_agy_review_dual_and_finish(dl, repo, tmp_path, monkeypatch):
+    # 1) exec_agy: 1 догон read_file -> recover_count == 1
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "exec-args.txt", tmp_path / "exec-stdin.txt"
+    cnt_exec = tmp_path / "exec-cnt.txt"
+    exec_beh = f"""
+c = int(open({str(cnt_exec)!r}).read()) + 1 if os.path.exists({str(cnt_exec)!r}) else 1
+open({str(cnt_exec)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rc-exec"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rc-exec", "status": "SUCCESS", "response": "",
+        "usage": {{"input_tokens": 10, "output_tokens": 5, "thinking_tokens": 2, "cache_read_tokens": 0}},
+        "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rc-exec"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rc-exec", "status": "SUCCESS", "response": "готово",
+        "usage": {{"input_tokens": 20, "output_tokens": 10, "thinking_tokens": 4, "cache_read_tokens": 5}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, exec_beh))
+    run_dir = dl.RUNS / "run-rec-count"
+    run_dir.mkdir(parents=True)
+    dl.exec_agy("task", run_dir, "impl")
+    assert dl.RUN["recover_count"] == 1
+
+    # 2) одиночный review_agy (sink is None): 1 догон command -> recover_count == 2
+    cnt_rev = tmp_path / "rev-cnt.txt"
+    rev_beh = f"""
+c = int(open({str(cnt_rev)!r}).read()) + 1 if os.path.exists({str(cnt_rev)!r}) else 1
+open({str(cnt_rev)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rc-rev", "status": "SUCCESS", "response": "",
+        "usage": {{"input_tokens": 30, "output_tokens": 10}},
+        "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rc-rev", "status": "SUCCESS",
+        "response": "COVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE",
+        "usage": {{"input_tokens": 40, "output_tokens": 15}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, rev_beh))
+    dl.review_agy("ревью", run_dir, "review-1")
+    assert dl.RUN["recover_count"] == 2
+
+    # 3) review_dual: обе параллельные стороны agy делают по 1 догону через metric_sink -> +2 (итого 4)
+    dual_state_dir = tmp_path / "dual-state"
+    dual_state_dir.mkdir()
+    dual_beh = f"""
+import hashlib
+conv_arg = None
+for idx, a in enumerate(sys.argv):
+    if a == '--conversation' and idx + 1 < len(sys.argv):
+        conv_arg = sys.argv[idx + 1]
+if conv_arg is None:
+    model_arg = ''
+    for idx, a in enumerate(sys.argv):
+        if a == '--model' and idx + 1 < len(sys.argv):
+            model_arg = sys.argv[idx + 1]
+    cid = 'conv-dual-' + hashlib.md5(model_arg.encode()).hexdigest()[:6]
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": cid, "status": "SUCCESS", "response": "",
+        "usage": {{"input_tokens": 20, "output_tokens": 5}},
+        "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": conv_arg, "status": "SUCCESS",
+        "response": "COVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE",
+        "usage": {{"input_tokens": 30, "output_tokens": 12}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, dual_beh))
+    dl.review_dual("ревью dual", run_dir, "review-2", models=["agy:model-a", "agy:model-b"])
+    assert dl.RUN["recover_count"] == 4
+
+    # 4) finish() записывает recover_count в result.json и ledger.jsonl
+    assert dl.finish(run_dir, "task recover", dl.EXIT_PASS, "ok") == dl.EXIT_PASS
+    res = json.loads((run_dir / "result.json").read_text())
+    assert res["recover_count"] == 4
+    ledger_row = json.loads((dl.RUNS / "ledger.jsonl").read_text().splitlines()[-1])
+    assert ledger_row["recover_count"] == 4
+
+
+def test_stats_excludes_preflight_safety_and_handles_nan_and_symlinked_run_dir(dl, repo, tmp_path, capsys):
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    # Симлинк-каталог run_dir (F5): stats() не должен читать result.json через симлинк-каталог
+    ext_dir = tmp_path.parent / f"{tmp_path.name}-sym-rundir-ext"
+    ext_dir.mkdir(exist_ok=True)
+    (ext_dir / "result.json").write_text(json.dumps({
+        "timings": {"checks_commit": 8888.0, "checks_commit_wait": 7777.0},
+    }))
+    sym_run_dir = dl.RUNS / "wt" / "pkt-symdir" / "20260302-100000"
+    sym_run_dir.parent.mkdir(parents=True, exist_ok=True)
+    sym_run_dir.symlink_to(ext_dir)
+
+    rows = [
+        # Мгновенный pre-flight SAFETY -> должен быть исключён из timed_rows и медиан
+        {"ts": "2026-03-02T10:00:00", "status": "SAFETY", "reason": "грязное дерево", "cost_usd": 0.0,
+         "timings": {"total": 0.1}},
+        {"ts": "2026-03-02T10:01:00", "status": "SAFETY", "reason": "грязное дерево 2", "cost_usd": 0.0,
+         "timings": {"total": 2.0}},
+        # Реальный SAFETY на шаге (есть ключ шага impl) -> НЕ исключается
+        {"ts": "2026-03-02T10:02:00", "status": "SAFETY", "reason": "вне scope", "cost_usd": 0.0,
+         "timings": {"total": 60.0, "impl": 50.0}},
+        # Обычный PASS + NaN/Inf/bool в read_coverage и timings (F2/F4) + симлинк-каталог run_dir (F5)
+        {"ts": "2026-03-02T10:03:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "worktree": "/wt/sym", "run_dir": str(sym_run_dir),
+         "timings": {"total": 120.0, "impl": 60.0, "checks": float("nan")},
+         "read_coverage": {"ratio": float("nan"), "context_reads": float("inf")}},
+        {"ts": "2026-03-02T10:04:00", "status": "PASS", "reason": "ok2", "cost_usd": 0.0,
+         "timings": {"total": 180.0},
+         "read_coverage": {"ratio": 0.8, "context_reads": 3}},
+        # SAFETY с total=True / total=None — не падает
+        {"ts": "2026-03-02T10:05:00", "status": "SAFETY", "reason": "weird", "cost_usd": 0.0,
+         "timings": {"total": True}},
+        {"ts": "2026-03-02T10:06:00", "status": "SAFETY", "reason": "weird2", "cost_usd": 0.0,
+         "timings": {"total": None}},
+    ]
+    # Записываем напрямую с json.dumps (allow_nan=True по умолчанию) — проверим устойчивость к NaN/Inf
+    (dl.RUNS / "ledger.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    assert dl.stats(types.SimpleNamespace(since=None)) == 0
+    out = capsys.readouterr().out
+    # 3 валидных timed total: 60.0 (1.0 мин), 120.0 (2.0 мин), 180.0 (3.0 мин) -> медиана 2.0 мин, запусков 3
+    for line in out.splitlines():
+        if line.strip().startswith("всего"):
+            assert "запусков   3" in line and "медиана   2.0" in line
+    # Из симлинк-каталога checks_commit не прочитан
+    assert "проверки при коммите" not in out
+    # read_coverage с NaN/Inf отфильтрован -> остался 1 валидный запуск (0.80, 3.0)
+    assert "покрытие чтения ревьюера (запусков 1): медиана ratio 0.80, медиана context_reads 3.0" in out
+
+
+def test_spent_and_stats_mixed_ledger_full_tokens_transports_worktree_and_recover(dl, repo, capsys):
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    wt_dir = dl.RUNS / "wt" / "pkt-m" / "20260303-100000"
+    wt_dir.mkdir(parents=True)
+    (wt_dir / "result.json").write_text(json.dumps({
+        "timings": {"total": 300.0, "worktree_setup": 12.0, "checks_commit": 18.0, "checks_commit_wait": 6.0},
+    }))
+    rows = [
+        # Старая строка без новых полей (только tokens.output и cost_usd)
+        {"ts": "2026-01-01T10:00:00", "status": "PASS", "reason": "legacy", "cost_usd": 0.50,
+         "opencode_cost_usd": 0.0, "tokens": {"output": 500}},
+        # Подписочная agy-задача в worktree с thinking_tokens (подмножество output!), recover_count=2
+        {"ts": "2026-03-03T10:00:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "executor_cost_usd": 0.0, "review_cost_usd": 0.0, "opencode_cost_usd": 0.0,
+         "review_only": False, "impl_transport": "agy", "review_transport": "agy",
+         "reviewer": "agy:gemini-helium-xhigh",
+         "worktree": "/wt/pkt-m", "run_dir": str(wt_dir),
+         "recover_count": 2,
+         "timings": {"total": 300.0, "worktree_setup": 12.0, "impl": 180.0, "review": 60.0},
+         "tokens": {"input": 1_500_000, "output": 200_000, "reasoning": 120_000, "cache_read": 3_000_000},
+         "executor_tokens": {"input": 1_000_000, "output": 150_000, "reasoning": 90_000, "cache_read": 2_000_000},
+         "review_tokens": {"input": 500_000, "output": 50_000, "reasoning": 30_000, "cache_read": 1_000_000}},
+        # Подписочный agy-гейт (review_only=True) с recover_count=1
+        {"ts": "2026-03-03T11:00:00", "status": "PASS", "reason": "gate ok", "cost_usd": 0.0,
+         "executor_cost_usd": 0.0, "review_cost_usd": 0.0, "opencode_cost_usd": 0.0,
+         "review_only": True, "impl_transport": None, "review_transport": "agy",
+         "reviewer": "agy:gemini-helium-xhigh",
+         "recover_count": 1,
+         "timings": {"total": 120.0, "review": 90.0},
+         "tokens": {"input": 500_000, "output": 40_000, "reasoning": 20_000, "cache_read": 1_000_000},
+         "executor_tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0},
+         "review_tokens": {"input": 500_000, "output": 40_000, "reasoning": 20_000, "cache_read": 1_000_000}},
+    ]
+    (dl.RUNS / "ledger.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    assert dl.spent(types.SimpleNamespace(since=None)) == 0
+    spent_out = capsys.readouterr().out
+    # Обратно совместимая строка сохранена
+    assert "запусков: 3, потрачено на Claude: $0.50, opencode: $0.00" in spent_out
+    assert "токены output: 240500 — исполнитель 150000, ревьюер 90000, до разделения 500" in spent_out
+    # Полная подписочная разбивка без сложения output + reasoning (240.5K out, 140.0K think; НЕ 380.5K!)
+    assert "токены всего: 2.0M in · 240.5K out (140.0K think) · 4.0M cache" in spent_out
+    assert "исполнитель 1.0M in · 150.0K out (90.0K think) · 2.0M cache" in spent_out
+    assert "ревьюер 1.0M in · 90.0K out (50.0K think) · 2.0M cache" in spent_out
+    assert "задачи: 1.5M in · 200.5K out (120.0K think) · 3.0M cache" in spent_out
+    assert "гейты: 500.0K in · 40.0K out (20.0K think) · 1.0M cache" in spent_out
+    assert "транспорты: исполнитель agy 1; ревью agy 2" in spent_out
+
+    assert dl.stats(types.SimpleNamespace(since=None)) == 0
+    stats_out = capsys.readouterr().out
+    assert "запусков: 3 (PASS 3); из них гейтов: 1 (PASS 1)" in stats_out
+    assert "потрачено на Claude: $0.50, из них гейты: $0.00; opencode: $0.00" in stats_out
+    assert "токены output: 240500 — исполнитель 150000, ревьюер 90000, до разделения 500" in stats_out
+    assert "токены всего: 2.0M in · 240.5K out (140.0K think) · 4.0M cache" in stats_out
+    assert "задачи: 1.5M in · 200.5K out (120.0K think) · 3.0M cache" in stats_out
+    assert "гейты: 500.0K in · 40.0K out (20.0K think) · 1.0M cache" in stats_out
+    assert "транспорты: исполнитель agy 1; ревью agy 2" in stats_out
+    assert "worktree: запусков 1 (worktree_setup: 1, checks_commit: 1)" in stats_out
+    assert "восстановительных догонов (recover_count): 3 в 2 запусках" in stats_out
+
+
+# ---------- 2.4 leftovers: объединение, позитивный ID, --summary, --committed-only, --no-gates ----------
+
+def test_leftovers_merge_positive_id_summary_and_filters(dl, repo, capsys):
+    # 1) Гейт PASS с 2 leftover_findings (uncommitted)
+    gate_dir = dl.RUNS / "20260304-100000"
+    gate_dir.mkdir(parents=True)
+    (gate_dir / "result.json").write_text(json.dumps({
+        "task": "gate check", "status": "PASS", "ts": "2026-03-04T10:00:00",
+        "review_only": True, "commit": None,
+        "leftover_findings": ["F1", "F2"], "responses": [],
+    }))
+    (gate_dir / "review-1.md").write_text(
+        "**F1 (nit) — gate1**\nтекст гейта 1\n\n**F2 (nit) — gate2**\nтекст гейта 2\nVERDICT: APPROVE"
+    )
+
+    # 2) Принятый OPEN-коммит с leftover_findings И accepted_open.open_findings (без затенения + служебные маркеры)
+    task_dir = dl.RUNS / "20260304-110000"
+    task_dir.mkdir(parents=True)
+    (task_dir / "result.json").write_text(json.dumps({
+        "task": "feature x", "status": "OPEN", "ts": "2026-03-04T11:00:00",
+        "review_only": False, "commit": "abcdef1234567890",
+        "leftover_findings": ["F3", "NF1"],
+        "accepted_open": {
+            "reason": "арбитр принял",
+            "open_findings": [
+                "F3",  # дубль не должен повторяться
+                "вне --scope: Cargo.lock",
+                "нет правок в раунде 1",
+                "см. review-1.md",
+                "проверки красные",
+            ],
+        },
+        "responses": [],
+    }))
+    (task_dir / "review-1.md").write_text(
+        "**F3 (major) — a.rs:10**\nтекст F3\n\n**NF1 (nit) — b.rs:20**\nтекст NF1\nVERDICT: CHANGES_REQUESTED"
+    )
+
+    # 3) Незакоммиченная задача
+    uncomm_dir = dl.RUNS / "20260304-120000"
+    uncomm_dir.mkdir(parents=True)
+    (uncomm_dir / "result.json").write_text(json.dumps({
+        "task": "uncommitted task", "status": "PASS", "ts": "2026-03-04T12:00:00",
+        "review_only": False, "commit": None,
+        "leftover_findings": ["F9"], "responses": [],
+    }))
+    (uncomm_dir / "review-1.md").write_text("**F9 (nit) — c.rs**\nтекст F9\nVERDICT: APPROVE")
+
+    # Совместимость с SimpleNamespace без новых атрибутов (summary/committed_only/no_gates)
+    assert dl.leftovers(types.SimpleNamespace(runs=[], since=None)) == 0
+    out_all = capsys.readouterr().out
+    assert "текст гейта 1" in out_all
+    assert "текст F3" in out_all and "текст NF1" in out_all
+    assert out_all.count("текст F3") == 1  # дедупликация F3
+    assert "вне --scope: Cargo.lock" in out_all
+    assert "нет правок в раунде 1" in out_all
+    assert "см. review-1.md" in out_all
+    assert "проверки красные" in out_all
+    assert "(текста в ревью не нашлось)" not in out_all
+
+    # --committed-only --no-gates: исключает гейт и незакоммиченную задачу
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[], since=None, summary=False, committed_only=True, no_gates=True,
+    )) == 0
+    out_filt = capsys.readouterr().out
+    assert "текст F3" in out_filt and "текст NF1" in out_filt
+    assert "вне --scope: Cargo.lock" in out_filt
+    assert "текст гейта 1" not in out_filt
+    assert "текст F9" not in out_filt
+
+    # Явные args.runs также фильтруются --committed-only / --no-gates
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[gate_dir.name, task_dir.name, uncomm_dir.name], since=None,
+        summary=False, committed_only=True, no_gates=True,
+    )) == 0
+    out_explicit = capsys.readouterr().out
+    assert "20260304-110000" in out_explicit
+    assert "20260304-100000" not in out_explicit
+    assert "20260304-120000" not in out_explicit
+
+    # --summary: 1 строка на запуск + итоговая строка
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[], since=None, summary=True, committed_only=False, no_gates=False,
+    )) == 0
+    out_sum = capsys.readouterr().out
+    lines = [ln for ln in out_sum.splitlines() if ln.strip()]
+    assert len(lines) == 4  # 3 запуска + итог
+    assert "20260304-100000 [PASS/uncommitted/gate]: 2 шт. (F1, F2)" in lines[0]
+    assert "20260304-110000 [OPEN/abcdef123]: 6 шт. (F3, NF1, вне --scope: Cargo.lock, нет правок в раунде 1, см. review-1.md, проверки красные)" in lines[1]
+    assert "20260304-120000 [PASS/uncommitted]: 1 шт. (F9)" in lines[2]
+    assert lines[3] == "всего: 3 запусков, 9 находок"
+
+    # --summary при 0 находок -> ровно "оставшихся находок нет"
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[gate_dir.name], since=None, summary=True, committed_only=True, no_gates=True,
+    )) == 0
+    assert capsys.readouterr().out.strip() == "оставшихся находок нет"
+
+
+def test_leftovers_cli_flags_parsed(dl, repo, monkeypatch, capsys):
+    captured = {}
+
+    def fake_leftovers(args):
+        captured["summary"] = args.summary
+        captured["committed_only"] = args.committed_only
+        captured["no_gates"] = args.no_gates
+        captured["runs"] = args.runs
+        return 0
+
+    monkeypatch.setattr(dl, "leftovers", fake_leftovers)
+    monkeypatch.setattr(dl.sys, "argv", ["llm-loop", "leftovers", "--summary", "--committed-only", "--no-gates", "r1"])
+    with pytest.raises(SystemExit) as exc:
+        dl.main()
+    assert exc.value.code == 0
+    assert captured == {"summary": True, "committed_only": True, "no_gates": True, "runs": ["r1"]}
+
 
 
