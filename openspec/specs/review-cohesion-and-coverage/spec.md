@@ -36,7 +36,11 @@
 - **THEN** запуск завершается с кодом 64 до начала работы
 
 ### Requirement: Телеметрия фактического покрытия чтения read_coverage и context_reads
-После `review-1` конвейер SHALL вычислять `read_coverage` (`patch_lines`, `read_lines`, `ratio`, `git_diff_calls`, `context_reads` внутри `ROOT`) для целевого патча (`delta-0.patch` на `--after`, иначе `diff-0.patch`) по логам `.jsonl`/`.raw.json` с приоритетом `<tag>-retry.*` над `<tag>.*` (включая стороны `dual`), сохранять в `verdicts`/`review_sides` (`None` без потока) и предупреждать в stderr по каждой стороне с `ratio < 0.95` и `git_diff_calls == 0` без `OPEN`.
+После `review-1` конвейер SHALL считать `read_coverage` (`patch_lines`, `read_lines`, `ratio`, `git_diff_calls`, `context_reads` в `ROOT`) для `delta-0.patch`/`diff-0.patch` с приоритетом `<tag>-retry.*`, писать в `verdicts`/`review_sides` (`None` без потока) и предупреждать в stderr при `ratio < 0.95` и `git_diff_calls == 0` без `OPEN`. Для обычных текстовых `new file mode 100xxx` чтение новых файлов в `ROOT` SHALL засчитываться в `read_lines` (не в `context_reads`).
+
+#### Scenario: Чтение вновь созданных файлов напрямую из ROOT засчитывается в read_coverage и не попадает в context_reads
+- **WHEN** `delta-0.patch` состоит из 4 новых текстовых файлов (`new file mode 100644`, в т.ч. 1-строчного `@@ -0,0 +1 @@` и файла с пробелом в пути), 1 пустого/бинарного файла и 1 нового симлинка (`120000`), а ревьюер (`agy`/`claude`/`opencode`) прочитал первые 100 строк `delta-0.patch` и полностью прочитал все 4 новых текстовых файла в `ROOT` с 1-й строки до EOF, выдав `COVERAGE: full`
+- **THEN** `compute_read_coverage()` безопасно пропускает пустой/бинарный файл и симлинк, засчитывает прочитанные строки новых файлов (включая заголовочные строки ханка при чтении с 1-й строки и `\ No newline` при чтении до EOF) в `read_lines`, не добавляет эти новые файлы в `context_reads`, итоговый `ratio` близок к `1.0` и ложное предупреждение в `stderr` не выводится
 
 #### Scenario: Расчёт покрытия чтения патча и контекстных файлов только внутри ROOT
 - **WHEN** ревьюер прочитал 900 из 1 000 строк `diff-0.patch` (или `delta-0.patch` на `--after`), глобальный `SKILL.md` вне репозитория и 4 файла внутри `ROOT`, выдав `COVERAGE: full`

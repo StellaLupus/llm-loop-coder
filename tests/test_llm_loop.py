@@ -7528,9 +7528,11 @@ def test_pipeline_read_coverage_dual_retry_and_after(dl, repo, monkeypatch, caps
     # 2. Dual: сторона A 50% (git_diff=0, 1 ctx), сторона B 0% (git_diff=2, 3 ctx) -> warning для A, агрегация A + max(ctx)=3
     for i in range(3):
         (repo / f"c{i}.txt").write_text("c\n")
-    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "add", "c0.txt", "c1.txt", "c2.txt")
+    sh(repo, "git", "commit", "-qm", "add context files")
+    base = sh(repo, "git", "rev-parse", "HEAD").strip()
+    sh(repo, "git", "add", "big.txt")
     sh(repo, "git", "commit", "-qm", "commit big")
-    base = sh(repo, "git", "rev-parse", "HEAD~1").strip()
 
     monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
     monkeypatch.setattr(dl, "REVIEW_MODELS", ["claude:m1", "agy:m2"])
@@ -7938,6 +7940,55 @@ def test_is_full_check_compound_shell_short_commands_and_pytest_selectors(dl, mo
     assert not dl.is_full_check("exit 1")
     monkeypatch.setattr(dl, "CHECK_CMD", "make ci")
     assert dl.is_full_check("bash -c 'make ci'")
+
+
+def test_is_full_check_wrappers_check_sh_clippy_and_single_package_cargo(dl, monkeypatch):
+    # Wrapper check_cmd (bash scripts/check.sh / ./scripts/check.sh) не содержит буквальных cargo/pytest
+    for wrapper in ("bash scripts/check.sh", "./scripts/check.sh"):
+        monkeypatch.setattr(dl, "CHECK_CMD", wrapper)
+        assert dl.is_full_check("timeout -s KILL 120 cargo clippy --all-targets -- -D warnings")
+        assert dl.is_full_check("timeout -s KILL 120 RUST_BACKTRACE=1 cargo clippy -- -D warnings")
+        assert dl.is_full_check("timeout --kill-after=10 --signal=TERM 60 cargo clippy --workspace --all-targets -- -D warnings")
+        assert dl.is_full_check("RUST_BACKTRACE=1 cargo test --locked")
+        assert dl.is_full_check("env -u FOO -C . cargo nextest run")
+        assert dl.is_full_check("env --unset=FOO --chdir=. -i -- RUST_LOG=info cargo test")
+        assert dl.is_full_check("env -S 'FOO=1' timeout -k 5 30 pytest -q")
+        assert dl.is_full_check("env -S 'RUST_BACKTRACE=1 cargo test'")
+        assert dl.is_full_check("timeout 120 bash -c 'cargo clippy --all-targets -- -D warnings'")
+        assert dl.is_full_check("RUST_BACKTRACE=1 sh -c 'cargo test'")
+        assert dl.is_full_check("env -u RUSTFLAGS bash -c 'pytest -q'")
+        assert dl.is_full_check("pytest -q")
+        assert dl.is_full_check("cargo test")
+        assert dl.is_full_check("cargo nextest run")
+        assert dl.is_full_check("cargo test -- --nocapture")
+        assert dl.is_full_check("cargo clippy")
+
+        # Точечные и модифицирующие команды не засчитываются
+        assert not dl.is_full_check("cargo clippy -p my-crate --all-targets -- -D warnings")
+        assert not dl.is_full_check("cargo clippy --package=my-crate -- -D warnings")
+        assert not dl.is_full_check("cargo clippy --lib -- -D warnings")
+        assert not dl.is_full_check("cargo clippy --bin app -- -D warnings")
+        assert not dl.is_full_check("cargo clippy --fix")
+        assert not dl.is_full_check("cargo clippy --fix --allow-dirty")
+        assert not dl.is_full_check("cargo test -p ads-flow test_bar")
+        assert not dl.is_full_check("cargo test my_test_name")
+        assert not dl.is_full_check("cargo test -- my_test_name")
+        assert not dl.is_full_check("cargo nextest run my_test_name")
+        assert not dl.is_full_check("pytest tests/test_one.py -k foo")
+        assert not dl.is_full_check("timeout -s KILL 120 cargo clippy -p my-crate -- -D warnings")
+        assert not dl.is_full_check("env -u FOO cargo test my_test_name")
+        assert not dl.is_full_check("timeout -s KILL 120 pytest tests/test_one.py")
+        # env с переключением каталога != "." не считается полной проверкой
+        assert not dl.is_full_check("env -C crates/foo cargo test")
+        assert not dl.is_full_check("env -Ccrates/foo cargo test")
+        assert not dl.is_full_check("env --chdir crates/foo cargo clippy -- -D warnings")
+        assert not dl.is_full_check("env --chdir=sub pytest -q")
+        assert not dl.is_full_check("env --chdir= pytest -q")
+        assert not dl.is_full_check('env -C "" cargo test')
+        assert not dl.is_full_check("env -iCcrates/foo cargo test")
+        assert not dl.is_full_check("env -iC crates/foo cargo test")
+        assert not dl.is_full_check("env -C sub bash -c 'cargo test'")
+        assert not dl.is_full_check('env -S "-C sub cargo test"')
 
 
 def test_forbidden_ignore_all_three_transports_and_check_scope(dl, repo, monkeypatch):
@@ -8377,6 +8428,184 @@ def test_compute_read_coverage_merges_agy_recovery_logs(dl, repo, tmp_path, monk
     assert not any("предупреждение:" in m for m in logged)
 
 
+def test_compute_read_coverage_new_text_files_from_root(dl, repo, tmp_path, monkeypatch):
+    # Существующий контекстный файл и цель для симлинка
+    ctx_file = repo / "ctx.py"
+    ctx_file.write_text("CTX = 1\n")
+    dl.git("add", "ctx.py")
+    dl.git("commit", "-m", "add ctx")
+
+    # 4 новых текстовых файла (100644), 1 пустой, 1 бинарный, 1 новый симлинк (120000)
+    f_a = repo / "src" / "new_a.py"
+    f_a.parent.mkdir(parents=True, exist_ok=True)
+    f_a.write_text("".join(f"a_line_{i}\n" for i in range(1, 121)))
+
+    f_one = repo / "docs" / "one line.txt"
+    f_one.parent.mkdir(parents=True, exist_ok=True)
+    f_one.write_text("only one line\n")
+
+    f_no_nl = repo / "src" / "no_nl.py"
+    f_no_nl.write_text("\n".join(f"n_line_{i}" for i in range(1, 51)))  # без хвостового \n
+
+    f_space = repo / "src" / "with space" / "new_b.py"
+    f_space.parent.mkdir(parents=True, exist_ok=True)
+    f_space.write_text("".join(f"b_line_{i}\n" for i in range(1, 121)))
+
+    f_empty = repo / "zzz_empty.txt"
+    f_empty.write_text("")
+    f_bin = repo / "zzz_bin.dat"
+    f_bin.write_bytes(b"\x00\x01\x02\x03\xff\xfe")
+    f_link = repo / "zzz_link.txt"
+    f_link.symlink_to("ctx.py")
+
+    dl.git("add", ".")
+    patch_text = dl.git("diff", "--cached")
+    assert "new file mode 100644" in patch_text
+    assert "@@ -0,0 +1 @@" in patch_text
+    assert "\\ No newline at end of file" in patch_text
+    assert "Binary files" in patch_text
+    assert "new file mode 120000" in patch_text
+    assert "+++ b/docs/one line.txt" in patch_text
+
+    run_dir = tmp_path / "run-new-files"
+    run_dir.mkdir()
+    patch_p = run_dir / "delta-0.patch"
+    patch_p.write_text(patch_text)
+    patch_lines = len(patch_text.splitlines())
+
+    # 1. agy: читает первые 100 строк delta-0.patch + все 4 новых текстовых файла целиком + ctx.py
+    agy_raw = run_dir / "review-1.raw.json"
+    agy_events = [
+        {"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 1, "EndLine": 100}}}},
+        {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(f_a), "StartLine": 1, "EndLine": 200}}}},
+        {"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(f_one), "StartLine": 1, "EndLine": 50}}}},
+        {"event": "step_update", "step_update": {"step_index": 4, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(f_no_nl), "StartLine": 1, "EndLine": 100}}}},
+        {"event": "step_update", "step_update": {"step_index": 5, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(f_space), "StartLine": 1, "EndLine": 200}}}},
+        {"event": "step_update", "step_update": {"step_index": 6, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(ctx_file), "StartLine": 1, "EndLine": 10}}}},
+    ]
+    agy_raw.write_text("\n".join(json.dumps(e) for e in agy_events) + "\n")
+    cov_agy = dl.compute_read_coverage(agy_raw, patch_p, "agy")
+    assert cov_agy["patch_lines"] == patch_lines
+    assert cov_agy["context_reads"] == 1  # только ctx.py, не 4 новых файла
+    assert cov_agy["ratio"] >= 0.95
+
+    # _record_read_coverage не выводит ложного предупреждения при COVERAGE: full
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    dl.RUN["verdicts"] = [{"round": 1, "verdict": "APPROVE", "coverage": "full"}]
+    logged = []
+    monkeypatch.setattr(dl, "log", logged.append)
+    dl._record_read_coverage(run_dir, patch_p, gap=False)
+    assert dl.RUN["verdicts"][0]["read_coverage"]["ratio"] >= 0.95
+    assert dl.RUN["verdicts"][0]["read_coverage"]["context_reads"] == 1
+    assert not any("предупреждение:" in m for m in logged)
+
+    # 2. claude: читает только 4 новых текстовых файла целиком + симлинк zzz_link.txt (который не засчитывается как патч)
+    # Ожидаем точное покрытие: 6 заголовочных строк на каждый файл + строки контента + 1 строка "\ No newline"
+    expected_4_files_lines = (6 + 120) + (6 + 1) + (6 + 50 + 1) + (6 + 120)
+    claude_raw = run_dir / "c.raw.json"
+    claude_events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": str(f_a)}},
+            {"type": "tool_use", "id": "2", "name": "Read", "input": {"file_path": str(f_one)}},
+            {"type": "tool_use", "id": "3", "name": "Read", "input": {"file_path": str(f_no_nl)}},
+            {"type": "tool_use", "id": "4", "name": "Read", "input": {"file_path": str(f_space)}},
+            {"type": "tool_use", "id": "5", "name": "Read", "input": {"file_path": str(f_link)}},
+        ]}},
+    ]
+    claude_raw.write_text("\n".join(json.dumps(e) for e in claude_events) + "\n")
+    cov_claude = dl.compute_read_coverage(claude_raw, patch_p, "claude")
+    assert cov_claude["read_lines"] == expected_4_files_lines
+    assert cov_claude["context_reads"] == 1  # zzz_link.txt -> ctx.py, новые файлы не в context_reads
+
+    # 3. opencode: частичные чтения (без заголовков при offset>1, с заголовками при offset=1, с \ No newline только при EOF)
+    oc_raw = run_dir / "o.jsonl"
+    oc_events = [
+        # Середина f_a (строки 10..20 = 11 строк, без заголовков)
+        {"part": {"id": "p1", "type": "tool", "tool": "read",
+                  "state": {"input": {"filePath": "src/new_a.py", "offset": 10, "limit": 11}}}},
+        # Начало f_no_nl (строки 1..10 = 6 заголовочных + 10 строк, без \ No newline)
+        {"part": {"id": "p2", "type": "tool", "tool": "read",
+                  "state": {"input": {"filePath": "src/no_nl.py", "offset": 1, "limit": 10}}}},
+        # Конец f_no_nl (строки 45..50 = 6 строк + 1 строка \ No newline)
+        {"part": {"id": "p3", "type": "tool", "tool": "read",
+                  "state": {"input": {"filePath": "src/no_nl.py", "offset": 45, "limit": 10}}}},
+    ]
+    oc_raw.write_text("\n".join(json.dumps(e) for e in oc_events) + "\n")
+    cov_oc = dl.compute_read_coverage(oc_raw, patch_p, "opencode")
+    assert cov_oc["read_lines"] == 11 + (6 + 10) + (6 + 1)
+    assert cov_oc["context_reads"] == 0
+
+    # 4. Чтение f_empty, f_bin и изменённого (не нового) файла — идут в context_reads, а не в read_lines;
+    #    плюс проверка gitlink (160000), усечённого ханка @@ -0,0 +1,20 @@ перед следующим diff --git и +++ b/.
+    edge_patch = run_dir / "edge.patch"
+    f_edge_next = repo / "src" / "edge_next.py"
+    f_edge_next.write_text("x = 1\ny = 2\n")
+    edge_patch.write_text(
+        "diff --git a/ctx.py b/ctx.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/ctx.py\n"
+        "+++ b/ctx.py\n"
+        "@@ -1 +1,2 @@\n"
+        " CTX = 1\n"
+        "+CTX = 2\n"
+        "diff --git a/submod b/submod\n"
+        "new file mode 160000\n"
+        "index 0000000..1234567\n"
+        "--- /dev/null\n"
+        "+++ b/submod\n"
+        "@@ -0,0 +1 @@\n"
+        "+Subproject commit 1234567890abcdef1234567890abcdef12345678\n"
+        "diff --git a/dot b/.\n"
+        "new file mode 100644\n"
+        "index 0000000..abcdef1\n"
+        "--- /dev/null\n"
+        "+++ b/.\n"
+        "@@ -0,0 +1 @@\n"
+        "+dot\n"
+        "diff --git a/trunc.py b/trunc.py\n"
+        "new file mode 100644\n"
+        "index 0000000..abcdef2\n"
+        "--- /dev/null\n"
+        "+++ b/trunc.py\n"
+        "@@ -0,0 +1,20 @@\n"
+        "+line1\n"
+        "+line2\n"
+        "diff --git a/src/edge_next.py b/src/edge_next.py\n"
+        "new file mode 100644\n"
+        "index 0000000..abcdef3\n"
+        "--- /dev/null\n"
+        "+++ b/src/edge_next.py\n"
+        "@@ -0,0 +1,2 @@\n"
+        "+x = 1\n"
+        "+y = 2\n"
+    )
+    edge_parsed = dl._parse_new_text_files_in_patch(edge_patch.read_text().splitlines(), repo.resolve())
+    assert repo.resolve() not in edge_parsed
+    assert (repo / "submod").resolve() not in edge_parsed
+    assert f_edge_next.resolve() in edge_parsed
+    assert edge_parsed[f_edge_next.resolve()][2] == 2
+
+    edge_raw = run_dir / "edge.raw.json"
+    edge_raw.write_text(json.dumps({
+        "type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": str(f_empty)}},
+            {"type": "tool_use", "id": "2", "name": "Read", "input": {"file_path": str(f_bin)}},
+            {"type": "tool_use", "id": "3", "name": "Read", "input": {"file_path": str(ctx_file)}},
+            {"type": "tool_use", "id": "4", "name": "Read", "input": {"file_path": str(f_edge_next)}},
+        ]},
+    }) + "\n")
+    cov_edge = dl.compute_read_coverage(edge_raw, edge_patch, "claude")
+    assert cov_edge["read_lines"] == 6 + 2  # только f_edge_next (6 заголовков + 2 строки)
+    assert cov_edge["context_reads"] == 3  # f_empty, f_bin, ctx_file (изменённый)
+
+
 # ---------- параллельные worktree: поджурнал RUNS/wt, RW-замки, serialize_checks ----------
 
 def test_run_lock_parallel_linked_worktrees_and_main_conflict(dl, repo, tmp_path, monkeypatch, capsys):
@@ -8653,13 +8882,17 @@ def test_wt_ledger_run_path_latest_run_and_leftovers(dl, repo, tmp_path, monkeyp
     # Симлинковый каталог слота RUNS/wt/evil-slot не разрешается по короткому имени слота
     assert dl.resolve_run_dir("evil-slot") == (repo / "evil-slot").resolve()
 
-    # leftovers по короткому имени слота и без аргументов
-    dl.leftovers(types.SimpleNamespace(runs=["pkt-1"], since=None))
-    out_slot = capsys.readouterr().out
-    assert "поправить стиль" in out_slot
+    # leftovers без аргументов игнорирует симлинки, а явный runs=["pkt-1"] при симлинке на последнем запуске -> EXIT_SAFETY
     dl.leftovers(types.SimpleNamespace(runs=[], since=None))
     out_all = capsys.readouterr().out
     assert "поправить стиль" in out_all and "evil" not in out_all
+    with pytest.raises(SystemExit) as exc_wt_sym:
+        dl.leftovers(types.SimpleNamespace(runs=["pkt-1"], since=None))
+    assert exc_wt_sym.value.code == dl.EXIT_SAFETY
+    (wt_slot_dir / "20990101-000000-sym").unlink()
+    dl.leftovers(types.SimpleNamespace(runs=["pkt-1"], since=None))
+    out_slot = capsys.readouterr().out
+    assert "поправить стиль" in out_slot
 
 
 def test_wt_ledger_aggregates_in_spent_and_stats_ignoring_symlinks(dl, repo, tmp_path, capsys):
@@ -13990,3 +14223,1355 @@ def test_run_ndjson_stream_early_cancel_closes_pipes(dl, repo, tmp_path, monkeyp
     assert proc.stdin.closed
     assert proc.stdout.closed
     assert proc.stderr.closed
+
+
+# ---------- 1.1 worktree_reflink_dirs, _rmtree_writable, init autodetect, CoW tip ----------
+
+def test_worktree_reflink_dirs_config_validation_and_env(dl, repo, monkeypatch, capsys):
+    assert dl.DEFAULTS["worktree_reflink_dirs"] == []
+    assert "WORKTREE_REFLINK_DIRS" in dl._CONFIG_GLOBALS
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+
+    # Валидные пути, нормализация хвостового '/', валидность 'foo..bar' и несуществующих/симлинковых путей в load_config
+    (repo / "link_dir").symlink_to(repo / "nonexistent_target")
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\n'
+        'worktree_reflink_dirs = ["target/", "foo..bar", "sub/cache///", "link_dir", "missing_dir"]\n'
+    )
+    cfg = dl.load_config()
+    assert cfg["worktree_reflink_dirs"] == ["target", "foo..bar", "sub/cache", "link_dir", "missing_dir"]
+    dl.apply_config(cfg, discover_mcp=False)
+    assert dl.WORKTREE_REFLINK_DIRS == ["target", "foo..bar", "sub/cache", "link_dir", "missing_dir"]
+
+    # Вывод в config_cmd (текст и --json)
+    assert dl.config_cmd(types.SimpleNamespace(as_json=False)) == 0
+    txt_out = capsys.readouterr().out
+    assert "worktree_reflink_dirs: target, foo..bar, sub/cache, link_dir, missing_dir" in txt_out
+
+    assert dl.config_cmd(types.SimpleNamespace(as_json=True)) == 0
+    json_data = json.loads(capsys.readouterr().out)
+    assert json_data["worktree_reflink_dirs"] == ["target", "foo..bar", "sub/cache", "link_dir", "missing_dir"]
+
+    # Переопределение через LLM_LOOP_WORKTREE_REFLINK_DIRS (CSV и JSON)
+    monkeypatch.setenv("LLM_LOOP_WORKTREE_REFLINK_DIRS", "target/, foo..bar")
+    assert dl.load_config()["worktree_reflink_dirs"] == ["target", "foo..bar"]
+    monkeypatch.setenv("LLM_LOOP_WORKTREE_REFLINK_DIRS", '["build/", "out/cache/"]')
+    assert dl.load_config()["worktree_reflink_dirs"] == ["build", "out/cache"]
+    monkeypatch.delenv("LLM_LOOP_WORKTREE_REFLINK_DIRS")
+
+    # Невалидные пути -> код 64
+    for bad in ("", "   ", "/", "/tmp/x", "../escape", "a/../b", "a/..", r"a\b", ".", "./", ".git", ".git/objects", "vendor/sub/.git", "a\x00b"):
+        (repo / ".llm-loop.toml").write_text(
+            f'check_cmd = "true"\nworktree_reflink_dirs = {json.dumps([bad])}\n'
+        )
+        with pytest.raises(SystemExit) as exc:
+            dl.load_config()
+        assert exc.value.code == dl.EXIT_USAGE, f"ожидался код 64 для {bad!r}"
+
+
+def test_rmtree_writable_removes_readonly_without_chmod_on_symlink_target(dl, tmp_path):
+    outside_file = tmp_path / "outside-ro.txt"
+    outside_file.write_text("secret\n")
+    outside_file.chmod(0o400)
+    outside_dir = tmp_path / "outside-ro-dir"
+    outside_dir.mkdir()
+    outside_dir.chmod(0o500)
+
+    tree = tmp_path / "tree"
+    sub = tree / "ro-sub"
+    sub.mkdir(parents=True)
+    ro_file = sub / "ro.txt"
+    ro_file.write_text("data\n")
+    ro_file.chmod(0o400)
+    (sub / "link-file").symlink_to(outside_file)
+    (sub / "link-dir").symlink_to(outside_dir)
+    sub.chmod(0o500)
+    tree.chmod(0o500)
+
+    try:
+        dl._rmtree_writable(tree)
+        assert not tree.exists()
+        assert outside_file.exists()
+        assert (outside_file.stat().st_mode & 0o777) == 0o400
+        assert outside_dir.exists()
+        assert (outside_dir.stat().st_mode & 0o777) == 0o500
+
+        # refuse_root_symlink=True отклоняет симлинк в корне с ELOOP
+        root_sym = tmp_path / "root-sym"
+        root_sym.symlink_to(outside_dir)
+        with pytest.raises(OSError) as exc_eloop:
+            dl._rmtree_writable(root_sym, refuse_root_symlink=True)
+        assert exc_eloop.value.errno == dl.errno.ELOOP
+        assert root_sym.is_symlink()
+        root_sym.unlink()
+    finally:
+        outside_file.chmod(0o600)
+        outside_dir.chmod(0o700)
+
+
+def test_worktree_reflink_dirs_clone_and_reuse_skip(dl, repo, tmp_path, monkeypatch):
+    (repo / ".gitignore").write_text(GITIGNORE + "target/\n")
+    sh(repo, "git", "add", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "ignore target")
+    (repo / "target").mkdir()
+    (repo / "target" / "artifact.bin").write_text("compiled\n")
+
+    cp_calls = []
+    lock_checks = {}
+    real_popen = dl.subprocess.Popen
+
+    def fake_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            cp_calls.append(list(cmd))
+            # Проверяем замки во время reflink: llm-loop-wt.lock свободен, <wt-lock> занят
+            wt_meta_lock = dl.git_common_dir(repo) / "llm-loop-wt.lock"
+            fd_meta = os.open(str(wt_meta_lock), os.O_RDWR)
+            try:
+                dl.fcntl.flock(fd_meta, dl.fcntl.LOCK_EX | dl.fcntl.LOCK_NB)
+                lock_checks["meta_free"] = True
+                dl.fcntl.flock(fd_meta, dl.fcntl.LOCK_UN)
+            finally:
+                os.close(fd_meta)
+            wt_slot_lock = dl._worktree_lock_path()
+            fd_slot = os.open(str(wt_slot_lock), os.O_RDWR)
+            try:
+                with pytest.raises(BlockingIOError):
+                    dl.fcntl.flock(fd_slot, dl.fcntl.LOCK_EX | dl.fcntl.LOCK_NB)
+                lock_checks["slot_held"] = True
+            finally:
+                os.close(fd_slot)
+            src_p, dst_p = Path(cmd[5]), Path(cmd[6])
+            shutil.copytree(src_p, dst_p)
+            return real_popen([dl.sys.executable, "-c", "pass"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["target"])
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"{tag}\n"), lambda tag: APPROVE)
+
+    assert dl.run(ns(worktree="pkt-reflink", task="t1")) == dl.EXIT_PASS
+    assert len(cp_calls) == 1
+    assert lock_checks == {"meta_free": True, "slot_held": True}
+    wt = dl.worktrees_root() / "pkt-reflink" / repo.name
+    assert (wt / "target" / "artifact.bin").read_text() == "compiled\n"
+
+    # Переиспользование слота с --allow-dirty и --skip-impl пропускает reflink
+    assert dl.run(ns(worktree="pkt-reflink", task="t2", allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    assert dl.run(ns(worktree="pkt-reflink", task="t3", skip_impl=True, base="HEAD")) == dl.EXIT_PASS
+    assert len(cp_calls) == 1
+
+
+def test_worktree_reflink_dirs_skips_symlinks_existing_dst_and_unignored(dl, repo, tmp_path, monkeypatch, capsys):
+    (repo / ".gitignore").write_text(GITIGNORE + "sym_src\nmissing_src/\nexisting_dst/\n")
+    (repo / "tracked_dir").mkdir()
+    (repo / "tracked_dir" / "f.txt").write_text("tracked\n")
+    (repo / "existing_dst").mkdir()
+    (repo / "existing_dst" / "keep.txt").write_text("k\n")
+    sh(repo, "git", "add", ".gitignore", "tracked_dir/f.txt")
+    sh(repo, "git", "commit", "-qm", "setup skip cases")
+
+    real_dir = tmp_path.parent / f"{tmp_path.name}-real-outside"
+    real_dir.mkdir(exist_ok=True)
+    (repo / "sym_src").symlink_to(real_dir)
+
+    cp_calls = []
+    real_popen = dl.subprocess.Popen
+
+    def spy_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            cp_calls.append(list(cmd))
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", spy_popen)
+    # tracked_dir не в .gitignore, sym_src — симлинк, missing_src — не существует
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["sym_src", "missing_src", "tracked_dir"])
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("ok\n"), lambda tag: APPROVE)
+
+    assert dl.run(ns(worktree="pkt-skips", task="t")) == dl.EXIT_PASS
+    err = capsys.readouterr().err
+    assert cp_calls == []
+    assert "sym_src" in err and "симлинк в пути источника" in err
+    assert "missing_src" in err and "каталог не существует" in err
+    assert "tracked_dir" in err and "не в .gitignore" in err
+
+    # Существующий dst и симлинковый dst в wt тоже пропускаются с предупреждением в stderr
+    wt = dl.worktrees_root() / "pkt-skips" / repo.name
+    (wt / "existing_dst").mkdir()
+    (wt / "existing_dst" / "old.txt").write_text("old\n")
+    (repo / ".gitignore").write_text(GITIGNORE + "sym_src/\nmissing_src/\nexisting_dst/\nsym_dst/\n")
+    (repo / "sym_dst").mkdir()
+    (wt / "sym_dst").symlink_to(real_dir)
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["existing_dst", "sym_dst"])
+    assert dl._run_worktree_reflink_dirs(wt) is False
+    err2 = capsys.readouterr().err
+    assert cp_calls == []
+    assert "existing_dst" in err2 and "путь назначения уже существует" in err2
+    assert "sym_dst" in err2 and "симлинк в пути назначения" in err2
+    assert (wt / "existing_dst" / "old.txt").read_text() == "old\n"
+
+
+def test_worktree_reflink_dirs_failure_cleanup_timeout_sigterm_and_dirty_tree(dl, repo, tmp_path, monkeypatch, capsys):
+    (repo / ".gitignore").write_text(GITIGNORE + "target/\n")
+    sh(repo, "git", "add", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "ignore target")
+    (repo / "target").mkdir()
+    (repo / "target" / "a.o").write_text("obj\n")
+
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["target"])
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "")
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("ok\n"), lambda tag: APPROVE)
+    real_popen = dl.subprocess.Popen
+
+    # 1) rc != 0 -> очистка неполного read-only dst без chmod цели симлинка + заметка + продолжение
+    outside_ro = tmp_path.parent / f"{tmp_path.name}-outside-keep-ro.txt"
+    outside_ro.write_text("keep\n")
+    outside_ro.chmod(0o400)
+
+    def fail_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            dst_p = Path(cmd[6])
+            sub = dst_p / "ro"
+            sub.mkdir(parents=True)
+            f = sub / "part.o"
+            f.write_text("partial\n")
+            f.chmod(0o400)
+            (sub / "ext-link").symlink_to(outside_ro)
+            sub.chmod(0o500)
+            return real_popen([dl.sys.executable, "-c", "import sys; sys.exit(1)"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    try:
+        monkeypatch.setattr(dl.subprocess, "Popen", fail_cp_popen)
+        assert dl.run(ns(worktree="pkt-reflink-fail", task="t1")) == dl.EXIT_PASS
+        err = capsys.readouterr().err
+        assert "CoW reflink недоступен для target, пропущено" in err
+        wt_fail = dl.worktrees_root() / "pkt-reflink-fail" / repo.name
+        assert not (wt_fail / "target").exists()
+        assert (outside_ro.stat().st_mode & 0o777) == 0o400
+    finally:
+        outside_ro.chmod(0o600)
+
+    # 2) FileNotFoundError -> заметка + продолжение
+    def missing_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            raise FileNotFoundError("cp")
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", missing_cp_popen)
+    assert dl.run(ns(worktree="pkt-reflink-nocp", task="t2")) == dl.EXIT_PASS
+    assert "CoW reflink недоступен для target, пропущено" in capsys.readouterr().err
+
+    # 3) TimeoutExpired -> убийство группы, откат слота, EXIT_INFRA (2)
+    def slow_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            return real_popen([dl.sys.executable, "-c", "import time; time.sleep(10)"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    monkeypatch.setattr(dl.subprocess, "Popen", slow_cp_popen)
+    assert dl.run(ns(worktree="pkt-reflink-timeout", task="t3")) == dl.EXIT_INFRA
+    err_to = capsys.readouterr().err
+    assert "worktree_reflink_dirs" in err_to and "check_timeout" in err_to
+    assert not (dl.worktrees_root() / "pkt-reflink-timeout").exists()
+    assert not (dl.RUNS / "wt" / "pkt-reflink-timeout").exists()
+
+    # 4) SIGTERM -> откат слота, EXIT_INFRA (2), восстановление обработчика SIGTERM
+    prev_sigterm = dl.signal.getsignal(dl.signal.SIGTERM)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 10)
+
+    def sigterm_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            return real_popen(
+                [dl.sys.executable, "-c", f"import os, signal, time; time.sleep(0.05); os.kill({os.getpid()}, signal.SIGTERM); time.sleep(10)"],
+                *a, **kw,
+            )
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", sigterm_cp_popen)
+    assert dl.run(ns(worktree="pkt-reflink-sigterm", task="t4")) == dl.EXIT_INFRA
+    assert dl.signal.getsignal(dl.signal.SIGTERM) == prev_sigterm
+    assert not (dl.worktrees_root() / "pkt-reflink-sigterm").exists()
+    assert not (dl.RUNS / "wt" / "pkt-reflink-sigterm").exists()
+
+    # 5) Загрязнение дерева после reflink при пустом worktree_setup_cmd -> откат слота, EXIT_INFRA (2)
+    def dirty_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            dst_p = Path(cmd[6])
+            dst_p.mkdir(parents=True, exist_ok=True)
+            (dst_p.parent / "untracked-by-reflink.txt").write_text("dirty\n")
+            return real_popen([dl.sys.executable, "-c", "pass"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", dirty_cp_popen)
+    assert dl.run(ns(worktree="pkt-reflink-dirty", task="t5")) == dl.EXIT_INFRA
+    assert "untracked-by-reflink.txt" in capsys.readouterr().err
+    assert not (dl.worktrees_root() / "pkt-reflink-dirty").exists()
+    assert not (dl.RUNS / "wt" / "pkt-reflink-dirty").exists()
+
+
+def test_init_autodetects_cargo_reflink_on_btrfs_without_creating_home_dirs(dl, repo, tmp_path, monkeypatch):
+    # CONFIG_TEMPLATE сохраняет {check_line} единственным плейсхолдером
+    rendered = dl.CONFIG_TEMPLATE.format(check_line='check_cmd = "cargo test"')
+    assert "# worktree_reflink_dirs = []" in rendered
+
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+    home_root = tmp_path.parent / f"{tmp_path.name}-home-root"
+    home_root.mkdir(exist_ok=True)
+    fake_home = home_root / "uncreated-home" / "nested" / "state"
+    monkeypatch.setenv("LLM_LOOP_HOME", str(fake_home))
+
+    real_run = dl.subprocess.run
+    cp_calls = []
+
+    def cp_ok_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "--reflink=always", "--"]:
+            cp_calls.append(list(cmd))
+            return types.SimpleNamespace(returncode=0)
+        return real_run(cmd, *a, **kw)
+
+    def cp_fail_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "--reflink=always", "--"]:
+            cp_calls.append(list(cmd))
+            return types.SimpleNamespace(returncode=1)
+        return real_run(cmd, *a, **kw)
+
+    # 1) Multi-subvolume Btrfs: разные st_dev, но /proc/self/mountinfo подтверждает общий btrfs-раздел; $HOME не создаётся
+    real_stat = dl.os.stat
+    repo_res = repo.resolve()
+    home_root_res = home_root.resolve()
+
+    def multi_subvol_stat(path, *a, **kw):
+        st = real_stat(path, *a, **kw)
+        try:
+            p = Path(os.path.realpath(os.fspath(path)))
+        except (OSError, TypeError):
+            return st
+        if p == repo_res:
+            vals = list(st)
+            vals[2] = 101
+            return os.stat_result(vals)
+        if p == home_root_res:
+            vals = list(st)
+            vals[2] = 202
+            return os.stat_result(vals)
+        return st
+
+    mountinfo_btrfs = (
+        f"10 1 0:101 /@work {repo_res} rw - btrfs /dev/sda5 rw,subvol=/@work\n"
+        f"11 1 0:202 /@home {home_root_res} rw - btrfs /dev/sda5 rw,subvol=/@home\n"
+    )
+    monkeypatch.setattr(dl.os, "stat", multi_subvol_stat)
+    monkeypatch.setattr(dl, "_read_mountinfo", lambda: mountinfo_btrfs)
+    monkeypatch.setattr(dl.subprocess, "run", cp_ok_run)
+
+    assert dl.init(types.SimpleNamespace(check_cmd=None)) == 0
+    assert len(cp_calls) == 1
+    assert Path(cp_calls[0][-1]).parent == dl.git_common_dir()
+    assert not Path(cp_calls[0][-1]).exists()
+    assert not (home_root / "uncreated-home").exists()
+    text = (repo / ".llm-loop.toml").read_text()
+    assert 'worktree_reflink_dirs = ["target"]' in text
+    assert dl.load_config()["worktree_reflink_dirs"] == ["target"]
+
+    # 2) Разные тома -> без автоактивации (0 вызовов cp)
+    cp_calls.clear()
+    (repo / ".llm-loop.toml").unlink()
+    mountinfo_diff = (
+        f"10 1 8:1 / {repo_res} rw - btrfs /dev/sda1 rw\n"
+        f"11 1 8:2 / {home_root_res} rw - btrfs /dev/sdb1 rw\n"
+    )
+    monkeypatch.setattr(dl, "_read_mountinfo", lambda: mountinfo_diff)
+    assert dl.init(types.SimpleNamespace(check_cmd=None)) == 0
+    assert cp_calls == []
+    assert not (home_root / "uncreated-home").exists()
+    assert "# worktree_reflink_dirs = []" in (repo / ".llm-loop.toml").read_text()
+
+    # 3) Один том, но cp --reflink=always возвращает ошибку (не-CoW ФС) -> без автоактивации (1 вызов cp)
+    cp_calls.clear()
+    (repo / ".llm-loop.toml").unlink()
+    monkeypatch.setattr(dl.os, "stat", real_stat)
+    monkeypatch.setattr(dl.subprocess, "run", cp_fail_run)
+    assert dl.init(types.SimpleNamespace(check_cmd=None)) == 0
+    assert len(cp_calls) == 1
+    assert "# worktree_reflink_dirs = []" in (repo / ".llm-loop.toml").read_text()
+
+
+def test_cow_reflink_tip_in_config_and_run_worktree(dl, repo, tmp_path, monkeypatch, capsys):
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+    (repo / ".gitignore").write_text(GITIGNORE + "target/\n")
+    sh(repo, "git", "add", "Cargo.toml", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "add cargo")
+    (repo / "target").mkdir()
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", [])
+
+    repo_res = repo.resolve()
+    state_anc = dl._nearest_existing_ancestor(dl.state_home()).resolve()
+    mountinfo_btrfs = (
+        f"10 1 0:101 /@work {repo_res} rw - btrfs /dev/sda5 rw\n"
+        f"11 1 0:202 /@home {state_anc} rw - btrfs /dev/sda5 rw\n"
+    )
+    mountinfo_ext4 = (
+        f"10 1 8:1 / {repo_res} rw - ext4 /dev/sda1 rw\n"
+        f"11 1 8:1 / {state_anc} rw - ext4 /dev/sda1 rw\n"
+    )
+
+    # config на CoW -> подсказка в stderr
+    monkeypatch.setattr(dl, "_read_mountinfo", lambda: mountinfo_btrfs)
+    assert dl.config_cmd(types.SimpleNamespace(as_json=False)) == 0
+    out_btrfs = capsys.readouterr()
+    assert 'worktree_reflink_dirs = ["target"]' in out_btrfs.err
+
+    # config --json на CoW -> без подсказки
+    assert dl.config_cmd(types.SimpleNamespace(as_json=True)) == 0
+    out_json = capsys.readouterr()
+    assert out_json.err == ""
+    assert "worktree_reflink_dirs" in json.loads(out_json.out)
+
+    # config на ext4 -> без подсказки
+    monkeypatch.setattr(dl, "_read_mountinfo", lambda: mountinfo_ext4)
+    assert dl.config_cmd(types.SimpleNamespace(as_json=False)) == 0
+    assert capsys.readouterr().err == ""
+
+    # run --worktree: на CoW печатает подсказку в stderr, на не-CoW не печатает
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("ok\n"), lambda tag: APPROVE)
+    monkeypatch.setattr(dl, "_supports_cow_reflink", lambda src, dst: True)
+    assert dl.run(ns(worktree="pkt-tip-cow", task="t1")) == dl.EXIT_PASS
+    assert 'worktree_reflink_dirs = ["target"]' in capsys.readouterr().err
+
+    monkeypatch.setattr(dl, "_supports_cow_reflink", lambda src, dst: False)
+    assert dl.run(ns(worktree="pkt-tip-nocow", task="t2")) == dl.EXIT_PASS
+    assert 'worktree_reflink_dirs = ["target"]' not in capsys.readouterr().err
+
+
+# ---------- 1.2 serialize_checks = "global" ----------
+
+def test_serialize_checks_global_config_env_queue_and_symlink(dl, repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+    monkeypatch.delenv("LLM_LOOP_SERIALIZE_CHECKS", raising=False)
+
+    # 1) TOML: true, false, "global" валидны; строки "true"/"false"/"1"/"0"/"bad" и int -> код 64
+    for raw_toml, expected in (
+        ("true", True),
+        ("false", False),
+        ('"global"', "global"),
+    ):
+        (repo / ".llm-loop.toml").write_text(f'check_cmd = "true"\nserialize_checks = {raw_toml}\n')
+        cfg = dl.load_config()
+        assert type(cfg["serialize_checks"]) is type(expected) and cfg["serialize_checks"] == expected
+
+    # config_cmd при "global": текст и --json
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.SERIALIZE_CHECKS == "global"
+    assert dl.config_cmd(types.SimpleNamespace(as_json=False)) == 0
+    assert "serialize_checks: global" in capsys.readouterr().out
+    assert dl.config_cmd(types.SimpleNamespace(as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["serialize_checks"] == "global"
+
+    for bad_toml in ('"true"', '"false"', '"1"', '"0"', '"GLOBAL"', '"bad"', "1"):
+        (repo / ".llm-loop.toml").write_text(f'check_cmd = "true"\nserialize_checks = {bad_toml}\n')
+        with pytest.raises(SystemExit) as exc:
+            dl.load_config()
+        assert exc.value.code == dl.EXIT_USAGE, f"ожидался код 64 для TOML {bad_toml}"
+
+    # 2) env LLM_LOOP_SERIALIZE_CHECKS
+    (repo / ".llm-loop.toml").write_text('check_cmd = "true"\n')
+    for raw_env, expected in (
+        ("1", True),
+        ("true", True),
+        (" True ", True),
+        ("0", False),
+        ("false", False),
+        (" FALSE ", False),
+        ("global", "global"),
+        (" Global ", "global"),
+    ):
+        monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", raw_env)
+        cfg = dl.load_config()
+        assert type(cfg["serialize_checks"]) is type(expected) and cfg["serialize_checks"] == expected
+
+    for bad_env in ("bad", "", "2", "yes"):
+        monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", bad_env)
+        with pytest.raises(SystemExit) as exc:
+            dl.load_config()
+        assert exc.value.code == dl.EXIT_USAGE, f"ожидался код 64 для env {bad_env!r}"
+    monkeypatch.delenv("LLM_LOOP_SERIALIZE_CHECKS", raising=False)
+
+    # 3) Ожидание очереди на общем state_home() / "checks.lock" с записью checks_wait без расхода CHECK_TIMEOUT
+    global_home = tmp_path.parent / f"{tmp_path.name}-global-lock-home"
+    monkeypatch.setenv("LLM_LOOP_HOME", str(global_home))
+    monkeypatch.setattr(dl, "SERIALIZE_CHECKS", "global")
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+
+    out1 = dl.RUNS / "chk-glob-1"
+    out1.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    rc1, _ = dl.checks_once(out1, "checks-0")
+    assert rc1 == 0
+    global_lock = global_home / "checks.lock"
+    assert global_lock.is_file()
+    assert not (dl.git_common_dir(repo) / "llm-loop-checks.lock").exists()
+    assert "checks_wait" not in dl.RUN["timings"]
+
+    holder = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, json, os, sys\n"
+            "p = sys.argv[1]\n"
+            "fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "os.ftruncate(fd, 0)\n"
+            "os.write(fd, json.dumps({'pid': os.getpid(), 'worktree': '/other-repo', 'run_dir': '/r', 'tag': 'checks-0'}).encode())\n"
+            "print('HELD', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "os.close(fd)\n"
+        ), str(global_lock)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    assert holder.stdout.readline().strip() == "HELD"
+    real_open_flock = dl._open_flock
+    release_timer = [None]
+    logged = []
+    monkeypatch.setattr(dl, "log", logged.append)
+
+    def _release_holder():
+        try:
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+            holder.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def _wrapped_open_flock(path, *a, **kw):
+        try:
+            return real_open_flock(path, *a, **kw)
+        except BlockingIOError:
+            if Path(path) == global_lock and release_timer[0] is None:
+                t = dl.threading.Timer(0.45, _release_holder)
+                t.daemon = True
+                release_timer[0] = t
+                t.start()
+            raise
+
+    monkeypatch.setattr(dl, "_open_flock", _wrapped_open_flock)
+    try:
+        out2 = dl.RUNS / "chk-glob-2"
+        out2.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        monkeypatch.setattr(dl, "CHECK_TIMEOUT", 0.4)
+        rc2, _ = dl.checks_once(out2, "checks-1")
+        assert rc2 == 0
+        assert dl.RUN["timings"].get("checks_wait", 0.0) >= 0.35
+        assert dl.RUN["checks_load"][-1]["s"] < 0.4
+        assert any("/other-repo" in m for m in logged)
+        assert not (dl.git_common_dir(repo) / "llm-loop-checks.lock").exists()
+    finally:
+        monkeypatch.setattr(dl, "_open_flock", real_open_flock)
+        if release_timer[0] is not None:
+            release_timer[0].cancel()
+        _release_holder()
+        holder.wait(timeout=5)
+
+    # 4) Симлинк и каталог на месте state_home() / "checks.lock" -> EXIT_SAFETY (3)
+    target_file = tmp_path / "symlink-target.lock"
+    target_file.write_text("x")
+    global_lock.unlink()
+    global_lock.symlink_to(target_file)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Stop) as exc_sym:
+        dl.checks_once(out2, "checks-2")
+    assert exc_sym.value.code == dl.EXIT_SAFETY
+
+    global_lock.unlink()
+    global_lock.mkdir()
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Stop) as exc_dir:
+        dl.checks_once(out2, "checks-3")
+    assert exc_dir.value.code == dl.EXIT_SAFETY
+
+
+# ---------- 1.3 timings.worktree_setup, timings.checks_commit / checks_commit_wait, stats() ----------
+
+def test_worktree_setup_timing_recorded_only_when_setup_runs(dl, repo, tmp_path, monkeypatch):
+    (repo / ".gitignore").write_text(GITIGNORE + "target/\n.env.test\n")
+    sh(repo, "git", "add", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "ignore setup artifacts")
+    (repo / "target").mkdir()
+    (repo / "target" / "a.o").write_text("obj\n")
+
+    real_popen = dl.subprocess.Popen
+
+    def slow_reflink_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            shutil.copytree(Path(cmd[5]), Path(cmd[6]))
+            return real_popen([dl.sys.executable, "-c", "import time; time.sleep(0.15)"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", slow_reflink_popen)
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["target"])
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "python3 -c 'import time; time.sleep(0.15)' && echo ok > .env.test")
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"{tag}\n"), lambda tag: APPROVE)
+
+    # 1) Новый слот с reflink + setup_cmd -> timings.worktree_setup в result.json и ledger.jsonl, total >= worktree_setup
+    assert dl.run(ns(worktree="pkt-t-setup", task="with setup")) == dl.EXIT_PASS
+    wt_runs = sorted((dl.RUNS / "wt" / "pkt-t-setup").glob("2*"))
+    res_with = json.loads((wt_runs[-1] / "result.json").read_text())
+    ledger_with = json.loads((dl.RUNS / "wt" / "pkt-t-setup" / "ledger.jsonl").read_text().splitlines()[-1])
+    assert "worktree_setup" in res_with["timings"]
+    assert res_with["timings"]["worktree_setup"] >= 0.2
+    assert res_with["timings"]["total"] >= res_with["timings"]["worktree_setup"]
+    assert ledger_with["timings"]["worktree_setup"] == res_with["timings"]["worktree_setup"]
+    assert ledger_with["timings"]["total"] >= ledger_with["timings"]["worktree_setup"]
+
+    # 2) Переиспользование слота (--allow-dirty) -> worktree_setup отсутствует
+    assert dl.run(ns(worktree="pkt-t-setup", task="reuse", allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    wt_runs2 = sorted((dl.RUNS / "wt" / "pkt-t-setup").glob("2*"))
+    res_reuse = json.loads((wt_runs2[-1] / "result.json").read_text())
+    assert "worktree_setup" not in res_reuse["timings"]
+
+    # 3) Новый слот без reflink и без worktree_setup_cmd -> worktree_setup отсутствует
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", [])
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "")
+    assert dl.run(ns(worktree="pkt-t-empty", task="no setup")) == dl.EXIT_PASS
+    wt_empty = sorted((dl.RUNS / "wt" / "pkt-t-empty").glob("2*"))
+    res_empty = json.loads((wt_empty[-1] / "result.json").read_text())
+    ledger_empty = json.loads((dl.RUNS / "wt" / "pkt-t-empty" / "ledger.jsonl").read_text().splitlines()[-1])
+    assert "worktree_setup" not in res_empty["timings"]
+    assert "worktree_setup" not in ledger_empty["timings"]
+
+    # 4) Только WORKTREE_REFLINK_DIRS=["target"], WORKTREE_SETUP_CMD="" -> worktree_setup записан
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["target"])
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "")
+    assert dl.run(ns(worktree="pkt-t-reflink-only", task="reflink only")) == dl.EXIT_PASS
+    wt_ro = sorted((dl.RUNS / "wt" / "pkt-t-reflink-only").glob("2*"))
+    res_ro = json.loads((wt_ro[-1] / "result.json").read_text())
+    assert "worktree_setup" in res_ro["timings"]
+    assert res_ro["timings"]["worktree_setup"] >= 0.1
+
+    # 5) Только отсутствующий каталог в WORKTREE_REFLINK_DIRS=["missing_dir"], WORKTREE_SETUP_CMD="" -> worktree_setup отсутствует
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["missing_dir"])
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "")
+    assert dl.run(ns(worktree="pkt-t-reflink-miss", task="reflink miss")) == dl.EXIT_PASS
+    wt_rm = sorted((dl.RUNS / "wt" / "pkt-t-reflink-miss").glob("2*"))
+    res_rm = json.loads((wt_rm[-1] / "result.json").read_text())
+    assert "worktree_setup" not in res_rm["timings"]
+
+
+def test_commit_managed_worktree_records_checks_commit_timings_without_mutating_ledger(dl, repo, tmp_path, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("wt change\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-c-time", task="wt task")) == dl.EXIT_PASS
+
+    # Сдвигаем HEAD основного репо на неконфликтующий файл -> commit обязан прогнать checks-commit
+    (repo / "other.txt").write_text("main advance\n")
+    sh(repo, "git", "add", "other.txt")
+    sh(repo, "git", "commit", "-qm", "advance main")
+
+    wt_slot_journal = dl.RUNS / "wt" / "pkt-c-time"
+    ledger_path = wt_slot_journal / "ledger.jsonl"
+    ledger_before = ledger_path.read_bytes()
+    run_dir = sorted(wt_slot_journal.glob("2*"))[-1]
+
+    # Держим checks.lock на stdin до входа в ожидание, затем отпускаем через 0.45с
+    checks_lock = dl.git_common_dir(repo) / "llm-loop-checks.lock"
+    holder = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, os, sys\n"
+            "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "print('HELD', flush=True)\n"
+            "sys.stdin.readline()\n"
+            "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "os.close(fd)\n"
+        ), str(checks_lock)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    assert holder.stdout.readline().strip() == "HELD"
+    real_open_flock = dl._open_flock
+    release_timer = [None]
+
+    def _release_holder():
+        try:
+            holder.stdin.write("\n")
+            holder.stdin.flush()
+            holder.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def _wrapped_open_flock(path, *a, **kw):
+        try:
+            return real_open_flock(path, *a, **kw)
+        except BlockingIOError:
+            if Path(path) == checks_lock and release_timer[0] is None:
+                t = dl.threading.Timer(0.45, _release_holder)
+                t.daemon = True
+                release_timer[0] = t
+                t.start()
+            raise
+
+    monkeypatch.setattr(dl, "_open_flock", _wrapped_open_flock)
+    try:
+        monkeypatch.setattr(dl, "SERIALIZE_CHECKS", True)
+        monkeypatch.setattr(dl, "CHECK_CMD", "python3 -c 'import time; time.sleep(0.2)'")
+        assert dl.commit(commit_args(run="pkt-c-time", message="land pkt-c-time")) == 0
+    finally:
+        monkeypatch.setattr(dl, "_open_flock", real_open_flock)
+        if release_timer[0] is not None:
+            release_timer[0].cancel()
+        _release_holder()
+        holder.wait(timeout=5)
+
+    res = json.loads((run_dir / "result.json").read_text())
+    assert "total" in res["timings"]
+    assert "checks_commit" in res["timings"]
+    assert res["timings"]["checks_commit"] >= 0.15
+    assert "checks_commit_wait" in res["timings"]
+    assert res["timings"]["checks_commit_wait"] >= 0.35
+    assert res["timings"]["checks_commit"] != res["timings"]["checks_commit_wait"]
+    # Append-only ledger.jsonl не должен модифицироваться при коммите
+    assert ledger_path.read_bytes() == ledger_before
+
+
+def test_stats_reads_worktree_setup_and_checks_commit_timings_safely(dl, repo, tmp_path, capsys):
+    wt_good_dir = dl.RUNS / "wt" / "pkt-1" / "20260301-100000-pkt-1"
+    wt_good_dir.mkdir(parents=True)
+    (wt_good_dir / "result.json").write_text(json.dumps({
+        "timings": {"total": 120.0, "worktree_setup": 30.0, "checks": 18.0,
+                    "checks_commit": 24.0, "checks_commit_wait": 12.0},
+    }))
+
+    wt_bad_json_dir = dl.RUNS / "wt" / "pkt-2" / "20260301-100100-pkt-2"
+    wt_bad_json_dir.mkdir(parents=True)
+    (wt_bad_json_dir / "result.json").write_text("{broken json")
+
+    wt_sym_dir = dl.RUNS / "wt" / "pkt-3" / "20260301-100200-pkt-3"
+    wt_sym_dir.mkdir(parents=True)
+    evil_res = tmp_path / "evil-result.json"
+    evil_res.write_text(json.dumps({"timings": {"checks_commit": 9999.0, "checks_commit_wait": 9999.0}}))
+    (wt_sym_dir / "result.json").symlink_to(evil_res)
+
+    wt_bool_dir = dl.RUNS / "wt" / "pkt-4" / "20260301-100300-pkt-4"
+    wt_bool_dir.mkdir(parents=True)
+    (wt_bool_dir / "result.json").write_text(json.dumps({
+        "timings": {"checks_commit": True, "checks_commit_wait": False},
+    }))
+
+    wt_missing_dir = dl.RUNS / "wt" / "pkt-5" / "20260301-100400-pkt-5"
+
+    rows = [
+        {"ts": "2026-03-01T10:00:00", "task": "t1", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/1", "run_dir": str(wt_good_dir),
+         "timings": {"total": 120.0, "worktree_setup": 30.0, "checks": 18.0}},
+        {"ts": "2026-03-01T10:01:00", "task": "t2", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/2", "run_dir": str(wt_bad_json_dir),
+         "timings": {"total": 60.0}},
+        {"ts": "2026-03-01T10:02:00", "task": "t3", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/3", "run_dir": str(wt_sym_dir),
+         "timings": {"total": 60.0}},
+        {"ts": "2026-03-01T10:03:00", "task": "t4", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/4", "run_dir": str(wt_bool_dir),
+         "timings": {"total": 60.0}},
+        {"ts": "2026-03-01T10:04:00", "task": "t5", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/5", "run_dir": str(wt_missing_dir),
+         "timings": {"total": 60.0}},
+    ]
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    (dl.RUNS / "ledger.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    assert dl.stats(types.SimpleNamespace(since=None)) == 0
+    out = capsys.readouterr().out
+    assert "подготовка worktree" in out
+    assert "проверки при коммите" in out
+    assert "ожидание checks-commit" in out
+    # Значение из симлинка (9999 с = 166.6 мин) не должно попасть в статистику: медиана должна быть по 1 запуску (0.4 мин)
+    for line in out.splitlines():
+        if "проверки при коммите" in line:
+            assert "запусков   1" in line and "0.4" in line
+        if "ожидание checks-commit" in line:
+            assert "запусков   1" in line and "0.2" in line
+
+
+# ---------- F1–F6 ревью-хвосты Пакета 1 ----------
+
+def test_package1_review_followups_f1_to_f6(dl, repo, tmp_path, monkeypatch, capsys):
+    ext_root = tmp_path.parent / f"{tmp_path.name}-f1-f6-ext"
+    ext_root.mkdir(exist_ok=True)
+
+    # F1: _rmtree_writable не меняет права внешнего hardlink-файла (chmod только для каталогов)
+    ext_hl = ext_root / "hardlink-orig.txt"
+    ext_hl.write_text("immutable\n")
+    ext_hl.chmod(0o400)
+    tree = ext_root / "hl-tree"
+    sub = tree / "ro-dir"
+    sub.mkdir(parents=True)
+    os.link(ext_hl, sub / "linked.txt")
+    sub.chmod(0o500)
+    tree.chmod(0o500)
+    try:
+        dl._rmtree_writable(tree)
+        assert not tree.exists()
+        assert (ext_hl.stat().st_mode & 0o777) == 0o400
+    finally:
+        ext_hl.chmod(0o600)
+
+    # F3: _remove_managed_worktree удаляет слот с read-only подкаталогом и симлинком на внешний read-only файл
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("ok\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-rm-ro", task="t")) == dl.EXIT_PASS
+    slot_dir = dl.worktrees_root() / "pkt-rm-ro"
+    wt = slot_dir / repo.name
+    outside_ro = ext_root / "f3-outside-ro.txt"
+    outside_ro.write_text("keep\n")
+    outside_ro.chmod(0o400)
+    ro_sub = wt / "ro-sub"
+    ro_sub.mkdir()
+    (ro_sub / "ro.txt").write_text("x\n")
+    (ro_sub / "ro.txt").chmod(0o400)
+    (ro_sub / "ext-link").symlink_to(outside_ro)
+    ro_sub.chmod(0o500)
+    try:
+        dl._remove_managed_worktree(slot_dir, wt)
+        assert not wt.exists() and not slot_dir.exists()
+        assert (outside_ro.stat().st_mode & 0o777) == 0o400
+    finally:
+        outside_ro.chmod(0o600)
+
+    # F2: _maybe_print_cow_reflink_tip игнорирует target-симлинк
+    capsys.readouterr()
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+    ext_target = ext_root / "ext-target"
+    ext_target.mkdir()
+    (repo / "target").symlink_to(ext_target)
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", [])
+    monkeypatch.setattr(dl, "_same_cow_mount_readonly", lambda *a, **kw: True)
+    dl._maybe_print_cow_reflink_tip(probe=False)
+    assert capsys.readouterr().err == ""
+    (repo / "target").unlink()
+
+    # F4: _run_worktree_reflink_dirs при сбое cp / FileNotFoundError подчищает пустые вновь созданные родители до wt
+    (repo / ".gitignore").write_text(GITIGNORE + "sub/nested/cache/\n")
+    sh(repo, "git", "add", ".gitignore", "Cargo.toml")
+    sh(repo, "git", "commit", "-qm", "ignore nested cache")
+    (repo / "sub" / "nested" / "cache").mkdir(parents=True)
+    (repo / "sub" / "nested" / "cache" / "f.bin").write_text("x\n")
+
+    fake_wt = ext_root / "f4-wt"
+    fake_wt.mkdir()
+    real_popen = dl.subprocess.Popen
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["sub/nested/cache"])
+
+    def fail_rc_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            Path(cmd[6]).mkdir(parents=True, exist_ok=True)
+            return real_popen([dl.sys.executable, "-c", "import sys; sys.exit(1)"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", fail_rc_popen)
+    assert dl._run_worktree_reflink_dirs(fake_wt) is False
+    assert not (fake_wt / "sub").exists()
+    assert fake_wt.exists()
+
+    def missing_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:5] == ["cp", "-a", "-T", "--reflink=always", "--"]:
+            raise FileNotFoundError("cp")
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", missing_cp_popen)
+    assert dl._run_worktree_reflink_dirs(fake_wt) is False
+    assert not (fake_wt / "sub").exists()
+    assert fake_wt.exists()
+    monkeypatch.setattr(dl.subprocess, "Popen", real_popen)
+
+    # F5: load_config нормализует target/. и sub/./cache через Path(rel).as_posix()
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\nworktree_reflink_dirs = ["target/.", "sub/./cache", "./out/"]\n'
+    )
+    assert dl.load_config()["worktree_reflink_dirs"] == ["target", "sub/cache", "out"]
+
+    # F6: _run_worktree_setup при has_cmd and check_dirty указывает "worktree_reflink_dirs/worktree_setup_cmd"
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "echo dirty > stray-f6.txt")
+    with pytest.raises(dl._WorktreeSetupError) as exc_f6:
+        dl._run_worktree_setup(repo, "pkt-f6", check_dirty=True)
+    assert "worktree_reflink_dirs/worktree_setup_cmd" in exc_f6.value.reason
+    (repo / "stray-f6.txt").unlink(missing_ok=True)
+
+
+# ---------- 2.3 recover_count, pre-flight SAFETY, spent/stats & F2/F4/F5 ----------
+
+def test_recover_count_in_exec_agy_review_agy_review_dual_and_finish(dl, repo, tmp_path, monkeypatch):
+    # 1) exec_agy: 1 догон read_file -> recover_count == 1
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    args_file, stdin_file = tmp_path / "exec-args.txt", tmp_path / "exec-stdin.txt"
+    cnt_exec = tmp_path / "exec-cnt.txt"
+    exec_beh = f"""
+c = int(open({str(cnt_exec)!r}).read()) + 1 if os.path.exists({str(cnt_exec)!r}) else 1
+open({str(cnt_exec)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rc-exec"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rc-exec", "status": "SUCCESS", "response": "",
+        "usage": {{"input_tokens": 10, "output_tokens": 5, "thinking_tokens": 2, "cache_read_tokens": 0}},
+        "denied_actions": [{{"action": "read_file", "display_name": "Read"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "init", "conversation_id": "conv-rc-exec"}}))
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rc-exec", "status": "SUCCESS", "response": "готово",
+        "usage": {{"input_tokens": 20, "output_tokens": 10, "thinking_tokens": 4, "cache_read_tokens": 5}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, exec_beh))
+    run_dir = dl.RUNS / "run-rec-count"
+    run_dir.mkdir(parents=True)
+    dl.exec_agy("task", run_dir, "impl")
+    assert dl.RUN["recover_count"] == 1
+
+    # 2) одиночный review_agy (sink is None): 1 догон command -> recover_count == 2
+    cnt_rev = tmp_path / "rev-cnt.txt"
+    rev_beh = f"""
+c = int(open({str(cnt_rev)!r}).read()) + 1 if os.path.exists({str(cnt_rev)!r}) else 1
+open({str(cnt_rev)!r}, 'w').write(str(c))
+if c == 1:
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rc-rev", "status": "SUCCESS", "response": "",
+        "usage": {{"input_tokens": 30, "output_tokens": 10}},
+        "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": "conv-rc-rev", "status": "SUCCESS",
+        "response": "COVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE",
+        "usage": {{"input_tokens": 40, "output_tokens": 15}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, rev_beh))
+    dl.review_agy("ревью", run_dir, "review-1")
+    assert dl.RUN["recover_count"] == 2
+
+    # 2b) прямой вызов review_agy(..., sink=s): увеличивает только sink, не мутируя dl.RUN["recover_count"]
+    cnt_rev.unlink()
+    s = dl.metric_sink()
+    dl.review_agy("ревью sink", run_dir, "review-1s", sink=s)
+    assert s["recover_count"] == 1
+    assert dl.RUN["recover_count"] == 2
+
+    # 3) review_dual: обе параллельные стороны agy делают по 1 догону через metric_sink -> +2 (итого 4)
+    dual_beh = f"""
+import hashlib
+conv_arg = None
+for idx, a in enumerate(sys.argv):
+    if a == '--conversation' and idx + 1 < len(sys.argv):
+        conv_arg = sys.argv[idx + 1]
+if conv_arg is None:
+    model_arg = ''
+    for idx, a in enumerate(sys.argv):
+        if a == '--model' and idx + 1 < len(sys.argv):
+            model_arg = sys.argv[idx + 1]
+    cid = 'conv-dual-' + hashlib.md5(model_arg.encode()).hexdigest()[:6]
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": cid, "status": "SUCCESS", "response": "",
+        "usage": {{"input_tokens": 20, "output_tokens": 5}},
+        "denied_actions": [{{"action": "command", "display_name": "Bash"}}],
+    }}}}))
+else:
+    print(json.dumps({{"event": "result", "result": {{
+        "conversation_id": conv_arg, "status": "SUCCESS",
+        "response": "COVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE",
+        "usage": {{"input_tokens": 30, "output_tokens": 12}},
+    }}}}))
+"""
+    fake_agy_bin(tmp_path, monkeypatch, agy_stream_script(args_file, stdin_file, dual_beh))
+    dl.review_dual("ревью dual", run_dir, "review-2", models=["agy:model-a", "agy:model-b"])
+    assert dl.RUN["recover_count"] == 4
+
+    # 4) finish() записывает recover_count в result.json и ledger.jsonl
+    assert dl.finish(run_dir, "task recover", dl.EXIT_PASS, "ok") == dl.EXIT_PASS
+    res = json.loads((run_dir / "result.json").read_text())
+    assert res["recover_count"] == 4
+    ledger_row = json.loads((dl.RUNS / "ledger.jsonl").read_text().splitlines()[-1])
+    assert ledger_row["recover_count"] == 4
+
+
+def test_stats_excludes_preflight_safety_and_handles_nan_and_symlinked_run_dir(dl, repo, tmp_path, capsys):
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    # Симлинк-каталог run_dir (F5): stats() не должен читать result.json через симлинк-каталог
+    ext_dir = tmp_path.parent / f"{tmp_path.name}-sym-rundir-ext"
+    ext_dir.mkdir(exist_ok=True)
+    (ext_dir / "result.json").write_text(json.dumps({
+        "timings": {"checks_commit": 8888.0, "checks_commit_wait": 7777.0},
+    }))
+    sym_run_dir = dl.RUNS / "wt" / "pkt-symdir" / "20260302-100000"
+    sym_run_dir.parent.mkdir(parents=True, exist_ok=True)
+    sym_run_dir.symlink_to(ext_dir)
+
+    # Симлинковый родительский каталог RUNS/wt/<slug> (Гейт 1 F1)
+    ext_slug = tmp_path.parent / f"{tmp_path.name}-sym-slug-ext"
+    (ext_slug / "20260302-100001").mkdir(parents=True, exist_ok=True)
+    (ext_slug / "20260302-100001" / "result.json").write_text(json.dumps({
+        "timings": {"checks_commit": 6666.0, "checks_commit_wait": 5555.0},
+    }))
+    sym_slug_parent = dl.RUNS / "wt" / "pkt-symslug"
+    sym_slug_parent.symlink_to(ext_slug)
+    sym_slug_run_dir = sym_slug_parent / "20260302-100001"
+
+    rows = [
+        # Мгновенный pre-flight SAFETY -> должен быть исключён из timed_rows и медиан
+        {"ts": "2026-03-02T10:00:00", "status": "SAFETY", "reason": "грязное дерево", "cost_usd": 0.0,
+         "timings": {"total": 0.1}},
+        {"ts": "2026-03-02T10:01:00", "status": "SAFETY", "reason": "грязное дерево 2", "cost_usd": 0.0,
+         "timings": {"total": 2.0}},
+        # Реальный SAFETY на шаге (есть ключ шага impl) -> НЕ исключается
+        {"ts": "2026-03-02T10:02:00", "status": "SAFETY", "reason": "вне scope", "cost_usd": 0.0,
+         "timings": {"total": 60.0, "impl": 50.0}},
+        # Обычный PASS + NaN/Inf/bool в read_coverage и timings (F2/F4) + симлинк-каталог run_dir (F5)
+        {"ts": "2026-03-02T10:03:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "worktree": "/wt/sym", "run_dir": str(sym_run_dir),
+         "timings": {"total": 120.0, "impl": 60.0, "checks": float("nan")},
+         "read_coverage": {"ratio": float("nan"), "context_reads": float("inf")}},
+        {"ts": "2026-03-02T10:04:00", "status": "PASS", "reason": "ok2", "cost_usd": 0.0,
+         "worktree": "/wt/symslug", "run_dir": str(sym_slug_run_dir),
+         "timings": {"total": 180.0},
+         "read_coverage": {"ratio": 0.8, "context_reads": 3}},
+        # SAFETY с total=True / total=None — не падает и не попадает в timed_rows
+        {"ts": "2026-03-02T10:05:00", "status": "SAFETY", "reason": "weird", "cost_usd": 0.0,
+         "timings": {"total": True}},
+        {"ts": "2026-03-02T10:06:00", "status": "SAFETY", "reason": "weird2", "cost_usd": 0.0,
+         "timings": {"total": None}},
+    ]
+    # Записываем напрямую с json.dumps (allow_nan=True по умолчанию) — проверим устойчивость к NaN/Inf
+    (dl.RUNS / "ledger.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    assert dl.stats(types.SimpleNamespace(since=None)) == 0
+    out = capsys.readouterr().out
+    assert "nan" not in out.lower()
+    # Строки с нечисловыми timings (total=True/None) не попадают в timed_rows
+    assert "запусков с данными: 3" in out
+    # 3 валидных timed total: 60.0 (1.0 мин), 120.0 (2.0 мин), 180.0 (3.0 мин) -> медиана 2.0 мин, запусков 3
+    total_lines = [ln for ln in out.splitlines() if ln.strip().startswith("всего")]
+    assert total_lines
+    assert any("запусков   3" in ln and "медиана   2.0" in ln for ln in total_lines)
+    # Из симлинк-каталога и симлинкового родителя RUNS/wt/<slug> checks_commit не прочитан
+    assert "проверки при коммите" not in out
+    # read_coverage с NaN/Inf отфильтрован -> остался 1 валидный запуск (0.80, 3.0)
+    assert "покрытие чтения ревьюера (запусков 1): медиана ratio 0.80, медиана context_reads 3.0" in out
+
+
+def test_spent_and_stats_mixed_ledger_full_tokens_transports_worktree_and_recover(dl, repo, capsys):
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    wt_dir = dl.RUNS / "wt" / "pkt-m" / "20260303-100000"
+    wt_dir.mkdir(parents=True)
+    (wt_dir / "result.json").write_text(json.dumps({
+        "timings": {"total": 300.0, "worktree_setup": 12.0, "checks_commit": 18.0, "checks_commit_wait": 6.0},
+    }))
+    rows = [
+        # Старая строка без новых полей (только tokens.output и cost_usd)
+        {"ts": "2026-01-01T10:00:00", "status": "PASS", "reason": "legacy", "cost_usd": 0.50,
+         "opencode_cost_usd": 0.0, "tokens": {"output": 500}},
+        # Подписочная agy-задача в worktree с thinking_tokens (подмножество output!), recover_count=2
+        {"ts": "2026-03-03T10:00:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "executor_cost_usd": 0.0, "review_cost_usd": 0.0, "opencode_cost_usd": 0.0,
+         "review_only": False, "impl_transport": "agy", "review_transport": "agy",
+         "reviewer": "agy:gemini-helium-xhigh",
+         "worktree": "/wt/pkt-m", "run_dir": str(wt_dir),
+         "recover_count": 2,
+         "timings": {"total": 300.0, "worktree_setup": 12.0, "impl": 180.0, "review": 60.0},
+         "tokens": {"input": 1_500_000, "output": 200_000, "reasoning": 120_000, "cache_read": 3_000_000},
+         "executor_tokens": {"input": 1_000_000, "output": 150_000, "reasoning": 90_000, "cache_read": 2_000_000},
+         "review_tokens": {"input": 500_000, "output": 50_000, "reasoning": 30_000, "cache_read": 1_000_000}},
+        # Подписочный agy-гейт (review_only=True) с recover_count=1
+        {"ts": "2026-03-03T11:00:00", "status": "PASS", "reason": "gate ok", "cost_usd": 0.0,
+         "executor_cost_usd": 0.0, "review_cost_usd": 0.0, "opencode_cost_usd": 0.0,
+         "review_only": True, "impl_transport": None, "review_transport": "agy",
+         "reviewer": "agy:gemini-helium-xhigh",
+         "recover_count": 1,
+         "timings": {"total": 120.0, "review": 90.0},
+         "tokens": {"input": 500_000, "output": 40_000, "reasoning": 20_000, "cache_read": 1_000_000},
+         "executor_tokens": {"input": 0, "output": 0, "reasoning": 0, "cache_read": 0},
+         "review_tokens": {"input": 500_000, "output": 40_000, "reasoning": 20_000, "cache_read": 1_000_000}},
+    ]
+    (dl.RUNS / "ledger.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    assert dl.spent(types.SimpleNamespace(since=None)) == 0
+    spent_out = capsys.readouterr().out
+    # Обратно совместимая строка сохранена
+    assert "запусков: 3, потрачено на Claude: $0.50, opencode: $0.00" in spent_out
+    assert "токены output: 240500 — исполнитель 150000, ревьюер 90000, до разделения 500" in spent_out
+    # Полная подписочная разбивка без сложения output + reasoning (240.5K out, 140.0K think; НЕ 380.5K!)
+    assert "токены всего: 2.0M in · 240.5K out (140.0K think) · 4.0M cache" in spent_out
+    assert "исполнитель 1.0M in · 150.0K out (90.0K think) · 2.0M cache" in spent_out
+    assert "ревьюер 1.0M in · 90.0K out (50.0K think) · 2.0M cache" in spent_out
+    assert "задачи: 1.5M in · 200.5K out (120.0K think) · 3.0M cache" in spent_out
+    assert "гейты: 500.0K in · 40.0K out (20.0K think) · 1.0M cache" in spent_out
+    assert "транспорты: исполнитель agy 1; ревью agy 2" in spent_out
+
+    assert dl.stats(types.SimpleNamespace(since=None)) == 0
+    stats_out = capsys.readouterr().out
+    assert "запусков: 3 (PASS 3); из них гейтов: 1 (PASS 1)" in stats_out
+    assert "потрачено на Claude: $0.50, из них гейты: $0.00; opencode: $0.00" in stats_out
+    assert "токены output: 240500 — исполнитель 150000, ревьюер 90000, до разделения 500" in stats_out
+    assert "токены всего: 2.0M in · 240.5K out (140.0K think) · 4.0M cache" in stats_out
+    assert "задачи: 1.5M in · 200.5K out (120.0K think) · 3.0M cache" in stats_out
+    assert "гейты: 500.0K in · 40.0K out (20.0K think) · 1.0M cache" in stats_out
+    assert "транспорты: исполнитель agy 1; ревью agy 2" in stats_out
+    assert "worktree: запусков 1 (worktree_setup: 1, checks_commit: 1)" in stats_out
+    assert "восстановительных догонов (recover_count): 3 в 2 запусках" in stats_out
+
+
+# ---------- 2.4 leftovers: объединение, позитивный ID, --summary, --committed-only, --no-gates ----------
+
+def test_leftovers_merge_positive_id_summary_and_filters(dl, repo, capsys):
+    # 1) Гейт PASS с 2 leftover_findings (uncommitted)
+    gate_dir = dl.RUNS / "20260304-100000"
+    gate_dir.mkdir(parents=True)
+    (gate_dir / "result.json").write_text(json.dumps({
+        "task": "gate check", "status": "PASS", "ts": "2026-03-04T10:00:00",
+        "review_only": True, "commit": None,
+        "leftover_findings": ["F1", "F2"], "responses": [],
+    }))
+    (gate_dir / "review-1.md").write_text(
+        "**F1 (nit) — gate1**\nтекст гейта 1\n\n**F2 (nit) — gate2**\nтекст гейта 2\nVERDICT: APPROVE"
+    )
+
+    # 2) Принятый OPEN-коммит с leftover_findings И accepted_open.open_findings (без затенения + служебные маркеры)
+    task_dir = dl.RUNS / "20260304-110000"
+    task_dir.mkdir(parents=True)
+    (task_dir / "result.json").write_text(json.dumps({
+        "task": "feature x", "status": "OPEN", "ts": "2026-03-04T11:00:00",
+        "review_only": False, "commit": "abcdef1234567890",
+        "leftover_findings": ["F3", "NF1"],
+        "accepted_open": {
+            "reason": "арбитр принял",
+            "open_findings": [
+                "F3",  # дубль не должен повторяться
+                "вне --scope: Cargo.lock",
+                "нет правок в раунде 1",
+                "см. review-1.md",
+                "проверки красные",
+            ],
+        },
+        "responses": [],
+    }))
+    (task_dir / "review-1.md").write_text(
+        "**F3 (major) — a.rs:10**\nтекст F3\n\n**NF1 (nit) — b.rs:20**\nтекст NF1\nVERDICT: CHANGES_REQUESTED"
+    )
+
+    # 3) Незакоммиченная задача
+    uncomm_dir = dl.RUNS / "20260304-120000"
+    uncomm_dir.mkdir(parents=True)
+    (uncomm_dir / "result.json").write_text(json.dumps({
+        "task": "uncommitted task", "status": "PASS", "ts": "2026-03-04T12:00:00",
+        "review_only": False, "commit": None,
+        "leftover_findings": ["F9"], "responses": [],
+    }))
+    (uncomm_dir / "review-1.md").write_text("**F9 (nit) — c.rs**\nтекст F9\nVERDICT: APPROVE")
+
+    # Совместимость с SimpleNamespace без новых атрибутов (summary/committed_only/no_gates)
+    assert dl.leftovers(types.SimpleNamespace(runs=[], since=None)) == 0
+    out_all = capsys.readouterr().out
+    assert "текст гейта 1" in out_all
+    assert "текст F3" in out_all and "текст NF1" in out_all
+    assert out_all.count("текст F3") == 1  # дедупликация F3
+    assert "вне --scope: Cargo.lock" in out_all
+    assert "нет правок в раунде 1" in out_all
+    assert "см. review-1.md" in out_all
+    assert "проверки красные" in out_all
+    assert "(текста в ревью не нашлось)" not in out_all
+
+    # --committed-only --no-gates: исключает гейт и незакоммиченную задачу
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[], since=None, summary=False, committed_only=True, no_gates=True,
+    )) == 0
+    out_filt = capsys.readouterr().out
+    assert "текст F3" in out_filt and "текст NF1" in out_filt
+    assert "вне --scope: Cargo.lock" in out_filt
+    assert "текст гейта 1" not in out_filt
+    assert "текст F9" not in out_filt
+
+    # Явные args.runs также фильтруются --committed-only / --no-gates
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[gate_dir.name, task_dir.name, uncomm_dir.name], since=None,
+        summary=False, committed_only=True, no_gates=True,
+    )) == 0
+    out_explicit = capsys.readouterr().out
+    assert "20260304-110000" in out_explicit
+    assert "20260304-100000" not in out_explicit
+    assert "20260304-120000" not in out_explicit
+
+    # --no-gates без --committed-only: исключает гейт, но оставляет незакоммиченную обычную задачу
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[], since=None, summary=False, committed_only=False, no_gates=True,
+    )) == 0
+    out_ng = capsys.readouterr().out
+    assert "текст гейта 1" not in out_ng
+    assert "текст F9" in out_ng and "текст F3" in out_ng
+
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[gate_dir.name, uncomm_dir.name], since=None,
+        summary=False, committed_only=False, no_gates=True,
+    )) == 0
+    out_ng_explicit = capsys.readouterr().out
+    assert "текст гейта 1" not in out_ng_explicit
+    assert "текст F9" in out_ng_explicit
+
+    # Защита от симлинка в явных args.runs -> EXIT_SAFETY
+    sym_run = dl.RUNS / "20260304-999999-sym"
+    sym_run.symlink_to(task_dir)
+    with pytest.raises(SystemExit) as exc_sym:
+        dl.leftovers(types.SimpleNamespace(
+            runs=[sym_run.name], since=None, summary=False, committed_only=False, no_gates=False,
+        ))
+    assert exc_sym.value.code == dl.EXIT_SAFETY
+    sym_run.unlink()
+
+    # Битые/нехешируемые поля в result.json не роняют leftovers; не-dict result.json -> EXIT_USAGE
+    weird_dir = dl.RUNS / "20260304-130000-weird"
+    weird_dir.mkdir(parents=True)
+    (weird_dir / "result.json").write_text(json.dumps({
+        "task": "weird", "commit": 12345,
+        "leftover_findings": [{"bad": 1}, ["nested"], True, "F7"],
+        "accepted_open": "not-a-dict",
+        "responses": "not-a-list",
+    }))
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[weird_dir.name], since=None, summary=True, committed_only=False, no_gates=False,
+    )) == 0
+    out_weird = capsys.readouterr().out
+    assert "20260304-130000-weird [?/uncommitted]: 1 шт. (F7)" in out_weird
+
+    bad_root_dir = dl.RUNS / "20260304-130001-list"
+    bad_root_dir.mkdir(parents=True)
+    (bad_root_dir / "result.json").write_text('["not", "a", "dict"]')
+    with pytest.raises(SystemExit) as exc_bad:
+        dl.leftovers(types.SimpleNamespace(
+            runs=[bad_root_dir.name], since=None, summary=False, committed_only=False, no_gates=False,
+        ))
+    assert exc_bad.value.code == dl.EXIT_USAGE
+    shutil.rmtree(weird_dir)
+    shutil.rmtree(bad_root_dir)
+
+    # --summary: 1 строка на запуск + итоговая строка
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[], since=None, summary=True, committed_only=False, no_gates=False,
+    )) == 0
+    out_sum = capsys.readouterr().out
+    lines = [ln for ln in out_sum.splitlines() if ln.strip()]
+    assert len(lines) == 4  # 3 запуска + итог
+    assert "20260304-100000 [PASS/uncommitted/gate]: 2 шт. (F1, F2)" in lines[0]
+    assert "20260304-110000 [OPEN/abcdef123]: 6 шт. (F3, NF1, вне --scope: Cargo.lock, нет правок в раунде 1, см. review-1.md, проверки красные)" in lines[1]
+    assert "20260304-120000 [PASS/uncommitted]: 1 шт. (F9)" in lines[2]
+    assert lines[3] == "всего: 3 запусков, 9 находок"
+
+    # --summary при 0 находок -> ровно "оставшихся находок нет"
+    assert dl.leftovers(types.SimpleNamespace(
+        runs=[gate_dir.name], since=None, summary=True, committed_only=True, no_gates=True,
+    )) == 0
+    assert capsys.readouterr().out.strip() == "оставшихся находок нет"
+
+
+def test_leftovers_cli_flags_parsed(dl, repo, monkeypatch, capsys):
+    captured = {}
+
+    def fake_leftovers(args):
+        captured["summary"] = args.summary
+        captured["committed_only"] = args.committed_only
+        captured["no_gates"] = args.no_gates
+        captured["runs"] = args.runs
+        return 0
+
+    monkeypatch.setattr(dl, "leftovers", fake_leftovers)
+    monkeypatch.setattr(dl.sys, "argv", ["llm-loop", "leftovers", "--summary", "--committed-only", "--no-gates", "r1"])
+    with pytest.raises(SystemExit) as exc:
+        dl.main()
+    assert exc.value.code == 0
+    assert captured == {"summary": True, "committed_only": True, "no_gates": True, "runs": ["r1"]}
+
+
+def test_stats_security_edge_cases_symlink_home_boundaries_negative_and_fmt_tok(dl, repo, tmp_path, monkeypatch, capsys):
+    # _fmt_tok граничное округление и reasoning == 0 без "(0 think)"
+    assert dl._fmt_tok(999_949) == "999.9K"
+    assert dl._fmt_tok(999_950) == "1.0M"
+    assert dl._fmt_tok(999_999) == "1.0M"
+    assert "(0 think)" not in dl._fmt_tok_group({"input": 1000, "output": 500, "reasoning": 0, "cache_read": 0})
+
+    # Симлинк-предок в LLM_LOOP_HOME (RUNS != RUNS.resolve()): checks_commit дочитывается корректно
+    real_home = tmp_path.parent / f"{tmp_path.name}-real-home"
+    real_home.mkdir(exist_ok=True)
+    sym_home = tmp_path.parent / f"{tmp_path.name}-sym-home"
+    sym_home.symlink_to(real_home)
+    sym_runs = sym_home / "runs"
+    sym_runs.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dl, "RUNS", sym_runs)
+    assert dl.RUNS != dl.RUNS.resolve()
+
+    wt_ok = sym_runs / "wt" / "pkt-ok" / "20260305-100000"
+    wt_ok.mkdir(parents=True)
+    # run() пишет канонизированный (resolved) run_dir
+    wt_ok_res = wt_ok.resolve()
+    (wt_ok / "result.json").write_text(json.dumps({
+        "run_dir": str(wt_ok_res),
+        "timings": {"total": 120.0, "worktree_setup": 30.0, "checks_commit": 24.0, "checks_commit_wait": 12.0},
+    }))
+
+    # Внешний файл вне RUNS и путь с ".." и NUL
+    outside_dir = tmp_path.parent / f"{tmp_path.name}-outside-stats"
+    outside_dir.mkdir(exist_ok=True)
+    (outside_dir / "result.json").write_text(json.dumps({
+        "timings": {"checks_commit": 7777.0, "checks_commit_wait": 7777.0},
+    }))
+    traversal_dir = str(wt_ok / ".." / ".." / ".." / ".." / outside_dir.name)
+
+    rows = [
+        # Валидный worktree с resolved run_dir и worktree_setup + checks_commit
+        {"ts": "2026-03-05T10:00:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "worktree": "/wt/ok", "run_dir": str(wt_ok_res),
+         "impl_transport": "agy", "review_transport": "claude",
+         "timings": {"total": 120.0, "worktree_setup": 30.0}},
+        # Второй worktree без worktree_setup и с невалидными путями run_dir (.. / outside / NUL)
+        {"ts": "2026-03-05T10:01:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "worktree": "/wt/trav", "run_dir": traversal_dir,
+         "impl_transport": ["unhashable"], "review_transport": {"bad": 1},
+         "timings": {"total": 60.0}},
+        {"ts": "2026-03-05T10:02:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "worktree": "/wt/outside", "run_dir": str(outside_dir),
+         "timings": {"total": 60.0}},
+        {"ts": "2026-03-05T10:03:00", "status": "PASS", "reason": "ok", "cost_usd": 0.0,
+         "worktree": "/wt/nul", "run_dir": str(wt_ok_res) + "\x00bad",
+         "timings": {"total": 60.0}},
+        # Граничные строки: SAFETY с total=2.1 и OPEN с total=0.5 НЕ исключаются
+        {"ts": "2026-03-05T10:04:00", "status": "SAFETY", "reason": "boundary safety", "cost_usd": 0.0,
+         "timings": {"total": 2.1}},
+        {"ts": "2026-03-05T10:05:00", "status": "OPEN", "reason": "boundary open", "cost_usd": 0.0,
+         "timings": {"total": 0.5}},
+        # Отрицательные тайминги / read_coverage / recover_count безопасно игнорируются
+        {"ts": "2026-03-05T10:06:00", "status": "SAFETY", "reason": "neg safety", "cost_usd": 0.0,
+         "recover_count": -3,
+         "read_coverage": {"ratio": -0.5, "context_reads": -1},
+         "timings": {"total": -5.0, "impl": -10.0}},
+    ]
+    (sym_runs / "ledger.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    assert dl.stats(types.SimpleNamespace(since=None)) == 0
+    out = capsys.readouterr().out
+    # 6 валидных timed_rows (строка с отрицательными таймингами не попала, а SAFETY 2.1 и OPEN 0.5 — попали!)
+    assert "запусков с данными: 6" in out
+    assert "подготовка worktree" in out
+    assert "проверки при коммите" in out
+    assert "ожидание checks-commit" in out
+    assert "worktree: запусков 4 (worktree_setup: 1, checks_commit: 1)" in out
+    assert "транспорты: исполнитель agy 1; ревью claude 1" in out
+    assert "recover_count" not in out
+    assert "покрытие чтения ревьюера" not in out
+    for line in out.splitlines():
+        if "проверки при коммите" in line:
+            assert "запусков   1" in line and "0.4" in line
+
+
+def test_open_flock_rejects_symlink_parent(dl, tmp_path):
+    real_dir = tmp_path / "real-lock-dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym-lock-dir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(dl.Stop) as exc:
+        dl._open_flock(sym_dir / "test.lock", shared=False, blocking=False, create=True)
+    assert exc.value.code == dl.EXIT_SAFETY
+
+
+

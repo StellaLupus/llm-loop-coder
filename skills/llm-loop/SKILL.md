@@ -10,9 +10,13 @@ description: Отправить одну задачу исполнителю (Op
 
 ## Подготовка проекта (один раз)
 
-`llm-loop init` создаёт `.llm-loop.toml` (команду проверок `check_cmd` угадывает по файлам проекта) и
+`llm-loop -C <repo> init` создаёт `.llm-loop.toml` (команду проверок `check_cmd` угадывает по файлам проекта,
+а для Rust-проектов на Btrfs/XFS автоматически прописывает `worktree_reflink_dirs = ["target"]`) и
 добавляет `.llm-loop/` в `.gitignore` (там только записки оркестратора: `epic.md`, `pr.md`). Без `check_cmd` запуск
-откажет (код 64). Журнал запусков лежит вне проекта: его каталог печатает `llm-loop home`.
+откажет (код 64). Проверить эффективный конфиг, `forbidden` и CoW-подсказку можно командой
+`llm-loop -C <repo> config [--json]`. Журнал запусков лежит вне проекта: его каталог печатает `llm-loop -C <repo> home`.
+Глобальный флаг `-C <dir>` работает перед любой подкомандой (`run`, `show`, `config`, `commit`, `leftovers`,
+`stats`, `spent`, `worktree`, `home`, `init`, `epic`, `migrate`) и избавляет от `cd <dir> && llm-loop ...`.
 
 ## Запуск
 
@@ -21,48 +25,63 @@ description: Отправить одну задачу исполнителю (Op
    файлы и документы читать, критерии готовности, чего не делать. Запиши в файл в scratchpad
    (образец — `docs/task-template.md` в репозитории llm-loop-coder).
 2. Дерево должно быть чистым (иначе код 3). Запусти в фоне (цикл идёт десятки минут):
-   `llm-loop run -f <файл> [--rounds 2] [--scope GLOB] [--unlock GLOB]`.
+   `llm-loop -C <repo> run -f <файл> [--rounds 2] [--scope 'GLOB'] [--read-path <путь>] [--unlock 'GLOB']`
+   (для задания из файла можно использовать `-f` или `--task-file`).
+   Glob-маски в `--scope` и `--unlock` всегда оборачивай в одинарные кавычки (`--scope 'dir/**'`), чтобы shell
+   не разворачивал их до передачи в CLI. Для чтения внешних read-only спецификаций или `*-plans/tasks.md`
+   вне репозитория используй `--read-path <путь>` (повторяемый флаг) или `extra_read_paths` в `.llm-loop.toml`
+   (в `--scope` внешние файлы не добавляй и отмечать в них чекбоксы исполнителю не поручай).
+   В сессии Antigravity запускай **все** вызовы `llm-loop` с `BypassSandbox: true`, для фоновых запусков задавай
+   `WaitMsBeforeAsync: 500` и `NotificationTimeoutSeconds: 2700` (для `run` пакетов) / `1800` (для `--review-only`
+   гейтов), и **не** используй редиректы (`>`, `2>&1`, `2>/dev/null`), командные подстановки (`$(...)`) и
+   сцепки команд (`&&`, `;`, `|`) с `llm-loop` — они ломают автоодобрение `command(llm-loop)`.
    Порядок шагов: ход исполнителя → проверки проекта (красные исполнитель чинит в той же сессии, до ревью) →
    ревью → при замечаниях ответ исполнителя, проверки и валидация (если проверки после ответа остались красными,
    запуск останавливается в OPEN без вызова валидатора). Полные проверки исполнителю не поручай. При
    `reuse_green_checks = true` любой режим запуска (`--review-only`, `--skip-impl`, `--continue`, обычный `run`)
    переиспользует прошлые зелёные проверки на том же дереве и той же `check_cmd`.
    Продолжение остановленного запуска (OPEN, INFRA, SAFETY после решения пользователя; правки остались в
-   дереве): `llm-loop run --continue <RUN|name> [--note "пояснение"]` — продолжается в той же
+   дереве): `llm-loop -C <repo> run --continue <RUN|name> [--note "пояснение"]` — продолжается в той же
    сессии (если транспорт исполнителя не менялся), с той же задачей, базой, `--scope` и `--unlock`.
    Короткое имя управляемого слота `<name>` автоматически разрешается в его последний запуск, а `--continue`
    сам переключается в worktree запуска до сверки `HEAD` и `check_cmd` (включая аварийный `SIGKILL` по `state.json`).
    При смене транспорта в конфиге (или при межтранспортной эскалации) стартует новая сессия целевого
    клиента с передачей контекста (исходная задача, ограничения, `git diff --stat` и прежние отчёты,
-   включая `REJECTED`, без дублирования). Для `INFRA` (либо `SAFETY` строго на `review-1` с `safety_role == "reviewer"`,
-   `checks_rc == 0` и `impl_tree == checks_tree` после проверки изменившихся ключей в `reason`) с `rounds == 0`
-   без `--note` и при неизменившемся дереве повторный ход `impl` пропускается (а если проверки уже зелёные
-   на этом дереве — конвейер сразу переходит к ревью). Если продолжить нельзя (код 64) — новый запуск с `--allow-dirty --base HEAD`.
+   включая `REJECTED`, без дублирования). Для `INFRA`, для `OPEN` с `short_circuit == "flake_check"` (подтверждённый
+   флейк, когда правка кода не нужна) либо для `SAFETY` строго на `review-1` с `safety_role == "reviewer"`,
+   `checks_rc == 0` и `impl_tree == checks_tree` (после проверки изменившихся ключей в `reason`) при `rounds == 0`,
+   **без `--note`** и при неизменившемся дереве повторный ход `impl` пропускается: для `flake_check` сразу
+   перезапускается `checks-0`, а при уже зелёных проверках на этом дереве конвейер сразу переходит к ревью.
+   Если продолжить нельзя (код 64) — новый запуск с `--allow-dirty --base HEAD`.
    Реализация уже в дереве — `--skip-impl --base HEAD`. Только ревью и проверки ветки —
    `--review-only --base <коммит>` (merge-base с main или начало серии; ревьюер получит
    список коммитов и `--stat`). Гейт идёт только на чистом дереве: сначала закоммить пункты, иначе SAFETY;
-   его запуск не коммитят (после гейта коммит пункта — с позиционным аргументом: `llm-loop commit <RUN|name> -m "..."`).
+   его запуск не коммитят (после гейта коммит пункта — с позиционным аргументом: `llm-loop -C <repo> commit <RUN|name> -m "..."`).
    Если ревьюер просмотрел diff не целиком (`COVERAGE: partial` или строки
    нет), итог — OPEN: задача или ветка слишком велики для одного ревью, решает пользователь.
-   Повторный гейт той же ветки после исправлений — `--review-only --base <тот же коммит> --after <каталог
-   прошлого гейта>`: ревьюер проверит закрытие прошлых находок и только новые изменения.
-   Логи запуска пиши вне репозитория (в scratchpad), иначе они попадут в diff ревью.
+   Повторный гейт той же ветки после исправлений — `--review-only --after <каталог прошлого гейта>`
+   (`--base` выводится автоматически из прошлого гейта; при явной передаче проверяется совпадение): ревьюер
+   проверит закрытие прошлых находок и только новые изменения.
    Для параллельной работы над независимыми задачами используй управляемые worktree:
-   `llm-loop run --worktree <name> -f <файл> [--scope GLOB ...]` (см. ниже).
-3. Не поллить. По завершении прочитай `result.json` из каталога запуска (путь печатает сам запуск; журнал — `llm-loop home`) (статус, причина, открытые
-   находки, ответы исполнителя, `leftover_findings`, `impl_transport`, `executor_cost_usd`, `review_cost_usd`)
-   и при необходимости `review-*.md` / `validate-*.md`. В `summary.md` печатается клиентская команда открытия
+   `llm-loop -C <repo> run --worktree <name> -f <файл> [--scope 'GLOB' ...]` (см. ниже).
+3. Не поллить. По завершении посмотри сводку через `llm-loop -C <repo> show [RUN|name] [--json]` или прочитай
+   `result.json` из каталога запуска (путь печатает сам запуск; журнал — `llm-loop -C <repo> home`): текстовый
+   `show` печатает статус, причину, общее время, стоимость (`cost_usd` с разбивкой exec/review), токены,
+   `open_findings`, `leftover_findings`, пути к артефактам и следующую команду, а полные поля (включая
+   `responses`, `impl_transport`, пошаговые `timings`, `recover_count` — число восстановительных догонов `agy`)
+   выводятся в `--json` / `result.json`; при необходимости читай `review-*.md` / `validate-*.md`. В `summary.md` печатается клиентская команда открытия
    сессии (`opencode -s <id>`, `agy --conversation <id>` или `claude --resume <id>`).
    Коды: 0 PASS, 1 не закрыто, 2 сбой opencode/claude/agy или таймаут, 3 нарушение безопасности,
    64 неверные аргументы или конфиг.
 4. Отчёт пользователю: вердикт, что нашёл ревьюер, что исполнитель исправил и что отклонил, состояние
-   проверок. Текст находок, оставшихся после PASS, — `llm-loop leftovers <RUN|name>`.
+   проверок. Текст находок, оставшихся после PASS, — `llm-loop -C <repo> leftovers <RUN|name>` (для сводки по
+   серии запусков: `llm-loop -C <repo> leftovers --summary [--committed-only] [--no-gates] [--since ...]`).
    Если не PASS — перечисли оставшееся и не дорабатывай сам без запроса. Коммит —
-   `llm-loop commit [<RUN|name>] -m "..."` (только по просьбе пользователя), без `Co-Authored-By`;
-   для OPEN по решению пользователя — `llm-loop commit [<RUN|name>] --accept-open --reason "..." -m "..."`.
+   `llm-loop -C <repo> commit [<RUN|name>] -m "..."` (только по просьбе пользователя), без `Co-Authored-By`;
+   для OPEN по решению пользователя — `llm-loop -C <repo> commit [<RUN|name>] --accept-open --reason "..." -m "..."`.
    Правки вне `--scope` — OPEN со списком файлов (`out_of_scope`), а не SAFETY. Покажи пользователю их diff
-   и оценку ревьюера; по его решению — `llm-loop commit [<RUN|name>] --accept-open --reason "..." -m "..."` или
-   `llm-loop run --continue <RUN|name> --note "верни …"`.
+   и оценку ревьюера; по его решению — `llm-loop -C <repo> commit [<RUN|name>] --accept-open --reason "..." -m "..."` или
+   `llm-loop -C <repo> run --continue <RUN|name> --note "верни …"`.
 
 ## Что нужно знать
 
@@ -118,21 +137,24 @@ description: Отправить одну задачу исполнителю (Op
   задачи. Разово отключить эскалацию гейта можно через `LLM_LOOP_GATE_REVIEW_MODELS=""`.
 - **Управляемые worktree (`llm-loop run --worktree <name>` и `llm-loop worktree`):**
   - Требуется `git >= 2.40` (проверяется на старте до траты токенов, иначе код 2). Из чистого основного
-    репозитория `llm-loop run --worktree <name> -f <файл>` (ASCII-имя по `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`,
+    репозитория `llm-loop -C <repo> run --worktree <name> -f <файл> [--scope 'GLOB' ...]` (ASCII-имя по `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`,
     несовместимо с `--continue`/`--review-only`) создаёт detached worktree вне репозитория и вне журнала:
-    `<state_home>/worktrees/<repo-slug>/<name>/<repo-name>`, при создании выполняет `worktree_setup_cmd`
+    `<state_home>/worktrees/<repo-slug>/<name>/<repo-name>`, при создании выполняет CoW-клонирование
+    игнорируемых каталогов сборки из `worktree_reflink_dirs` (`cp -a --reflink=always`, например `["target"]`
+    на Btrfs/XFS; при недоступности CoW пропускает без падения) и `worktree_setup_cmd`
     (если задан; с `LLM_LOOP_MAIN_ROOT` и `LLM_LOOP_WORKTREE=<name>`, при ошибке или грязном дереве откатывает
     слот с кодом 2) и пишет артефакты в иммутабельный поджурнал `RUNS/wt/<name>/<stamp>-<name>/`.
     Тяжёлые проверки `check_cmd` между параллельными слотами сериализуются через `serialize_checks = true`
-    (ожидание очереди пишется в `timings.checks_wait` и `llm-loop stats`).
-  - Подкоманда `llm-loop worktree [list|rm <name|RUN>]` показывает живой статус управляемых слотов
+    (внутри репозитория) или `serialize_checks = "global"` (глобальный замок `<state_home>/checks.lock` между
+    всеми репозиториями; ожидание очереди пишется в `timings.checks_wait` / `checks_commit_wait` и `llm-loop stats`).
+  - Подкоманда `llm-loop -C <repo> worktree [list|rm <name|RUN>]` показывает живой статус управляемых слотов
     (`ACTIVE`/`IDLE`), последний запуск и готовую следующую команду, а `worktree rm <name|RUN>` безопасно
     удаляет неактивный управляемый слот (ручные worktree не трогает, активный слот → код 3).
-  - Короткое имя слота `<name>` разрешается в его последний запуск в `run --continue <RUN|name>` (с
+  - Короткое имя слота `<name>` разрешается в его последний запуск в `show <RUN|name>`, `run --continue <RUN|name>` (с
     автоматическим переключением в worktree слота до сверки `HEAD` и `check_cmd`), `commit <RUN|name>`,
     `leftovers <RUN|name>` и `worktree rm <name|RUN>`.
   - **Кросс-worktree посадка («Verify-in-Worktree, Apply-to-Main»):** управляемые слоты коммитятся строго из
-    чистого основного репозитория командой `llm-loop commit <RUN|name> -m "..."` (вызов изнутри слота → код 64).
+    чистого основного репозитория командой `llm-loop -C <repo> commit <RUN|name> -m "..."` (вызов изнутри слота → код 64).
     Первый слот сажается без повтора проверок; последующие при сдвинувшемся `HEAD` собирают объединённое
     дерево через `git merge-tree --write-tree` (с детерминированным сведением монотонных чекбоксов
     `- [ ] ` → `- [x] ` в `*.md` и отказом `OPEN` на пересечениях кода), прогоняют `checks-commit` внутри
@@ -155,7 +177,7 @@ description: Отправить одну задачу исполнителю (Op
   во время хода пишут в защищённые `.claude` и `.git/info`): управляемые слоты создаются только самим CLI через
   `llm-loop run --worktree <name>`.
 - Настройки: `.llm-loop.toml` и переменные `LLM_LOOP_<КЛЮЧ>` (`CHECK_CMD`, `WORKTREE_SETUP_CMD`,
-  `SERIALIZE_CHECKS`, `IMPL_MODEL`, `ESCALATE_MODEL`, `IMPL_BUDGET_USD`, `AGY_SANDBOX`, `CLAUDE_SANDBOX`,
-  `REVIEW_MODEL`, `REVIEW_TRANSPORT`, `GATE_REVIEW_MODELS`, `REVIEW_TIMEOUT`/`CLAUDE_TIMEOUT`,
-  `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …).
-  Полный список — в `docs/configuration.md` (и шаблоне `llm-loop init`).
+  `WORKTREE_REFLINK_DIRS`, `EXTRA_READ_PATHS`, `SERIALIZE_CHECKS`, `IMPL_MODEL`, `ESCALATE_MODEL`,
+  `IMPL_BUDGET_USD`, `AGY_SANDBOX`, `CLAUDE_SANDBOX`, `REVIEW_MODEL`, `REVIEW_TRANSPORT`, `GATE_REVIEW_MODELS`,
+  `REVIEW_TIMEOUT`/`CLAUDE_TIMEOUT`, `REVIEW_BUDGET_USD`, `TURN_TIMEOUT`, …).
+  Полный список — в `docs/configuration.md` (и шаблоне `llm-loop -C <repo> init`), эффективные значения — `llm-loop -C <repo> config [--json]`.

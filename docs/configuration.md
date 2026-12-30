@@ -2,7 +2,7 @@
 
 # Конфигурация, транспорты и оркестратор
 
-[Слои конфига](#приоритет-и-слои-конфига) · [Ключи `.llm-loop.toml`](#все-ключи-llm-looptoml) · [Транспорты](#выбор-транспортов) · [Парное ревью](#парное-ревью-dual) · [Оркестратор (`epic`)](#оркестратор-llm-loop-epic) · [Alibaba Token Plan](#оркестратор-на-alibaba-token-plan)
+[Слои конфига](#приоритет-и-слои-конфига) · [CLI-инспекция (`-C`, `config`, `show`)](#cli-инспекция--c-config-show) · [Ключи `.llm-loop.toml`](#все-ключи-llm-looptoml) · [Транспорты](#выбор-транспортов) · [Парное ревью](#парное-ревью-dual) · [Оркестратор (`epic`)](#оркестратор-llm-loop-epic) · [Alibaba Token Plan](#оркестратор-на-alibaba-token-plan)
 
 ---
 
@@ -13,7 +13,7 @@
 ```
 
 - Опечатка в имени ключа завершает запуск с кодом `64` (а не молча игнорируется).
-- Переменные окружения `LLM_LOOP_<КЛЮЧ>` перекрывают скалярные ключи обоих конфигов, а `LLM_LOOP_REVIEW_MODELS` и `LLM_LOOP_GATE_REVIEW_MODELS` принимают список через запятую или JSON-массив (пустая строка сбрасывает).
+- Переменные окружения `LLM_LOOP_<КЛЮЧ>` перекрывают скалярные ключи обоих конфигов, а списковые переменные `LLM_LOOP_REVIEW_MODELS`, `LLM_LOOP_GATE_REVIEW_MODELS`, `LLM_LOOP_WORKTREE_REFLINK_DIRS` и `LLM_LOOP_EXTRA_READ_PATHS` принимают список через запятую или JSON-массив (пустая строка сбрасывает).
 - В `git worktree` используется локальный `.llm-loop.toml` самого worktree (если он есть и отличается от основного репозитория), иначе проектный `.llm-loop.toml` берётся из `MAIN_ROOT`.
 
 > [!TIP]
@@ -32,9 +32,18 @@ impl_rules = ["Для изменения поведения сначала те�
 **Проектный `.llm-loop.toml` (пример для Rust + OpenSpec):**
 ```toml
 check_cmd = "make lint && make test"
+worktree_reflink_dirs = ["target"]
 impl_rules = ["Для изменения поведения сначала тест (skill test-driven-development)."]
 forbidden_extra = ["openspec/specs/*"]
 ```
+
+---
+
+## CLI-инспекция (`-C`, `config`, `show`)
+
+- **`llm-loop -C <dir> <подкоманда> ...`** — глобальный флаг рабочей директории перед любой подкомандой (`run`, `config`, `show`, `commit`, `leftovers`, `stats`, `spent`, `worktree`, `home`, `init`, `epic`, `migrate`); избавляет от `cd <dir> && llm-loop ...` и сохраняет автоодобрение `command(llm-loop)` в Antigravity.
+- **`llm-loop config [--json]`** — read-only вывод эффективного конфига (умолчания + `~/.config/llm-loop.toml` + `.llm-loop.toml` + `LLM_LOOP_*`), активных списков `forbidden`/`forbidden_ignore`/`extra_read_paths`/`worktree_reflink_dirs`/`executor_mcp_allow` и `serialize_checks`. В текстовом режиме на Btrfs/XFS в Rust-репозитории с `Cargo.toml` и существующим каталогом `target/` без `worktree_reflink_dirs` печатает 1-строчную CoW-подсказку в `stderr` (в `--json` и на ext4 не выводится).
+- **`llm-loop show [RUN|name] [--json]`** — компактная сводка последнего (или указанного) запуска из `result.json` (или `state.json` для прерванного запуска; превью оставшихся находок дочитывается из `validate-*.md`/`review-1.md`) без ручного поиска каталога в журнале. Текстовый режим печатает статус, причину, общее время, стоимость, токены, открытые/оставшиеся находки, пути к артефактам и следующую команду; `--json` выводит сырой `result.json`/`state.json` (включая пошаговые `timings`, `responses`, `recover_count`).
 
 ---
 
@@ -48,7 +57,8 @@ forbidden_extra = ["openspec/specs/*"]
 | `check_fix_turns` | `2` | Число ходов исполнителя на исправление красных проверок (с логом, без ревьюера); `0` — сразу `OPEN` |
 | `check_timeout_retries` | `1` | Повторов проверок после таймаута до `INFRA`; при таймауте пишутся `checks-N.timeout.txt` (снимок процессов) и `checks-N.timeout1.log`; `0` — сразу `INFRA` |
 | `reuse_green_checks` | `true` | Переиспользовать результат `checks-0` из прошлого запуска при совпадении дерева и `check_cmd` (`run`, `--review-only`, `--skip-impl`, `--continue`); `false` — всегда гонять заново |
-| `serialize_checks` | `true` | Сериализовать `check_cmd` между параллельными worktree одного репозитория через `<git-common-dir>/llm-loop-checks.lock` (`LLM_LOOP_SERIALIZE_CHECKS`); время ожидания пишется в `timings.checks_wait` и не расходует `check_timeout`; `false` — запускать параллельно |
+| `serialize_checks` | `true` | Сериализовать `check_cmd` между параллельными worktree одного репозитория через `<git-common-dir>/llm-loop-checks.lock`, либо `"global"` — глобальный замок `<state_home>/checks.lock` между всеми репозиториями на хосте (`LLM_LOOP_SERIALIZE_CHECKS`: `1`/`true`/`0`/`false`/`global`; иное — код `64`); время ожидания пишется в `timings.checks_wait` / `checks_commit_wait` и не расходует `check_timeout`; `false` — запускать параллельно |
+| `worktree_reflink_dirs` | `[]` | Относительные пути игнорируемых каталогов сборки (например `["target"]`, env `LLM_LOOP_WORKTREE_REFLINK_DIRS`) для мгновенного CoW-клонирования (`cp -a --reflink=always`) в новый управляемый worktree до `worktree_setup_cmd`. При недоступности CoW пропускается с заметкой в `stderr` без полного копирования. `llm-loop init` автоматически прописывает `["target"]` в Rust-репозиториях (`Cargo.toml`) на поддерживаемой CoW ФС (без записи в `$HOME`); `llm-loop config` и `run --worktree` выводят CoW-подсказку в `stderr` для Rust-репозиториев с `Cargo.toml` и существующим каталогом `target/`, если ключ не задан |
 | `worktree_setup_cmd` | `""` | Команда инициализации окружения нового управляемого worktree (`run --worktree <name>`): запускается в `<wt>` с `LLM_LOOP_MAIN_ROOT`, `LLM_LOOP_WORKTREE`, `GIT_OPTIONAL_LOCKS=0` и таймаутом `check_timeout`. При ошибке, таймауте, сигнале или незакоммиченных/неигнорируемых файлах слот откатывается (`EXIT_INFRA`). Рецепты: `uv sync --frozen`, `pnpm install --prefer-offline` / `npm ci --prefer-offline`, `cp "$LLM_LOOP_MAIN_ROOT/.env.test" .env.test` (если `.env.test` в `.gitignore`). Не делайте симлинки на editable `.venv` или `node_modules` из `MAIN_ROOT` — они ломают `.pth`/workspace-резолвинг и песочницы |
 | `turn_timeout` | `3000` с | Дедлайн одного хода исполнителя; превышение — `INFRA` |
 | `review_timeout` | `1200` с | Дедлайн ревью/валидации; превышение — `INFRA`. Синоним — `claude_timeout` (на каждом слое важнее `review_timeout`, приоритет слоёв: глобальный < репо < env) |
@@ -92,7 +102,8 @@ forbidden_extra = ["openspec/specs/*"]
 |---|---|---|
 | `forbidden`, `forbidden_extra` | манифесты, lock-файлы, Makefile, Dockerfile, CI, `migrations/*` | Пути, которые нельзя менять без `--unlock` |
 | `forbidden_ignore` | `["**/vendor/**", "**/third_party/**"]` | Исключения из `anywhere`-матчинга `forbidden` (шаблоны без `/` вроде `Dockerfile`/`Makefile`) на всех трёх транспортах и в `check_scope()`; путевые правила (`/` в шаблоне) и `protected` сохраняются |
-| `protected`, `protected_extra` | `.env*`, `.claude`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml` | Пути под контролем SHA-256 до/после хода; отслеживаемые шаблоны (`.env.example`, `*.sample` и др.) не защищаются |
+| `protected`, `protected_extra` | `.env*`, `.claude`, `.agents`, `.mcp.json`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml` | Пути под контролем SHA-256 до/после хода; отслеживаемые шаблоны (`.env.example`, `*.sample` и др.) не защищаются |
+| `extra_read_paths` | `[]` | Дополнительные read-only пути вне репозитория для исполнителя (например `../project-plans/openspec`, env `LLM_LOOP_EXTRA_READ_PATHS`, CLI-флаг `--read-path <путь>`). Пробрасываются строго на чтение во все 3 транспорта исполнителя; отсутствующий `--read-path` завершает запуск с кодом `64`, а отсутствующая запись из конфига `extra_read_paths` пропускается с предупреждением в `stderr`; не-шаблонные `.env*`, `.git` и защищённые пути отклоняются с кодом `64` |
 | `executor_deny` | `execute`, `opencode_worktree_*`, `opencode_session_*` | Инструменты `opencode`, запрещённые исполнителю |
 | `executor_mcp_allow` | `[]` | Строгий белый список MCP-серверов исполнителя для всех трёх клиентов (по умолчанию запрещены все) |
 | `agy_sandbox` | `false` | ОС-песочница для исполнителя `agy` (`--sandbox`, `enableTerminalSandbox: true`, `proceed-in-sandbox` без `command(*)`); разовое отключение: `LLM_LOOP_AGY_SANDBOX=0` |
@@ -118,7 +129,20 @@ forbidden_extra = ["openspec/specs/*"]
 <details>
 <summary><b>Готовые пресеты: один клиент и межтранспортная эскалация</b></summary>
 
-**Полный цикл на Antigravity CLI:**
+**Полный цикл на Antigravity CLI (подписочный пресет `agy` с эскалацией и глобальным замком проверок):**
+```toml
+check_cmd = "make lint && make test"
+impl_model = "agy:gemini-4-neon-medium"
+escalate_model = "agy:gemini-4-neon-high"
+review_transport = "agy"
+review_model = "gemini-4-neon-medium"
+gate_review_models = ["agy:gemini-helium-xhigh", "agy:gemini-4-neon-high"]
+epic_transport = "agy"
+serialize_checks = "global"
+worktree_reflink_dirs = ["target"]
+```
+
+**Минимальный цикл на Antigravity CLI (модели клиента по умолчанию):**
 ```toml
 check_cmd = "make lint && make test"
 impl_model = "agy"

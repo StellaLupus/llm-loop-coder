@@ -134,6 +134,8 @@ DEFAULTS = {
     "serialize_checks": True,
     # Команда инициализации окружения нового управляемого worktree (выполняется в <wt> при создании слота).
     "worktree_setup_cmd": "",
+    # Игнорируемые каталоги сборки для CoW reflink-клонирования в новый управляемый worktree (cp -a --reflink=always).
+    "worktree_reflink_dirs": [],
     # llm-loop epic: порог автосжатия контекста сессии оркестратора (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k–1M;
     # пусто — не задавать) и её модель (пусто — модель claude по умолчанию).
     "epic_compact_window": "300k",
@@ -1907,7 +1909,7 @@ def _refresh_mcp_profiles(discover_mcp):
 def apply_config(cfg, discover_mcp=True):
     """Раскладывает настройки по глобальным переменным (их же подменяют тесты). discover_mcp — читать ли
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
-    global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, WORKTREE_SETUP_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
+    global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, WORKTREE_SETUP_CMD, WORKTREE_REFLINK_DIRS, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global REUSE_GREEN_CHECKS, SERIALIZE_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
     global FORBIDDEN, FORBIDDEN_IGNORE, PROTECTED, EXTRA_READ_PATHS, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
@@ -1916,6 +1918,7 @@ def apply_config(cfg, discover_mcp=True):
     global DIFF_COLLAPSE, DIFF_COLLAPSE_MIN_BYTES
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     WORKTREE_SETUP_CMD = cfg["worktree_setup_cmd"]
+    WORKTREE_REFLINK_DIRS = list(cfg["worktree_reflink_dirs"])
     ESCALATE_MODEL = cfg["escalate_model"].strip() or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
     IMPL_BUDGET_USD = float(cfg["impl_budget_usd"])
@@ -2028,11 +2031,22 @@ def load_config():
         env = os.environ.get("LLM_LOOP_" + key.upper())
         if env is None or isinstance(default, list):
             continue
+        if key == "serialize_checks":
+            norm = env.strip().lower()
+            if norm in ("1", "true"):
+                cfg[key] = True
+            elif norm in ("0", "false"):
+                cfg[key] = False
+            elif norm == "global":
+                cfg[key] = "global"
+            else:
+                usage(f"LLM_LOOP_SERIALIZE_CHECKS={env!r}: допустимы 1, true, 0, false или global")
+            continue
         try:
             cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
         except ValueError:
             usage(f"LLM_LOOP_{key.upper()}={env!r}: ожидается {type(default).__name__}")
-    for list_key in ("review_models", "gate_review_models", "extra_read_paths"):
+    for list_key in ("review_models", "gate_review_models", "extra_read_paths", "worktree_reflink_dirs"):
         env_name = "LLM_LOOP_" + list_key.upper()
         if env_name not in os.environ:
             continue
@@ -2052,6 +2066,10 @@ def load_config():
         cfg["review_timeout"] = cfg["claude_timeout"]
     for key, default in DEFAULTS.items():
         v = cfg[key]
+        if key == "serialize_checks":
+            if not (isinstance(v, bool) or v == "global"):
+                usage('ключ serialize_checks должен быть bool (true/false) или "global"')
+            continue
         ok = (isinstance(v, list) and all(isinstance(x, str) for x in v) if isinstance(default, list)
               else isinstance(v, bool) if isinstance(default, bool)
               else isinstance(v, (int, float)) and not isinstance(v, bool) if isinstance(default, (int, float))
@@ -2090,13 +2108,29 @@ def load_config():
         if len(gspecs) not in (1, 2) or (len(gspecs) == 2 and gspecs[0] == gspecs[1]):
             usage("gate_review_models: 1 спецификация или ровно две различные спецификации транспорта "
                   "(claude[:модель], agy[:модель], opencode:провайдер/модель или провайдер/модель)")
+    reflink_norm = []
+    for raw in cfg["worktree_reflink_dirs"]:
+        if "\x00" in raw or "\\" in raw or raw.startswith("/"):
+            usage(f"worktree_reflink_dirs: некорректный путь {raw!r} "
+                  "(допустим только относительный путь без ведущего '/', '\\\\' и NUL)")
+        rel = raw.rstrip("/")
+        if not rel or not rel.strip() or rel == ".":
+            usage(f"worktree_reflink_dirs: некорректный путь {raw!r}")
+        parts = Path(rel).parts
+        if not parts or ".." in parts or ".git" in parts:
+            usage(f"worktree_reflink_dirs: путь {raw!r} запрещён (нельзя '.', '..' и '.git')")
+        norm = Path(rel).as_posix()
+        if not norm or norm == ".":
+            usage(f"worktree_reflink_dirs: некорректный путь {raw!r}")
+        reflink_norm.append(norm)
+    cfg["worktree_reflink_dirs"] = reflink_norm
     return cfg
 
 
 apply_config(DEFAULTS, discover_mcp=False)
 
 _CONFIG_GLOBALS = (
-    "IMPL_MODEL", "ESCALATE_MODEL", "REVIEW_MODEL", "CHECK_CMD", "WORKTREE_SETUP_CMD",
+    "IMPL_MODEL", "ESCALATE_MODEL", "REVIEW_MODEL", "CHECK_CMD", "WORKTREE_SETUP_CMD", "WORKTREE_REFLINK_DIRS",
     "REVIEW_BUDGET_USD", "IMPL_BUDGET_USD", "AGY_SANDBOX", "CLAUDE_SANDBOX",
     "REVIEW_SKILL", "RESPOND_SKILL", "TURN_TIMEOUT", "REVIEW_TIMEOUT", "CLAUDE_TIMEOUT",
     "CHECK_TIMEOUT", "CHECK_FIX_TURNS", "REUSE_GREEN_CHECKS", "SERIALIZE_CHECKS",
@@ -2181,7 +2215,8 @@ def fresh_run():
             "checks_load": [], "impl_models": [], "impl_tree": None, "check_timeouts": 0,
             "impl_transport": None, "_agy_usage_by_conv": {},
             "reviewer": None, "review_transport": None,
-            "safety_step": None, "safety_role": None, "short_circuit": None}
+            "safety_step": None, "safety_role": None, "short_circuit": None,
+            "recover_count": 0}
 
 
 def metric_sink():
@@ -2190,7 +2225,8 @@ def metric_sink():
     return {"cost_usd": 0.0, "opencode_cost_usd": 0.0,
             "tokens": zero_tokens(),
             "timings": {},
-            "retries": 0}
+            "retries": 0,
+            "recover_count": 0}
 
 
 # Состояние текущего запуска, которое попадает в result.json.
@@ -2241,7 +2277,7 @@ _PYTEST_REJECT_PREFIXES = (
 _CARGO_REJECT_FLAGS = frozenset({
     "-p", "--package", "--test", "--tests", "--no-run", "--lib", "--bin", "--bins",
     "--doc", "--example", "--examples", "--bench", "--benches", "-E", "--filter-expr", "--exclude",
-    "--help", "-h", "--version", "-V", "--list",
+    "--help", "-h", "--version", "-V", "--list", "--fix",
 })
 _CARGO_REJECT_PREFIXES = (
     "-p", "-E", "--package=", "--test=", "--bin=", "--example=", "--bench=", "--filter-expr=", "--exclude=",
@@ -2254,6 +2290,106 @@ _CARGO_VALUE_FLAGS = frozenset({
 _CARGO_AFTER_DD_VALUE_FLAGS = frozenset({"--test-threads", "--color", "--format", "--logfile"})
 _CARGO_AFTER_DD_REJECT_FLAGS = frozenset({"--ignored", "--list", "--exact", "--help", "-h", "--skip"})
 _CARGO_AFTER_DD_REJECT_PREFIXES = ("--skip=",)
+_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+_TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+
+
+def _strip_cmd_prefixes(tokens):
+    """Циклически снимает ведущие обёртки VAR=VAL, env и timeout."""
+    tokens = list(tokens)
+    i = 0
+    n = len(tokens)
+    split_depth = 0
+    while i < n:
+        tok = tokens[i]
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base == "env":
+            i += 1
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in ("-C", "--chdir"):
+                    if i + 1 >= n or not tokens[i + 1] or Path(tokens[i + 1]).as_posix() != ".":
+                        return []
+                    i += 2
+                    continue
+                if t.startswith("--chdir="):
+                    val = t.split("=", 1)[1]
+                    if not val or Path(val).as_posix() != ".":
+                        return []
+                    i += 1
+                    continue
+                if t.startswith("-C") and len(t) > 2:
+                    if Path(t[2:]).as_posix() != ".":
+                        return []
+                    i += 1
+                    continue
+                m_c = re.fullmatch(r"-[iv0]+C(.*)", t)
+                if m_c:
+                    val = m_c.group(1)
+                    if val:
+                        if Path(val).as_posix() != ".":
+                            return []
+                        i += 1
+                    else:
+                        if i + 1 >= n or not tokens[i + 1] or Path(tokens[i + 1]).as_posix() != ".":
+                            return []
+                        i += 2
+                    continue
+                if t in ("-S", "--split-string") or t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
+                    if t in ("-S", "--split-string"):
+                        if i + 1 >= n:
+                            return []
+                        raw_s = tokens[i + 1]
+                        next_i = i + 2
+                    elif t.startswith("--split-string="):
+                        raw_s = t.split("=", 1)[1]
+                        next_i = i + 1
+                    else:
+                        raw_s = t[2:]
+                        next_i = i + 1
+                    if split_depth >= 4:
+                        return []
+                    split_depth += 1
+                    try:
+                        expanded = shlex.split(raw_s)
+                    except ValueError:
+                        expanded = raw_s.split()
+                    tokens = tokens[:i] + expanded + tokens[next_i:]
+                    n = len(tokens)
+                    continue
+                if t in _ENV_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            continue
+        if base == "timeout":
+            i += 1
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in _TIMEOUT_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if i < n:
+                i += 1  # позиционный аргумент <duration>
+            continue
+        break
+    return tokens[i:]
 
 
 def _unwrap_shell_c(cmd):
@@ -2265,12 +2401,12 @@ def _unwrap_shell_c(cmd):
         tokens = shlex.split(s)
     except ValueError:
         return s
-    idx = 1 if len(tokens) == 4 and os.path.basename(tokens[0]) == "env" else 0
-    if len(tokens) - idx != 3:
+    tokens = _strip_cmd_prefixes(tokens)
+    if len(tokens) != 3:
         return s
-    sh_name = os.path.basename(tokens[idx])
-    if sh_name in ("sh", "bash", "dash", "zsh", "ksh") and re.fullmatch(r"-[a-zA-Z]*c", tokens[idx + 1]):
-        return tokens[idx + 2].strip()
+    sh_name = os.path.basename(tokens[0])
+    if sh_name in ("sh", "bash", "dash", "zsh", "ksh") and re.fullmatch(r"-[a-zA-Z]*c", tokens[1]):
+        return tokens[2].strip()
     return s
 
 
@@ -2311,20 +2447,18 @@ def _is_full_pytest_seg(seg):
         tokens = shlex.split(seg)
     except ValueError:
         tokens = seg.split()
-    i = 0
-    while i < len(tokens) and re.fullmatch(r"[A-Za-z_]\w*=.*", tokens[i]):
-        i += 1
-    if i >= len(tokens):
+    tokens = _strip_cmd_prefixes(tokens)
+    if not tokens:
         return False
     # Определяем позицию pytest: `pytest`, `.venv/bin/pytest`, `python -m pytest`, `uv run pytest`, `poetry run pytest`
     args = None
-    base = os.path.basename(tokens[i])
+    base = os.path.basename(tokens[0])
     if base == "pytest":
-        args = tokens[i + 1:]
-    elif base.startswith("python") and i + 2 < len(tokens) and tokens[i + 1] == "-m" and tokens[i + 2] == "pytest":
-        args = tokens[i + 3:]
-    elif base in ("uv", "poetry") and i + 2 < len(tokens) and tokens[i + 1] == "run" and os.path.basename(tokens[i + 2]) == "pytest":
-        args = tokens[i + 3:]
+        args = tokens[1:]
+    elif base.startswith("python") and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest":
+        args = tokens[3:]
+    elif base in ("uv", "poetry") and len(tokens) >= 3 and tokens[1] == "run" and os.path.basename(tokens[2]) == "pytest":
+        args = tokens[3:]
     if args is None:
         return False
     j = 0
@@ -2352,23 +2486,24 @@ def _is_full_pytest_seg(seg):
 
 
 def _is_full_cargo_seg(seg):
-    """Истина, если сегмент запускает `cargo test --workspace` или `cargo nextest run --workspace` без сужения."""
+    """Истина, если сегмент запускает `cargo test`, `cargo nextest run` или `cargo clippy` без сужения."""
     try:
         tokens = shlex.split(seg)
     except ValueError:
         tokens = seg.split()
-    i = 0
-    while i < len(tokens) and re.fullmatch(r"[A-Za-z_]\w*=.*", tokens[i]):
-        i += 1
-    if i >= len(tokens) or os.path.basename(tokens[i]) != "cargo":
+    tokens = _strip_cmd_prefixes(tokens)
+    if not tokens or os.path.basename(tokens[0]) != "cargo":
         return False
-    if i + 1 < len(tokens) and tokens[i + 1] == "test":
-        args = tokens[i + 2:]
-    elif i + 2 < len(tokens) and tokens[i + 1] == "nextest" and tokens[i + 2] == "run":
-        args = tokens[i + 3:]
+    is_clippy = False
+    if len(tokens) >= 2 and tokens[1] == "test":
+        args = tokens[2:]
+    elif len(tokens) >= 3 and tokens[1] == "nextest" and tokens[2] == "run":
+        args = tokens[3:]
+    elif len(tokens) >= 2 and tokens[1] == "clippy":
+        is_clippy = True
+        args = tokens[2:]
     else:
         return False
-    has_ws = False
     after_dd = False
     j = 0
     while j < len(args):
@@ -2390,11 +2525,9 @@ def _is_full_cargo_seg(seg):
             j += 1
             continue
         if tok == "--":
+            if is_clippy:
+                break
             after_dd = True
-            j += 1
-            continue
-        if tok == "--workspace":
-            has_ws = True
             j += 1
             continue
         if tok in _CARGO_REJECT_FLAGS or tok.startswith(_CARGO_REJECT_PREFIXES):
@@ -2405,7 +2538,7 @@ def _is_full_cargo_seg(seg):
         if not tok.startswith("-"):
             return False
         j += 1
-    return has_ws
+    return True
 
 
 def is_full_check(command):
@@ -2416,17 +2549,11 @@ def is_full_check(command):
     cands = (command,) if cmd_unwrapped == command else (command, cmd_unwrapped)
     if any(re.search(r"(?:^|[\s;&|(])" + re.escape(p) + r"\s*(?:$|[|;&>)]|2>)", c) for p in parts for c in cands):
         return True
-    has_cargo = bool(re.search(r"\bcargo\s+(?:test|nextest)\b", CHECK_CMD))
-    has_pytest = bool(re.search(r"\bpytest\b", CHECK_CMD))
-    if not (has_cargo or has_pytest):
-        return False
     for seg in re.split(r"(?:&&|\|\||[;|\n])", cmd_unwrapped):
         s = seg.strip()
         if not s:
             continue
-        if has_cargo and _is_full_cargo_seg(s):
-            return True
-        if has_pytest and _is_full_pytest_seg(s):
+        if _is_full_cargo_seg(s) or _is_full_pytest_seg(s):
             return True
     return False
 
@@ -4008,6 +4135,7 @@ def exec_agy(prompt, out_dir, tag, model="", session=None, unlock=(), extra_read
                     and isinstance(sid, str) and sid.strip()
                     and rec_idx < AGY_DENIED_READ_RECOVERIES):
                 rec_idx += 1
+                RUN["recover_count"] = RUN.get("recover_count", 0) + 1
                 path_s = diag.get("denied_path") or ""
                 path_part = f" (`{path_s[:200]}`)" if path_s else ""
                 path_log = f": {path_s[:120]}" if path_s else ""
@@ -4611,6 +4739,10 @@ def review_agy(prompt, out_dir, tag, model=None, guards=True, sink=None):
             if not isinstance(conv, str) or not conv.strip():
                 break
             rec_idx += 1
+            if sink is not None:
+                sink["recover_count"] = sink.get("recover_count", 0) + 1
+            else:
+                RUN["recover_count"] = RUN.get("recover_count", 0) + 1
             cmd_s = diag.get("denied_cmd") or ""
             cmd_part = f" (`{cmd_s[:200]}`)" if cmd_s else ""
             cmd_log = f": {cmd_s[:120]}" if cmd_s else ""
@@ -4826,6 +4958,7 @@ def review_dual(prompt, out_dir, tag, models=None):
             RUN["cost_usd"] += c
             RUN["opencode_cost_usd"] += s["opencode_cost_usd"]
             RUN["retries"] += s.get("retries", 0)
+            RUN["recover_count"] = RUN.get("recover_count", 0) + s.get("recover_count", 0)
             for k, v in s["tokens"].items():
                 RUN["tokens"][k] += v
                 RUN["review_tokens"][k] += v
@@ -5036,6 +5169,71 @@ def _extract_tool_actions(raw_p, transport):
     return read_calls, git_diff_calls
 
 
+def _parse_new_text_files_in_patch(lines, root_resolved):
+    """Возвращает {resolved_path: (header_start, content_start, file_lines, no_newline_line)}
+    для обычных текстовых новых файлов (`new file mode 100xxx`) в патче (1-based номера строк)."""
+    new_files = {}
+    n = len(lines)
+    i = 0
+    while i < n:
+        if not lines[i].startswith("diff --git "):
+            i += 1
+            continue
+        header_start = i + 1
+        i += 1
+        is_new_regular = False
+        is_binary = False
+        rel = None
+        while i < n and not lines[i].startswith("diff --git "):
+            line = lines[i]
+            if re.fullmatch(r"new file mode 100\d{3}", line):
+                is_new_regular = True
+                i += 1
+                continue
+            if line.startswith("Binary files ") or line == "GIT binary patch":
+                is_binary = True
+                i += 1
+                continue
+            if line.startswith("+++ b/") and rel is None:
+                rel = line[6:].rstrip("\t")
+                i += 1
+                continue
+            m = re.match(r"^@@ -0,0 \+1(?:,(\d+))? @@", line)
+            if m:
+                cnt_s = m.group(1)
+                if cnt_s is not None and len(cnt_s) > 9:
+                    i += 1
+                    break
+                try:
+                    raw_count = int(cnt_s) if cnt_s is not None else 1
+                except ValueError:
+                    i += 1
+                    break
+                content_start = i + 2
+                k = i + 1
+                limit = min(n, k + raw_count)
+                while k < limit and lines[k].startswith("+"):
+                    k += 1
+                file_lines = k - (i + 1)
+                i = k
+                no_newline_line = None
+                if i < n and lines[i].startswith("\\ No newline at end of file"):
+                    no_newline_line = i + 1
+                    i += 1
+                if is_new_regular and not is_binary and rel and file_lines > 0:
+                    cand = root_resolved / rel
+                    try:
+                        if not cand.is_symlink():
+                            resolved = cand.resolve()
+                            if resolved.is_relative_to(root_resolved) and resolved == cand and resolved != root_resolved:
+                                new_files[resolved] = (header_start, content_start, file_lines, no_newline_line)
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+                break
+            i += 1
+    return new_files
+
+
 def compute_read_coverage(raw_path, patch_path, transport):
     """Фактическое покрытие чтения patch_path и число контекстных файлов внутри ROOT по сырому логу ревьюера
     (принимает один путь либо список путей, например с догонами `<tag>-recover-N.raw.json` у agy).
@@ -5048,9 +5246,10 @@ def compute_read_coverage(raw_path, patch_path, transport):
     if not raw_paths or not patch_p.is_file():
         return None
     try:
-        patch_lines = len(_read_text_nofollow(patch_p, errors="replace").splitlines())
+        patch_lines_list = _read_text_nofollow(patch_p, errors="replace").splitlines()
     except OSError:
         return None
+    patch_lines = len(patch_lines_list)
     if patch_lines == 0:
         return None
     read_calls, git_diff_calls, has_any = [], 0, False
@@ -5067,6 +5266,7 @@ def compute_read_coverage(raw_path, patch_path, transport):
     patch_resolved = patch_p.resolve()
     out_dir_resolved = patch_resolved.parent
     root_resolved = ROOT.resolve()
+    new_files = _parse_new_text_files_in_patch(patch_lines_list, root_resolved)
     intervals = []
     context_files = set()
 
@@ -5082,6 +5282,13 @@ def compute_read_coverage(raw_path, patch_path, transport):
             s, e = max(1, start), min(patch_lines, end)
             if s <= e:
                 intervals.append((s, e))
+        elif resolved in new_files:
+            header_start, content_start, file_lines, no_newline_line = new_files[resolved]
+            fs, fe = max(1, start), min(file_lines, end)
+            if fs <= fe:
+                ps = header_start if fs == 1 else content_start + fs - 1
+                pe = no_newline_line if (no_newline_line is not None and fe >= file_lines) else content_start + fe - 1
+                intervals.append((ps, pe))
         elif resolved.is_relative_to(root_resolved) and not resolved.is_relative_to(out_dir_resolved):
             context_files.add(resolved)
 
@@ -5208,7 +5415,10 @@ def checks_once(out_dir, tag):
     checks_lock_fd = None
     try:
         if SERIALIZE_CHECKS and fcntl is not None:
-            checks_lock_path = git_common_dir() / "llm-loop-checks.lock"
+            if SERIALIZE_CHECKS == "global":
+                checks_lock_path = state_home() / "checks.lock"
+            else:
+                checks_lock_path = git_common_dir() / "llm-loop-checks.lock"
             try:
                 checks_lock_fd = _open_flock(checks_lock_path, shared=False, blocking=False, create=True)
             except BlockingIOError:
@@ -5827,6 +6037,7 @@ def finish(out_dir, task, code, reason):
         "after": RUN.get("after"), "note": RUN.get("note"),
         "timings": {**RUN["timings"], "total": round(time.monotonic() - RUN["started"], 1)},
         "executor": RUN["executor"], "check_fixes": RUN["check_fixes"], "retries": RUN["retries"],
+        "recover_count": RUN.get("recover_count", 0),
         "diff_bytes": RUN["diff_bytes"], "raw_diff_bytes": RUN.get("raw_diff_bytes", 0),
         "collapsed_files": RUN.get("collapsed_files", []), "out_of_scope": RUN["out_of_scope"],
         "check_cmd": CHECK_CMD, "checks_tree": RUN["checks_tree"], "checks_log": RUN["checks_log"],
@@ -5896,7 +6107,7 @@ def finish(out_dir, task, code, reason):
                    "session", "impl_transport", "reviewer", "review_transport",
                    "run_dir", "review_only",
                    "timings", "executor",
-                   "check_fixes", "retries", "diff_bytes",
+                   "check_fixes", "retries", "recover_count", "diff_bytes",
                    "raw_diff_bytes", "collapsed_files", "short_circuit",
                    "read_coverage",
                    "checks_reused_from", "checks_load", "impl_models",
@@ -5982,10 +6193,21 @@ def _open_flock(path, *, shared=False, blocking=False, create=True):
         flags = os.O_RDONLY | (os.O_CREAT if create else 0) | base_flags
     else:
         flags = os.O_RDWR | (os.O_CREAT if create else 0) | base_flags
+    dir_flags = (os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0))
     try:
-        fd = os.open(str(path), flags, 0o600)
+        dir_fd = os.open(str(path.parent), dir_flags)
     except OSError as e:
-        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно открыть файл замка {path} ({e.strerror or e})")
+        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно открыть каталог замка {path.parent} ({e.strerror or e})")
+    try:
+        try:
+            fd = os.open(path.name, flags, 0o600, dir_fd=dir_fd)
+        except OSError as e:
+            raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно открыть файл замка {path} ({e.strerror or e})")
+    finally:
+        os.close(dir_fd)
     try:
         is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
     except OSError as e:
@@ -6189,6 +6411,59 @@ def _slot_next_cmd(name, status=None, *, review_only=False, committed=False, fro
     return f"llm-loop worktree rm {name}"
 
 
+def _rmtree_writable(path, refuse_root_symlink=False):
+    """Удаляет дерево, включая read-only файлы/каталоги; chmod выполняется только для не-симлинковых каталогов."""
+    p = Path(path)
+    try:
+        root_st = os.lstat(p)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(root_st.st_mode):
+        if refuse_root_symlink:
+            raise OSError(errno.ELOOP, "путь является симлинком", str(p))
+        p.unlink()
+        return
+    if not stat.S_ISDIR(root_st.st_mode):
+        p.unlink()
+        return
+
+    open_flags = (os.O_RDONLY
+                  | getattr(os, "O_DIRECTORY", 0)
+                  | getattr(os, "O_NOFOLLOW", 0)
+                  | getattr(os, "O_CLOEXEC", 0))
+
+    def _chmod_dir_nofollow(name, dir_fd=None, *, raise_eloop=False):
+        try:
+            fd = os.open(name, open_flags, dir_fd=dir_fd)
+        except PermissionError:
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+                if raise_eloop and stat.S_ISLNK(st.st_mode):
+                    raise OSError(errno.ELOOP, "путь является симлинком", str(name))
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(name, stat.S_IMODE(st.st_mode) | 0o700, dir_fd=dir_fd)
+            except OSError as e:
+                if raise_eloop and e.errno == errno.ELOOP:
+                    raise
+            return
+        except OSError as e:
+            if raise_eloop and e.errno == errno.ELOOP:
+                raise
+            return
+        try:
+            os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | 0o700)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    _chmod_dir_nofollow(str(p), raise_eloop=refuse_root_symlink)
+    for _, dirnames, _, dirfd in os.fwalk(p, topdown=True, follow_symlinks=False):
+        for dname in dirnames:
+            _chmod_dir_nofollow(dname, dir_fd=dirfd)
+    shutil.rmtree(p)
+
+
 def _remove_managed_worktree(slot_dir, wt, wt_meta_locked=False):
     """Безопасно удаляет управляемый слот под блокирующим LOCK_EX на <git-common-dir>/llm-loop-wt.lock."""
     slot_dir = Path(slot_dir)
@@ -6216,7 +6491,7 @@ def _remove_managed_worktree(slot_dir, wt, wt_meta_locked=False):
             raise Stop(EXIT_SAFETY, f"SAFETY: путь {wt} является симлинком")
         if wt.exists():
             try:
-                shutil.rmtree(wt)
+                _rmtree_writable(wt, refuse_root_symlink=True)
             except OSError as e:
                 raise Stop(EXIT_SAFETY, f"SAFETY: не удалось удалить worktree {wt} ({e.strerror or e})")
         if slot_dir.is_symlink():
@@ -6302,54 +6577,265 @@ def _read_tail_lines(fp, max_lines=40):
     return "\n".join(lines[-max_lines:])
 
 
-def _run_worktree_setup(wt, wt_name):
-    """Выполняет worktree_setup_cmd в новом управляемом worktree и проверяет чистоту дерева."""
-    if not WORKTREE_SETUP_CMD.strip():
-        return
-    log(f"worktree_setup_cmd: {WORKTREE_SETUP_CMD}")
-    t0 = time.monotonic()
-    setup_env = child_env(LLM_LOOP_MAIN_ROOT=str(MAIN_ROOT), LLM_LOOP_WORKTREE=wt_name)
-    with tempfile.TemporaryFile(mode="w+b") as tmp_f:
-        proc = subprocess.Popen(
-            WORKTREE_SETUP_CMD, shell=True, cwd=wt, env=setup_env,
-            stdin=subprocess.DEVNULL, stdout=tmp_f, stderr=subprocess.STDOUT,
-            start_new_session=True,
+_COW_REFLINK_TIP = (
+    'tip: для ускорения Rust worktree добавьте worktree_reflink_dirs = ["target"] '
+    'в .llm-loop.toml или ~/.config/llm-loop.toml'
+)
+
+
+def _nearest_existing_ancestor(path):
+    """Возвращает ближайшего существующего предка path (или сам path), не создавая каталогов."""
+    p = Path(path)
+    while not p.exists():
+        parent = p.parent
+        if parent == p:
+            return None
+        p = parent
+    return p
+
+
+def _read_mountinfo():
+    try:
+        return Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _mountinfo_for_path(path):
+    """Возвращает (fstype, mount_source) для path по /proc/self/mountinfo, либо None."""
+    text = _read_mountinfo()
+    if not text:
+        return None
+    try:
+        target = str(Path(path).resolve())
+    except (OSError, RuntimeError):
+        return None
+    best = None
+    for idx, line in enumerate(text.splitlines()):
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        lfields = left.split(" ")
+        rfields = right.split(" ")
+        if len(lfields) < 5 or len(rfields) < 2:
+            continue
+        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), lfields[4])
+        if not mp:
+            continue
+        if mp == "/" or target == mp or target.startswith(mp.rstrip("/") + "/"):
+            cand = (len(mp), idx, rfields[0], rfields[1])
+            if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                best = cand
+    if best is None:
+        return None
+    return best[2], best[3]
+
+
+def _same_cow_mount_readonly(src_dir, target_dir, *, fstypes=("btrfs", "xfs")):
+    """Read-only проверка по /proc/self/mountinfo: оба пути лежат на одном CoW-устройстве."""
+    ancestor = _nearest_existing_ancestor(target_dir)
+    if ancestor is None:
+        return False
+    m_src = _mountinfo_for_path(src_dir)
+    m_dst = _mountinfo_for_path(ancestor)
+    if not m_src or not m_dst:
+        return False
+    fs_src, dev_src = m_src
+    fs_dst, dev_dst = m_dst
+    return bool(dev_src) and fs_src in fstypes and fs_src == fs_dst and dev_src == dev_dst
+
+
+def _supports_cow_reflink(src_dir, target_dir):
+    """Проверяет поддержку CoW reflink между src_dir и ближайшим существующим предком target_dir
+    без создания каталогов в $HOME (проба cp --reflink=always внутри git_common_dir())."""
+    src_dir = Path(src_dir)
+    cargo = src_dir / "Cargo.toml"
+    if cargo.is_symlink() or not cargo.is_file():
+        return False
+    ancestor = _nearest_existing_ancestor(target_dir)
+    if ancestor is None:
+        return False
+    try:
+        same_dev = os.stat(src_dir).st_dev == os.stat(ancestor).st_dev
+    except OSError:
+        return False
+    if not same_dev:
+        if not _same_cow_mount_readonly(src_dir, ancestor, fstypes=("btrfs",)):
+            return False
+    probe_dir = git_common_dir(src_dir)
+    if not probe_dir.is_dir():
+        return False
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".llm-loop-reflink-probe-", dir=str(probe_dir))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        res = subprocess.run(
+            ["cp", "--reflink=always", "--", str(cargo), str(tmp_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10,
         )
+        return res.returncode == 0
+    except (OSError, FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _maybe_print_cow_reflink_tip(*, probe):
+    """Печатает 1-строчную подсказку в stderr для Rust-репо с target/ на CoW ФС при пустом worktree_reflink_dirs."""
+    if WORKTREE_REFLINK_DIRS:
+        return
+    cargo = MAIN_ROOT / "Cargo.toml"
+    if cargo.is_symlink() or not cargo.is_file():
+        return
+    target_dir = MAIN_ROOT / "target"
+    if target_dir.is_symlink() or not target_dir.is_dir():
+        return
+    is_cow = (_supports_cow_reflink(MAIN_ROOT, state_home())
+              if probe else _same_cow_mount_readonly(MAIN_ROOT, state_home(), fstypes=("btrfs", "xfs")))
+    if is_cow:
+        print(_COW_REFLINK_TIP, file=sys.stderr, flush=True)
+
+
+def _run_worktree_reflink_dirs(wt):
+    """Клонирует игнорируемые каталоги из WORKTREE_REFLINK_DIRS через cp -a --reflink=always.
+    Возвращает True, если хотя бы один каталог был склонирован."""
+    did_reflink = False
+    for rel in WORKTREE_REFLINK_DIRS:
+        src = MAIN_ROOT / rel
+        dst = wt / rel
+        if _check_no_symlink_components(src, stop_at=MAIN_ROOT) is not None:
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — симлинк в пути источника",
+                  file=sys.stderr, flush=True)
+            continue
+        if not src.is_dir():
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — каталог не существует",
+                  file=sys.stderr, flush=True)
+            continue
+        ign = subprocess.run(
+            ["git", "-C", str(MAIN_ROOT), "check-ignore", "-q", "--", rel],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if ign.returncode != 0:
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — путь не в .gitignore",
+                  file=sys.stderr, flush=True)
+            continue
+        if _check_no_symlink_components(dst, stop_at=wt) is not None:
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — симлинк в пути назначения",
+                  file=sys.stderr, flush=True)
+            continue
+        if dst.exists() or dst.is_symlink():
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — путь назначения уже существует",
+                  file=sys.stderr, flush=True)
+            continue
+        def _cleanup_failed_dst(dst_path, stop_parent):
+            _rmtree_writable(dst_path)
+            cur = dst_path.parent
+            while cur != wt and cur != stop_parent and cur != cur.parent:
+                try:
+                    cur.rmdir()
+                except OSError:
+                    break
+                cur = cur.parent
+
+        existing_parent = _nearest_existing_ancestor(dst.parent)
+        dst.parent.mkdir(parents=True, exist_ok=True)
         try:
-            proc.wait(timeout=CHECK_TIMEOUT)
+            proc = subprocess.Popen(
+                ["cp", "-a", "-T", "--reflink=always", "--", str(src), str(dst)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            _cleanup_failed_dst(dst, existing_parent)
+            print(f"worktree_reflink_dirs: CoW reflink недоступен для {rel}, пропущено",
+                  file=sys.stderr, flush=True)
+            continue
+        try:
+            rc = proc.wait(timeout=CHECK_TIMEOUT)
         except subprocess.TimeoutExpired:
             kill_group(proc)
             proc.wait()
             _wait_pgid_stopped(proc.pid)
             raise _WorktreeSetupError(
-                f"worktree_setup_cmd не уложился в {CHECK_TIMEOUT} с (check_timeout)",
-                _read_tail_lines(tmp_f),
+                f"worktree_reflink_dirs ({rel}) не уложился в {CHECK_TIMEOUT} с (check_timeout)"
             )
         except BaseException as exc:
             kill_group(proc)
             proc.wait()
             _wait_pgid_stopped(proc.pid)
             raise _WorktreeSetupError(
-                f"worktree_setup_cmd прерван ({type(exc).__name__}: {exc})",
-                _read_tail_lines(tmp_f),
+                f"worktree_reflink_dirs ({rel}) прерван ({type(exc).__name__}: {exc})"
             ) from exc
-        elapsed = round(time.monotonic() - t0, 1)
-        log(f"worktree_setup_cmd завершён за {elapsed} с (код {proc.returncode})")
-        if proc.returncode != 0:
-            raise _WorktreeSetupError(
-                f"worktree_setup_cmd завершился с кодом {proc.returncode}",
-                _read_tail_lines(tmp_f),
+        if rc != 0:
+            _cleanup_failed_dst(dst, existing_parent)
+            print(f"worktree_reflink_dirs: CoW reflink недоступен для {rel}, пропущено",
+                  file=sys.stderr, flush=True)
+            continue
+        did_reflink = True
+    return did_reflink
+
+
+def _run_worktree_setup(wt, wt_name, *, check_dirty=False):
+    """Выполняет worktree_setup_cmd в новом управляемом worktree и проверяет чистоту дерева."""
+    has_cmd = bool(WORKTREE_SETUP_CMD.strip())
+    if has_cmd:
+        log(f"worktree_setup_cmd: {WORKTREE_SETUP_CMD}")
+        t0 = time.monotonic()
+        setup_env = child_env(LLM_LOOP_MAIN_ROOT=str(MAIN_ROOT), LLM_LOOP_WORKTREE=wt_name)
+        with tempfile.TemporaryFile(mode="w+b") as tmp_f:
+            proc = subprocess.Popen(
+                WORKTREE_SETUP_CMD, shell=True, cwd=wt, env=setup_env,
+                stdin=subprocess.DEVNULL, stdout=tmp_f, stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
-    dirty_wt = git("status", "--porcelain").strip()
-    if dirty_wt:
-        raise _WorktreeSetupError(
-            "worktree_setup_cmd оставил незакоммиченные или неигнорируемые файлы в новом worktree",
-            dirty_wt,
-        )
+            try:
+                proc.wait(timeout=CHECK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                kill_group(proc)
+                proc.wait()
+                _wait_pgid_stopped(proc.pid)
+                raise _WorktreeSetupError(
+                    f"worktree_setup_cmd не уложился в {CHECK_TIMEOUT} с (check_timeout)",
+                    _read_tail_lines(tmp_f),
+                )
+            except BaseException as exc:
+                kill_group(proc)
+                proc.wait()
+                _wait_pgid_stopped(proc.pid)
+                raise _WorktreeSetupError(
+                    f"worktree_setup_cmd прерван ({type(exc).__name__}: {exc})",
+                    _read_tail_lines(tmp_f),
+                ) from exc
+            elapsed = round(time.monotonic() - t0, 1)
+            log(f"worktree_setup_cmd завершён за {elapsed} с (код {proc.returncode})")
+            if proc.returncode != 0:
+                raise _WorktreeSetupError(
+                    f"worktree_setup_cmd завершился с кодом {proc.returncode}",
+                    _read_tail_lines(tmp_f),
+                )
+    if has_cmd or check_dirty:
+        dirty_wt = git("status", "--porcelain").strip()
+        if dirty_wt:
+            if has_cmd and check_dirty:
+                src_label = "worktree_reflink_dirs/worktree_setup_cmd"
+            elif has_cmd:
+                src_label = "worktree_setup_cmd"
+            else:
+                src_label = "worktree_reflink_dirs"
+            raise _WorktreeSetupError(
+                f"{src_label} оставил незакоммиченные или неигнорируемые файлы в новом worktree",
+                dirty_wt,
+            )
 
 
 @contextlib.contextmanager
-def _enter_run_worktree(args, *, continue_ctx=None):
+def _enter_run_worktree(args, *, continue_ctx=None, setup_timing=None):
     """Глубокий контекст входа в целевой worktree для run():
     - при --continue или без --worktree: при необходимости переключается в целевой worktree, проверяет
       CHECK_CMD (и HEAD/base для --continue) и захватывает _acquire_run_locks();
@@ -6566,7 +7052,13 @@ def _enter_run_worktree(args, *, continue_ctx=None):
                 stack.enter_context(in_worktree(wt, discover_mcp=True))
                 if not CHECK_CMD:
                     usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
-                _run_worktree_setup(wt, wt_name)
+                _maybe_print_cow_reflink_tip(probe=True)
+                t_setup = time.monotonic()
+                did_reflink = _run_worktree_reflink_dirs(wt)
+                has_setup_cmd = bool(WORKTREE_SETUP_CMD.strip())
+                _run_worktree_setup(wt, wt_name, check_dirty=did_reflink or bool(WORKTREE_REFLINK_DIRS))
+                if (did_reflink or has_setup_cmd) and setup_timing is not None:
+                    setup_timing["worktree_setup"] = time.monotonic() - t_setup
             except BaseException as exc:
                 for s in (signal.SIGTERM, signal.SIGHUP):
                     signal.signal(s, signal.SIG_IGN)
@@ -6656,7 +7148,8 @@ def run(args):
     # Fail-fast до создания/входа в --worktree (предупреждения по отсутствующим путям конфига — один раз внутри).
     resolve_extra_read_paths(EXTRA_READ_PATHS, cli_read_paths, warn=False)
 
-    with _enter_run_worktree(args, continue_ctx=continue_ctx) as (locks, early_code):
+    setup_timing = {}
+    with _enter_run_worktree(args, continue_ctx=continue_ctx, setup_timing=setup_timing) as (locks, early_code):
         if early_code is not None:
             return early_code
         extra_read_paths = resolve_extra_read_paths(EXTRA_READ_PATHS, cli_read_paths)
@@ -6687,6 +7180,10 @@ def run(args):
             RUN.update(fresh_run(), review_only=bool(args.review_only),
                        args={"scope": args.scope, "unlock": args.unlock, "base": args.base,
                              "rounds": args.rounds, "read_paths": list(cli_read_paths)})
+            if "worktree_setup" in setup_timing:
+                setup_s = setup_timing["worktree_setup"]
+                RUN["timings"]["worktree_setup"] = round(setup_s, 1)
+                RUN["started"] -= setup_s
             old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
             try:
                 write(out_dir, "task.md", task)
@@ -8130,6 +8627,14 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
             result["checks_log"] = "checks-commit.log"
             result["checks_reused_from"] = None
             result["checks_load"] = list(result.get("checks_load") or []) + list(RUN.get("checks_load") or [])
+            run_timings = RUN.get("timings") or {}
+            if "checks" in run_timings or "checks_wait" in run_timings:
+                timings = dict(result.get("timings") or {})
+                if "checks" in run_timings:
+                    timings["checks_commit"] = run_timings["checks"]
+                if "checks_wait" in run_timings:
+                    timings["checks_commit_wait"] = run_timings["checks_wait"]
+                result["timings"] = timings
         try:
             atomic_write_json(res_path, result)
         except Stop as e:
@@ -8412,6 +8917,78 @@ def cost_breakdown(rows):
     return total, executor, review
 
 
+def _fmt_tok(n):
+    """Человекочитаемое форматирование числа токенов: 1.2M, 340.0K, 850."""
+    n = int(n or 0)
+    if n >= 999_950:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def full_token_breakdown(rows):
+    """Полная разбивка токенов {input, output, reasoning, cache_read} по ролям (total/executor/review)
+    и категориям (tasks/gates по bool(review_only)). Для agy reasoning — подмножество output, не складывается."""
+    keys = ("input", "output", "reasoning", "cache_read")
+
+    def _acc(dst, src):
+        if not isinstance(src, dict):
+            return
+        for k in keys:
+            v = src.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0:
+                dst[k] += int(v)
+
+    out = {g: {k: 0 for k in keys} for g in ("total", "executor", "review", "tasks", "gates")}
+    for r in rows:
+        tot = r.get("tokens")
+        _acc(out["total"], tot)
+        _acc(out["executor"], r.get("executor_tokens"))
+        _acc(out["review"], r.get("review_tokens"))
+        _acc(out["gates"] if bool(r.get("review_only")) else out["tasks"], tot)
+    return out
+
+
+def _fmt_tok_group(t):
+    think = f" ({_fmt_tok(t['reasoning'])} think)" if t.get("reasoning", 0) > 0 else ""
+    return (f"{_fmt_tok(t.get('input', 0))} in · {_fmt_tok(t.get('output', 0))} out{think} · "
+            f"{_fmt_tok(t.get('cache_read', 0))} cache")
+
+
+def _transport_summary(rows):
+    impl_c = collections.Counter(
+        r["impl_transport"] for r in rows if isinstance(r.get("impl_transport"), str) and r["impl_transport"]
+    )
+    rev_c = collections.Counter(
+        r["review_transport"] for r in rows if isinstance(r.get("review_transport"), str) and r["review_transport"]
+    )
+    parts = []
+    if impl_c:
+        parts.append("исполнитель " + ", ".join(f"{k} {v}" for k, v in sorted(impl_c.items())))
+    if rev_c:
+        parts.append("ревью " + ", ".join(f"{k} {v}" for k, v in sorted(rev_c.items())))
+    return "; ".join(parts)
+
+
+def _print_token_and_transport_summary(rows):
+    ft = full_token_breakdown(rows)
+    if any(ft["total"].values()) or any(ft["executor"].values()) or any(ft["review"].values()):
+        print(f"токены всего: {_fmt_tok_group(ft['total'])} — "
+              f"исполнитель {_fmt_tok_group(ft['executor'])}, "
+              f"ревьюер {_fmt_tok_group(ft['review'])}")
+        tg_parts = []
+        if any(ft["tasks"].values()):
+            tg_parts.append(f"задачи: {_fmt_tok_group(ft['tasks'])}")
+        if any(ft["gates"].values()):
+            tg_parts.append(f"гейты: {_fmt_tok_group(ft['gates'])}")
+        if tg_parts:
+            print("  " + "; ".join(tg_parts))
+    tr_s = _transport_summary(rows)
+    if tr_s:
+        print(f"транспорты: {tr_s}")
+
+
 def spent(args):
     rows = ledger_rows(args.since)
     total, executor, review, legacy = token_breakdown(rows)
@@ -8421,6 +8998,7 @@ def spent(args):
           f"opencode: ${sum(r.get('opencode_cost_usd', 0) or 0 for r in rows):.2f} "
           f"(у подписки cost=0; токены output: {total} — исполнитель {executor}, ревьюер {review}, "
           f"до разделения {legacy})")
+    _print_token_and_transport_summary(rows)
     return 0
 
 
@@ -8444,16 +9022,69 @@ def stats(args):
     total_tokens, executor_tokens, review_tokens, legacy_tokens = token_breakdown(rows)
     print(f"токены output: {total_tokens} — исполнитель {executor_tokens}, ревьюер {review_tokens}, "
           f"до разделения {legacy_tokens}")
-    timed_rows = [r for r in rows if r.get("timings")]
+    _print_token_and_transport_summary(rows)
+
+    def _is_nonneg_num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+    runs_is_sym = RUNS.is_symlink()
+    runs_bases = [] if runs_is_sym else [RUNS]
+    if not runs_is_sym:
+        try:
+            runs_res = RUNS.resolve()
+            if runs_res not in runs_bases:
+                runs_bases.append(runs_res)
+        except (OSError, RuntimeError):
+            pass
+
+    timed_pairs = []
+    for r in rows:
+        t_raw = r.get("timings")
+        if (r.get("status") == "SAFETY"
+                and isinstance(t_raw, dict)
+                and set(t_raw) == {"total"}
+                and _is_nonneg_num(t_raw.get("total"))
+                and t_raw["total"] <= 2.0):
+            continue
+        t = dict(t_raw) if isinstance(t_raw, dict) else {}
+        if (r.get("worktree")
+                and isinstance(r.get("run_dir"), str)
+                and r["run_dir"]
+                and not runs_is_sym
+                and "\x00" not in r["run_dir"]):
+            try:
+                res_p = Path(r["run_dir"]) / "result.json"
+                if ".." not in res_p.parts:
+                    base = next((b for b in runs_bases if res_p.is_relative_to(b)), None)
+                    if (base is not None
+                            and res_p.parent != base
+                            and _check_no_symlink_components(res_p, stop_at=base) is None):
+                        res_data = json.loads(_read_text_nofollow(res_p, max_bytes=1024 * 1024))
+                        if isinstance(res_data, dict):
+                            rd = res_data.get("run_dir")
+                            valid_rd = rd is None or rd in (str(res_p.parent), str(res_p.parent.resolve()))
+                            if valid_rd and isinstance(res_data.get("timings"), dict):
+                                rt = res_data["timings"]
+                                for k in ("checks_commit", "checks_commit_wait"):
+                                    if _is_nonneg_num(rt.get(k)):
+                                        t[k] = rt[k]
+            except (OSError, ValueError, RuntimeError):
+                pass
+        if any(_is_nonneg_num(v) for v in t.values()):
+            timed_pairs.append((r, t))
+    timed_rows = [r for r, _ in timed_pairs]
     if not timed_rows:
         print("длительностей шагов в ledger нет (запуски старой версии)")
     else:
         print(f"время шагов, мин (запусков с данными: {len(timed_rows)}):")
-        names = {"total": "всего", "impl": "ход исполнителя", "fix": "исправление проверок", "checks": "проверки",
+        names = {"total": "всего", "worktree_setup": "подготовка worktree",
+                 "impl": "ход исполнителя", "fix": "исправление проверок", "checks": "проверки",
                  "checks_wait": "ожидание очереди проверок",
+                 "checks_commit": "проверки при коммите",
+                 "checks_commit_wait": "ожидание checks-commit",
                  "review": "ревью", "respond": "ответ на ревью", "validate": "валидация"}
         for kind, name in names.items():
-            vals = [r["timings"][kind] / 60 for r in timed_rows if kind in r["timings"]]
+            vals = [t[kind] / 60 for _, t in timed_pairs if kind in t and _is_nonneg_num(t[kind])]
             if vals:
                 print(f"  {name:26} запусков {len(vals):3}  медиана {statistics.median(vals):5.1f}  "
                       f"сумма {sum(vals) / 60:5.1f} ч")
@@ -8472,6 +9103,15 @@ def stats(args):
                   f"{sum(x.get('memory_stall_s', 0) for x in loads) / 60:.1f} мин, диска "
                   f"{sum(x.get('io_stall_s', 0) for x in loads) / 60:.1f} мин; "
                   f"прогонов, где машина ждала больше 20% времени: {len(slow)}")
+    wt_count = sum(1 for r in rows if r.get("worktree"))
+    if wt_count:
+        wt_setup_n = sum(1 for _, t in timed_pairs if "worktree_setup" in t and _is_nonneg_num(t["worktree_setup"]))
+        wt_cc_n = sum(1 for _, t in timed_pairs if "checks_commit" in t and _is_nonneg_num(t["checks_commit"]))
+        print(f"worktree: запусков {wt_count} (worktree_setup: {wt_setup_n}, checks_commit: {wt_cc_n})")
+    rec_vals = [int(r["recover_count"]) for r in rows
+                if _is_nonneg_num(r.get("recover_count")) and r["recover_count"] > 0]
+    if rec_vals:
+        print(f"восстановительных догонов (recover_count): {sum(rec_vals)} в {len(rec_vals)} запусках")
     models = collections.defaultdict(list)
     for r in rows:
         if not r.get("review_only") and r.get("impl_models"):
@@ -8480,7 +9120,8 @@ def stats(args):
         print("исполнитель по моделям (запуски, где модель записана):")
         for name, rs in sorted(models.items(), key=lambda kv: -len(kv[1])):
             ok = [r for r in rs if r["status"] == "PASS"]
-            impl = [(r.get("timings") or {})["impl"] / 60 for r in ok if (r.get("timings") or {}).get("impl")]
+            impl = [(r.get("timings") or {})["impl"] / 60 for r in ok
+                    if _is_nonneg_num((r.get("timings") or {}).get("impl")) and (r.get("timings") or {})["impl"] > 0]
             print(f"  {name}: запусков {len(rs)} ({by_status(rs)}), PASS с раундом ответа на ревью "
                   f"{sum(1 for r in ok if r.get('rounds'))} из {len(ok)}, ход в PASS: медиана "
                   f"{statistics.median(impl) if impl else 0:.1f} мин, ходов исправления проверок "
@@ -8493,7 +9134,8 @@ def stats(args):
     if reviewers:
         print("ревью по моделям (запуски, дошедшие до ревью):")
         for name, rs in sorted(reviewers.items(), key=lambda kv: -len(kv[1])):
-            rev_t = [(r.get("timings") or {})["review"] / 60 for r in rs if (r.get("timings") or {}).get("review")]
+            rev_t = [(r.get("timings") or {})["review"] / 60 for r in rs
+                     if _is_nonneg_num((r.get("timings") or {}).get("review")) and (r.get("timings") or {})["review"] > 0]
             med_s = f", ревью: медиана {statistics.median(rev_t):.1f} мин" if rev_t else ""
             print(f"  {name}: запусков {len(rs)} ({by_status(rs)}){med_s}")
     sc = collections.Counter(r.get("short_circuit") for r in rows if r.get("short_circuit"))
@@ -8501,10 +9143,9 @@ def stats(args):
         print("ранние остановки (short_circuit): " + ", ".join(f"{k} {v}" for k, v in sorted(sc.items())))
     covs = [r["read_coverage"] for r in rows if isinstance(r.get("read_coverage"), dict)]
     if covs:
-        is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
-        valid_covs = [c for c in covs if is_num(c.get("ratio")) or is_num(c.get("context_reads"))]
-        ratios = [c["ratio"] for c in valid_covs if is_num(c.get("ratio"))]
-        ctx_reads = [c["context_reads"] for c in valid_covs if is_num(c.get("context_reads"))]
+        valid_covs = [c for c in covs if _is_nonneg_num(c.get("ratio")) or _is_nonneg_num(c.get("context_reads"))]
+        ratios = [c["ratio"] for c in valid_covs if _is_nonneg_num(c.get("ratio"))]
+        ctx_reads = [c["context_reads"] for c in valid_covs if _is_nonneg_num(c.get("context_reads"))]
         cov_parts = []
         if ratios:
             cov_parts.append(f"медиана ratio {statistics.median(ratios):.2f}")
@@ -8542,17 +9183,62 @@ def finding_text(text, fid):
 def leftovers(args):
     """Находки, пережившие PASS (не мешали вердикту, отклонены, приняты арбитром), — с текстом и ответом
     исполнителя: оркестратору не нужно перечитывать ревью каждого запуска и вести их список руками."""
-    dirs = [resolve_run_dir(r) for r in args.runs] if args.runs else iter_run_dirs(require_result=True)
+    summary = bool(getattr(args, "summary", False))
+    committed_only = bool(getattr(args, "committed_only", False))
+    no_gates = bool(getattr(args, "no_gates", False))
+    if args.runs:
+        dirs = []
+        for r in args.runs:
+            _check_show_target_symlinks(r)
+            dirs.append(resolve_run_dir(r))
+    else:
+        dirs = iter_run_dirs(require_result=True)
+
+    def _scalar_ids(seq):
+        if not isinstance(seq, list):
+            return []
+        return [x for x in seq if isinstance(x, (str, int, float)) and not isinstance(x, bool)]
+
     shown = 0
+    total_findings = 0
     for out_dir in dirs:
         try:
             res = json.loads(_read_text_nofollow(out_dir / "result.json"))
         except (OSError, ValueError):
             usage(f"{out_dir}: нет result.json — это не каталог запуска")
-        ids = res.get("leftover_findings") or (res.get("accepted_open") or {}).get("open_findings") or []
-        if not ids or (args.since and res.get("ts", "") < args.since and not args.runs):
+        if not isinstance(res, dict):
+            usage(f"{out_dir}: некорректный result.json (ожидался JSON-объект)")
+        acc_open = res.get("accepted_open")
+        open_findings = acc_open.get("open_findings") if isinstance(acc_open, dict) else None
+        ids = list(dict.fromkeys([
+            *_scalar_ids(res.get("leftover_findings")),
+            *_scalar_ids(open_findings),
+        ]))
+        ts_val = res.get("ts") if isinstance(res.get("ts"), str) else ""
+        if not ids or (args.since and ts_val < args.since and not args.runs):
             continue
-        answers = {f["id"]: f for r in res.get("responses", []) for f in r["findings"]}
+        status_s = res.get("status", "?")
+        commit_val = res.get("commit") if isinstance(res.get("commit"), str) else ""
+        if committed_only and not commit_val:
+            continue
+        if no_gates and bool(res.get("review_only")):
+            continue
+        if summary:
+            commit_s = commit_val[:9] if commit_val else "uncommitted"
+            gate_s = "/gate" if bool(res.get("review_only")) else ""
+            ids_s = ", ".join(str(x) for x in ids)
+            print(f"{out_dir.name} [{status_s}/{commit_s}{gate_s}]: {len(ids)} шт. ({ids_s})")
+            total_findings += len(ids)
+            shown += 1
+            continue
+        raw_resps = res.get("responses")
+        answers = {
+            f["id"]: f
+            for r in (raw_resps if isinstance(raw_resps, list) else [])
+            if isinstance(r, dict)
+            for f in (r.get("findings") if isinstance(r.get("findings"), list) else [])
+            if isinstance(f, dict) and "id" in f
+        }
         # Сначала последняя валидация: в ней находка описана по состоянию после ответа исполнителя.
         # Per-side артефакты dual (-a/-b/-fmt) исключаем: merged несёт сквозную нумерацию, стороны — свою.
         sources = sorted((f for f in out_dir.glob("validate-*.md")
@@ -8564,15 +9250,20 @@ def leftovers(args):
                     texts.append(_read_text_nofollow(f))
                 except OSError:
                     pass
-        commit = f", коммит {res['commit'][:9]}" if res.get("commit") else ""
-        print(f"## {out_dir.name} — {res.get('task', '')} ({res['status']}{commit})\n")
+        commit = f", коммит {commit_val[:9]}" if commit_val else ""
+        print(f"## {out_dir.name} — {res.get('task', '')} ({status_s}{commit})\n")
         for fid in ids:
-            body = next((t for t in (finding_text(x, fid) for x in texts) if t), "(текста в ревью не нашлось)")
+            if isinstance(fid, str) and re.fullmatch(r"[A-Z]{1,3}\d+", fid):
+                body = next((t for t in (finding_text(x, fid) for x in texts) if t), "(текста в ревью не нашлось)")
+            else:
+                body = str(fid)
             a = answers.get(fid)
             print(body + (f"\nОтвет исполнителя: {a['status']} — {a['note']}" if a else "") + "\n")
         shown += 1
     if not shown:
         print("оставшихся находок нет")
+    elif summary:
+        print(f"всего: {shown} запусков, {total_findings} находок")
     return 0
 
 
@@ -8865,6 +9556,7 @@ def config_cmd(args):
         "gate_review_models": list(GATE_REVIEW_MODELS),
         "serialize_checks": SERIALIZE_CHECKS,
         "worktree_setup_cmd": WORKTREE_SETUP_CMD,
+        "worktree_reflink_dirs": list(WORKTREE_REFLINK_DIRS),
         "executor_mcp_allow": sorted(EXECUTOR_MCP_ALLOW),
         "agy_sandbox": AGY_SANDBOX,
         "claude_sandbox": CLAUDE_SANDBOX,
@@ -8886,6 +9578,7 @@ def config_cmd(args):
         else:
             val_s = str(v)
         print(f"{k}: {val_s}")
+    _maybe_print_cow_reflink_tip(probe=False)
     return 0
 
 
@@ -8942,7 +9635,9 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
 # check_timeout_retries = 1                        # повторов проверок после таймаута до INFRA (0 — сразу INFRA)
 # serialize_checks = true                          # очередь check_cmd между параллельными worktree репозитория
-                                                   # на <git-common-dir>/llm-loop-checks.lock (false — параллельно)
+                                                   # на <git-common-dir>/llm-loop-checks.lock ("global" — глобальный
+                                                   # замок <state_home>/checks.lock между всеми репозиториями;
+                                                   # false — параллельно)
 # worktree_setup_cmd = ""                          # инициализация нового --worktree (в <wt>, таймаут check_timeout;
                                                    # env: LLM_LOOP_MAIN_ROOT, LLM_LOOP_WORKTREE, GIT_OPTIONAL_LOCKS=0).
                                                    # Рецепты:
@@ -8951,6 +9646,8 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
                                                    #   "cp \"$LLM_LOOP_MAIN_ROOT/.env.test\" .env.test" (если в .gitignore)
                                                    # Не делайте симлинки на editable .venv или node_modules из MAIN_ROOT —
                                                    # это ломает .pth/workspace-резолвинг и песочницы.
+# worktree_reflink_dirs = []                       # игнорируемые каталоги сборки для CoW-клонирования в новый --worktree
+                                                   # (cp -a --reflink=always; например ["target"] на Btrfs/XFS)
 # epic_transport = "claude"                        # клиент оркестратора: claude | opencode | agy
 # epic_compact_window = "300k"                     # порог автосжатия сессии llm-loop epic ("" — не задавать)
 # epic_model = ""                                  # модель сессии llm-loop epic (пусто — модель клиента по умолчанию)
@@ -8977,7 +9674,11 @@ def init(args):
     cmd = args.check_cmd or detect_check_cmd()
     check_line = f"check_cmd = {json.dumps(cmd)}" if cmd else \
         '# check_cmd = "..."   # не удалось угадать: укажите команду проверок'
-    CONFIG_FILE.write_text(CONFIG_TEMPLATE.format(check_line=check_line))
+    content = CONFIG_TEMPLATE.format(check_line=check_line)
+    cargo_toml = MAIN_ROOT / "Cargo.toml"
+    if cargo_toml.is_file() and not cargo_toml.is_symlink() and _supports_cow_reflink(MAIN_ROOT, state_home()):
+        content = content.replace("# worktree_reflink_dirs = []", 'worktree_reflink_dirs = ["target"]', 1)
+    CONFIG_FILE.write_text(content)
     ignored = subprocess.run(["git", "check-ignore", "-q", ".llm-loop/x"], cwd=ROOT).returncode == 0
     if not ignored:
         gi = ROOT / ".gitignore"
@@ -9425,6 +10126,12 @@ def main():
     lf.add_argument("runs", nargs="*", metavar="RUN|NAME",
                     help="каталоги/ID запусков или имена слотов worktree (по умолчанию все)")
     lf.add_argument("--since", help="учитывать запуски с этой отметки (ISO, как ts в ledger)")
+    lf.add_argument("--summary", action="store_true",
+                    help="компактная сводка: 1 строка на запуск и итог")
+    lf.add_argument("--committed-only", action="store_true",
+                    help="показывать только закоммиченные запуски")
+    lf.add_argument("--no-gates", action="store_true",
+                    help="исключить гейты (--review-only)")
     lf.set_defaults(fn=leftovers)
     e = sub.add_parser("epic", help="сессия оркестратора: claude, opencode или agy со skill llm-loop-epic",
                        description="Клиент — epic_transport или --transport (claude|opencode|agy). Аргументы после -- "

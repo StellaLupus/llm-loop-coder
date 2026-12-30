@@ -30,7 +30,7 @@
                 └── ...
 ```
 
-Базовый каталог `<состояние>` выбирается по порядку: `$LLM_LOOP_HOME` → `$XDG_STATE_HOME/llm-loop` → `~/.local/state/llm-loop`. Узнать путь для текущего репозитория: `llm-loop home` (всегда печатает корневой `RUNS`).
+Базовый каталог `<состояние>` выбирается по порядку: `$LLM_LOOP_HOME` → `$XDG_STATE_HOME/llm-loop` → `~/.local/state/llm-loop`. Узнать путь для текущего репозитория: `llm-loop -C <repo> home` (всегда печатает корневой `RUNS`). Посмотреть компактную сводку последнего или указанного запуска: `llm-loop -C <repo> show [RUN|name] [--json]`.
 
 - **Поджурналы для `git worktree`:** запуски в `MAIN_ROOT` пишутся в `RUNS/<время>/` и `RUNS/ledger.jsonl`; запуски в linked worktree сразу создаются на постоянном пути `RUNS/wt/<wt-slug>/<время>-<wt-slug>[-n]/` и пишут в `RUNS/wt/<wt-slug>/ledger.jsonl` (в `result.json` сохраняются `worktree` и `worktree_name`). Каталоги запусков не перемещаются, а `stats` и `spent` агрегируют все `ledger.jsonl`.
 - **Миграция старых запусков:** `llm-loop migrate` переносит запуски из `.llm-loop/` проекта во внешний журнал (переписывает `run_dir`, архивирует `ledger.jsonl` → `ledger.jsonl.migrated`). Записки оркестратора (`epic.md`, `pr.md`) остаются в `.llm-loop/`, поэтому каталог по-прежнему добавляется в `.gitignore`.
@@ -43,7 +43,7 @@
 | Файл | Назначение |
 |---|---|
 | `task.md` | Исходная постановка задачи |
-| `impl.jsonl` / `impl.md` | Сырой поток исполнителя (`opencode`, `agy` или `claude`) и итоговый отчёт |
+| `impl.jsonl` / `impl.md` | Сырой поток исполнителя (`opencode`, `agy` или `claude`) и итоговый отчёт; при догоне `exec_agy` после отказа `read_file` пишутся `impl-recover-N.jsonl` |
 | `checks-N.log` / `checks-commit.log` | Лог выполнения `check_cmd` (`checks-commit.log` — лог проверки стыка при кросс-worktree `llm-loop commit`) |
 | `checks-N-fixK.jsonl` / `.md` / `.log` | Ход исправления красных проверок и их повторный прогон |
 | `prev-checks-0-fixK.md` | Отчёты доревьюшных исправлений, перенесённые при быстром `--continue` |
@@ -73,12 +73,14 @@
 
 | Группа | Поля | Описание |
 |---|---|---|
-| **Тайминги и проверки** | `timings`, `executor`, `check_fixes`, `retries`, `check_timeouts`, `diff_bytes`, `raw_diff_bytes`, `collapsed_files`, `checks_reused_from`, `short_circuit`, `read_coverage` | Секунды по шагам (`impl`, `fix`, `checks`, `checks_wait` при ожидании очереди `serialize_checks`, `review`, `respond`, `validate`, `total`), время shell-команд исполнителя, размер патча до/после `diff_collapse`, список свёрнутых файлов, причина короткого замыкания в `OPEN` (`"clarify"`, `"noop"`, `"flake_check"` или `null`) и компактное покрытие чтения первого ревью (`ratio`, `context_reads`, `git_diff_calls` или `null`) |
+| **Тайминги и проверки** | `timings`, `executor`, `check_fixes`, `retries`, `recover_count`, `check_timeouts`, `diff_bytes`, `raw_diff_bytes`, `collapsed_files`, `checks_reused_from`, `short_circuit`, `read_coverage` | Секунды по шагам (`worktree_setup` при реальном reflink или `worktree_setup_cmd`, `impl`, `fix`, `checks`, `checks_wait` при ожидании `serialize_checks`, `checks_commit` / `checks_commit_wait` при кросс-worktree коммите (пишутся в `result.json` без мутации append-only `ledger.jsonl` и дочитываются в `stats`), `review`, `respond`, `validate`, `total`), время shell-команд исполнителя, число восстановительных догонов `agy` (`recover_count`), размер патча до/после `diff_collapse`, список свёрнутых файлов, причина короткого замыкания в `OPEN` (`"clarify"`, `"noop"`, `"flake_check"` или `null`) и компактное покрытие чтения первого ревью (`ratio`, `context_reads`, `git_diff_calls` или `null`) |
 | **Нагрузка машины** | `checks_load` | По прогону проверок: длительность, ожидание памяти/диска по PSI, load average и swap до/после — позволяет отличить медленные тесты от перегруженного хоста (сводка в `stats`) |
 | **Модели и продолжение** | `impl_models`, `impl_transport`, `reviewer`, `review_transport`, `impl_agy_usage`, `impl_tree`, `review_sides`, `safety_step`, `safety_role`, `head`, `args`, `note`, `worktree`, `worktree_name`, `background_turns` | Реально работавшие модели исполнителя и ревьюера (`stats` сводит по ним; `reviewer`/`review_transport` равны `null` при остановке до ревью), транспорт (`"opencode"`/`"agy"`/`"claude"`/`"dual"`/`null`), кумулятивный `usage` для дельт `agy`, снимок дерева для быстрого `--continue`, разбивка сторон `dual`, атрибуция `SAFETY` (`step`/`role`) |
 | **Расходы и токены** | `cost_usd`, `executor_cost_usd`, `review_cost_usd`, `opencode_cost_usd`, `executor_tokens`, `review_tokens`, `tokens` | `cost_usd = executor_cost_usd + review_cost_usd` (Claude); токены `input`/`output`/`reasoning`/`cache` раздельно и суммой (с дельтовым учётом многоходовых бесед `agy`, `--continue` и форматного догона `dual`) |
 
-`llm-loop spent` и `stats` показывают общий итог, разбивку по ролям (при ненулевом `executor_cost_usd` — `(исполнитель $X.XX, ревьюер $Y.YY)`) и неразнесённый остаток старых строк `ledger.jsonl`. У подписочных провайдеров `cost = 0` — реальный расход смотрите в токенах и консоли провайдера.
+`llm-loop spent` и `stats` показывают общий итог, разбивку по ролям (при ненулевом `executor_cost_usd` — `(исполнитель $X.XX, ревьюер $Y.YY)`), неразнесённый остаток старых строк `ledger.jsonl`, полную подписочную разбивку токенов (`input` / `output` (`thinking`) / `cache_read` — без сложения `output + thinking`, поскольку в `agy` `thinking_tokens` является подмножеством `output_tokens`) по ролям и по категориям «задачи / гейты» (`review_only`), а также сводки по фактическим транспортам (`agy`, `opencode`, `claude`). Дополнительно `stats` выводит сводки по `worktree` (`worktree_setup`, `checks_commit`) и `recover_count`. Мгновенные pre-flight `SAFETY` (`set(timings) == {"total"}` и `total <= 2.0`) исключаются из медиан `stats` (при сохранении `result.json`). У подписочных провайдеров `cost = 0` — реальный расход смотрите в токенах и консоли провайдера.
+
+Для обзора оставшихся находок по серии запусков команда `llm-loop leftovers` поддерживает флаги `--summary` (1 компактная строка на запуск + итог; при отсутствии находок — `оставшихся находок нет`), `--committed-only` (только закоммиченные запуски) и `--no-gates` (исключить `--review-only` гейты).
 
 ---
 
@@ -90,7 +92,7 @@
 flowchart LR
     Start["run --continue"] --> CheckHead{"HEAD сдвинулся?"}
     CheckHead -- "да" --> Err64(["Код 64 → --allow-dirty --base HEAD"])
-    CheckHead -- "нет" --> Fast{"INFRA, rounds=0, без --note, дерево то же?"}
+    CheckHead -- "нет" --> Fast{"INFRA / flake_check / review-1 SAFETY, rounds=0, без --note, дерево то же?"}
     Fast -- "да" --> SkipImpl["Пропуск impl → проверки / ревью"]
     Fast -- "нет" --> SameTr{"Тот же транспорт?"}
     SameTr -- "да" --> Resume["Та же сессия клиента"]
@@ -99,7 +101,7 @@ flowchart LR
 
 - **Тот же транспорт:** исполнитель продолжает в своей сессии без перечитывания кода с нуля (прерванная сессия `opencode` импортируется из `<ход>.session.json`).
 - **Смена транспорта** (изменился `impl_transport` в конфиге или сработала межтранспортная эскалация): стартует новая сессия целевого клиента с `git diff --stat` и прошлыми отчётами (включая `REJECTED`) без дублирования задачи; при пропуске `impl` шапка `build_handoff_head` подкладывается в `checks-0-fix` / `respond-1`.
-- **Быстрый пропуск `impl` после `INFRA` или `review-1` `SAFETY`:** если `rounds == 0`, не передан `--note`, нет файла прерванной сессии `opencode` и дерево не изменилось (сверка по `impl_tree`, для старых `INFRA`-запусков — по `checks_tree`; для `SAFETY` строго при `safety_role == "reviewer"`, `safety_step == "review-1"`, `checks_rc == 0` и `impl_tree == checks_tree`), конвейер переносит `impl.md`, `prev-checks-0-fix*`, `impl_transport` и `impl_agy_usage` и сразу идёт к проверкам (а если дерево уже зелёное — сразу к ревью).
+- **Быстрый пропуск `impl` после `INFRA`, `flake_check` или `review-1` `SAFETY`:** если `rounds == 0`, не передан `--note`, нет файла прерванной сессии `opencode` и дерево не изменилось (сверка по `impl_tree`, для старых `INFRA`-запусков — по `checks_tree`; для `OPEN` с `short_circuit == "flake_check"` — повторный запуск `checks-0` без нового хода `impl`; для `SAFETY` строго при `safety_role == "reviewer"`, `safety_step == "review-1"`, `checks_rc == 0` и `impl_tree == checks_tree`), конвейер переносит `impl.md`, `prev-checks-0-fix*`, `impl_transport` и `impl_agy_usage` и сразу идёт к проверкам (а если дерево уже зелёное — сразу к ревью).
 - **Восстановление после `SIGKILL` (`state.json`):** пока запуск выполняется, конвейер атомарно обновляет `state.json` (`run_dir`, `head`, `base_tree`, `args`, `review_only`, `rounds`, `session`, `impl_transport`, `impl_models`, `impl_tree`, `impl_agy_usage`, `worktree`, `worktree_name`) и удаляет его в `finish()`. При `FileNotFoundError` на `result.json` команда `--continue` читает `state.json` с теми же проверками `HEAD`, `base_tree` и запретом `--review-only` (битый `result.json` по-прежнему даёт код `64`).
 
 ---
@@ -114,7 +116,7 @@ flowchart LR
 
 ## Повторные гейты ветки (`--after` и `--note`)
 
-- **`--after <гейт>`** передаёт ревьюеру прошлое ревью и `delta-0.patch` (только изменения после прошлого гейта; полный diff лежит рядом). Ревьюер проверяет закрытие прошлых находок, новое целиком и стыки с остальной веткой. База (`--base`) должна совпадать, а прошлый гейт — иметь `COVERAGE: full`.
+- **`--after <гейт>`** передаёт ревьюеру прошлое ревью и `delta-0.patch` (только изменения после прошлого гейта; полный diff лежит рядом). Ревьюер проверяет закрытие прошлых находок, новое целиком и стыки с остальной веткой. Базу `--base` можно не указывать — CLI автоматически выводит её из прошлого гейта (а при явной передаче `--base` проверяет совпадение); прошлый гейт должен иметь `COVERAGE: full`.
 - **`--note "F3: не делать — причина"`** фиксирует решения по находкам, чтобы гейт не повторял их повторно (если новые правки их не касаются).
 
 > [!TIP]
