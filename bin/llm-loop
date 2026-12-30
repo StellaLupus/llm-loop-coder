@@ -2360,6 +2360,22 @@ def _strip_cmd_prefixes(tokens):
                 if t == "--":
                     i += 1
                     break
+                if t in ("-C", "--chdir"):
+                    if i + 1 >= n or Path(tokens[i + 1]).as_posix() != ".":
+                        return []
+                    i += 2
+                    continue
+                if t.startswith("--chdir="):
+                    val = t.split("=", 1)[1]
+                    if not val or Path(val).as_posix() != ".":
+                        return []
+                    i += 1
+                    continue
+                if t.startswith("-C") and len(t) > 2:
+                    if Path(t[2:]).as_posix() != ".":
+                        return []
+                    i += 1
+                    continue
                 if t in _ENV_VALUE_FLAGS:
                     i += 2
                     continue
@@ -8928,7 +8944,9 @@ def stats(args):
         t = dict(t_raw) if isinstance(t_raw, dict) else {}
         if r.get("worktree") and isinstance(r.get("run_dir"), str) and r["run_dir"]:
             res_p = Path(r["run_dir"]) / "result.json"
-            if not res_p.parent.is_symlink():
+            if (".." not in res_p.parts
+                    and res_p.is_relative_to(RUNS)
+                    and _check_no_symlink_components(res_p, stop_at=RUNS) is None):
                 try:
                     res_data = json.loads(_read_text_nofollow(res_p))
                 except (OSError, ValueError):
@@ -8938,7 +8956,7 @@ def stats(args):
                     for k in ("checks_commit", "checks_commit_wait"):
                         if _is_num(rt.get(k)):
                             t[k] = rt[k]
-        if t:
+        if any(_is_num(v) for v in t.values()):
             timed_pairs.append((r, t))
     timed_rows = [r for r, _ in timed_pairs]
     if not timed_rows:
@@ -9475,7 +9493,9 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 # check_fix_turns = 2                              # ходов исполнителя на красные проверки до ревью
 # check_timeout_retries = 1                        # повторов проверок после таймаута до INFRA (0 — сразу INFRA)
 # serialize_checks = true                          # очередь check_cmd между параллельными worktree репозитория
-                                                   # на <git-common-dir>/llm-loop-checks.lock (false — параллельно)
+                                                   # на <git-common-dir>/llm-loop-checks.lock ("global" — глобальный
+                                                   # замок <state_home>/checks.lock между всеми репозиториями;
+                                                   # false — параллельно)
 # worktree_setup_cmd = ""                          # инициализация нового --worktree (в <wt>, таймаут check_timeout;
                                                    # env: LLM_LOOP_MAIN_ROOT, LLM_LOOP_WORKTREE, GIT_OPTIONAL_LOCKS=0).
                                                    # Рецепты:

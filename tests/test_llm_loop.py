@@ -7974,6 +7974,12 @@ def test_is_full_check_wrappers_check_sh_clippy_and_single_package_cargo(dl, mon
         assert not dl.is_full_check("timeout -s KILL 120 cargo clippy -p my-crate -- -D warnings")
         assert not dl.is_full_check("env -u FOO cargo test my_test_name")
         assert not dl.is_full_check("timeout -s KILL 120 pytest tests/test_one.py")
+        # env с переключением каталога != "." не считается полной проверкой
+        assert not dl.is_full_check("env -C crates/foo cargo test")
+        assert not dl.is_full_check("env -Ccrates/foo cargo test")
+        assert not dl.is_full_check("env --chdir crates/foo cargo clippy -- -D warnings")
+        assert not dl.is_full_check("env --chdir=sub pytest -q")
+        assert not dl.is_full_check("env --chdir= pytest -q")
 
 
 def test_forbidden_ignore_all_three_transports_and_check_scope(dl, repo, monkeypatch):
@@ -14687,7 +14693,7 @@ def test_commit_managed_worktree_records_checks_commit_timings_without_mutating_
     ledger_before = ledger_path.read_bytes()
     run_dir = sorted(wt_slot_journal.glob("2*"))[-1]
 
-    # Держим checks.lock 0.5с, чтобы чётко развести checks_commit и checks_commit_wait
+    # Держим checks.lock 0.8с, чтобы чётко развести checks_commit и checks_commit_wait
     checks_lock = dl.git_common_dir(repo) / "llm-loop-checks.lock"
     holder = subprocess.Popen(
         [dl.sys.executable, "-c", (
@@ -14695,7 +14701,7 @@ def test_commit_managed_worktree_records_checks_commit_timings_without_mutating_
             "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
             "fcntl.flock(fd, fcntl.LOCK_EX)\n"
             "print('HELD', flush=True)\n"
-            "time.sleep(0.5)\n"
+            "time.sleep(0.8)\n"
             "fcntl.flock(fd, fcntl.LOCK_UN)\n"
             "os.close(fd)\n"
         ), str(checks_lock)],
@@ -14986,6 +14992,16 @@ def test_stats_excludes_preflight_safety_and_handles_nan_and_symlinked_run_dir(d
     sym_run_dir.parent.mkdir(parents=True, exist_ok=True)
     sym_run_dir.symlink_to(ext_dir)
 
+    # Симлинковый родительский каталог RUNS/wt/<slug> (Гейт 1 F1)
+    ext_slug = tmp_path.parent / f"{tmp_path.name}-sym-slug-ext"
+    (ext_slug / "20260302-100001").mkdir(parents=True, exist_ok=True)
+    (ext_slug / "20260302-100001" / "result.json").write_text(json.dumps({
+        "timings": {"checks_commit": 6666.0, "checks_commit_wait": 5555.0},
+    }))
+    sym_slug_parent = dl.RUNS / "wt" / "pkt-symslug"
+    sym_slug_parent.symlink_to(ext_slug)
+    sym_slug_run_dir = sym_slug_parent / "20260302-100001"
+
     rows = [
         # Мгновенный pre-flight SAFETY -> должен быть исключён из timed_rows и медиан
         {"ts": "2026-03-02T10:00:00", "status": "SAFETY", "reason": "грязное дерево", "cost_usd": 0.0,
@@ -15001,9 +15017,10 @@ def test_stats_excludes_preflight_safety_and_handles_nan_and_symlinked_run_dir(d
          "timings": {"total": 120.0, "impl": 60.0, "checks": float("nan")},
          "read_coverage": {"ratio": float("nan"), "context_reads": float("inf")}},
         {"ts": "2026-03-02T10:04:00", "status": "PASS", "reason": "ok2", "cost_usd": 0.0,
+         "worktree": "/wt/symslug", "run_dir": str(sym_slug_run_dir),
          "timings": {"total": 180.0},
          "read_coverage": {"ratio": 0.8, "context_reads": 3}},
-        # SAFETY с total=True / total=None — не падает
+        # SAFETY с total=True / total=None — не падает и не попадает в timed_rows
         {"ts": "2026-03-02T10:05:00", "status": "SAFETY", "reason": "weird", "cost_usd": 0.0,
          "timings": {"total": True}},
         {"ts": "2026-03-02T10:06:00", "status": "SAFETY", "reason": "weird2", "cost_usd": 0.0,
@@ -15014,11 +15031,14 @@ def test_stats_excludes_preflight_safety_and_handles_nan_and_symlinked_run_dir(d
 
     assert dl.stats(types.SimpleNamespace(since=None)) == 0
     out = capsys.readouterr().out
+    assert "nan" not in out.lower()
+    # Строки с нечисловыми timings (total=True/None) не попадают в timed_rows
+    assert "запусков с данными: 3" in out
     # 3 валидных timed total: 60.0 (1.0 мин), 120.0 (2.0 мин), 180.0 (3.0 мин) -> медиана 2.0 мин, запусков 3
-    for line in out.splitlines():
-        if line.strip().startswith("всего"):
-            assert "запусков   3" in line and "медиана   2.0" in line
-    # Из симлинк-каталога checks_commit не прочитан
+    total_lines = [ln for ln in out.splitlines() if ln.strip().startswith("всего")]
+    assert total_lines
+    assert any("запусков   3" in ln and "медиана   2.0" in ln for ln in total_lines)
+    # Из симлинк-каталога и симлинкового родителя RUNS/wt/<slug> checks_commit не прочитан
     assert "проверки при коммите" not in out
     # read_coverage с NaN/Inf отфильтрован -> остался 1 валидный запуск (0.80, 3.0)
     assert "покрытие чтения ревьюера (запусков 1): медиана ratio 0.80, медиана context_reads 3.0" in out
