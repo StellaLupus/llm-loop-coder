@@ -2031,6 +2031,17 @@ def load_config():
         env = os.environ.get("LLM_LOOP_" + key.upper())
         if env is None or isinstance(default, list):
             continue
+        if key == "serialize_checks":
+            norm = env.strip().lower()
+            if norm in ("1", "true"):
+                cfg[key] = True
+            elif norm in ("0", "false"):
+                cfg[key] = False
+            elif norm == "global":
+                cfg[key] = "global"
+            else:
+                usage(f"LLM_LOOP_SERIALIZE_CHECKS={env!r}: допустимы 1, true, 0, false или global")
+            continue
         try:
             cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
         except ValueError:
@@ -2055,6 +2066,10 @@ def load_config():
         cfg["review_timeout"] = cfg["claude_timeout"]
     for key, default in DEFAULTS.items():
         v = cfg[key]
+        if key == "serialize_checks":
+            if not (isinstance(v, bool) or v == "global"):
+                usage('ключ serialize_checks должен быть bool (true/false) или "global"')
+            continue
         ok = (isinstance(v, list) and all(isinstance(x, str) for x in v) if isinstance(default, list)
               else isinstance(v, bool) if isinstance(default, bool)
               else isinstance(v, (int, float)) and not isinstance(v, bool) if isinstance(default, (int, float))
@@ -2104,7 +2119,10 @@ def load_config():
         parts = Path(rel).parts
         if not parts or ".." in parts or parts[0] == ".git":
             usage(f"worktree_reflink_dirs: путь {raw!r} запрещён (нельзя '.', '..' и '.git')")
-        reflink_norm.append(rel)
+        norm = Path(rel).as_posix()
+        if not norm or norm == ".":
+            usage(f"worktree_reflink_dirs: некорректный путь {raw!r}")
+        reflink_norm.append(norm)
     cfg["worktree_reflink_dirs"] = reflink_norm
     return cfg
 
@@ -5224,7 +5242,10 @@ def checks_once(out_dir, tag):
     checks_lock_fd = None
     try:
         if SERIALIZE_CHECKS and fcntl is not None:
-            checks_lock_path = git_common_dir() / "llm-loop-checks.lock"
+            if SERIALIZE_CHECKS == "global":
+                checks_lock_path = state_home() / "checks.lock"
+            else:
+                checks_lock_path = git_common_dir() / "llm-loop-checks.lock"
             try:
                 checks_lock_fd = _open_flock(checks_lock_path, shared=False, blocking=False, create=True)
             except BlockingIOError:
@@ -6206,36 +6227,24 @@ def _slot_next_cmd(name, status=None, *, review_only=False, committed=False, fro
 
 
 def _rmtree_writable(path):
-    """Удаляет дерево, включая read-only файлы/каталоги; chmod выполняется только для не-симлинков."""
+    """Удаляет дерево, включая read-only файлы/каталоги; chmod выполняется только для не-симлинковых каталогов."""
     p = Path(path)
     if not p.exists() and not p.is_symlink():
         return
     if p.is_symlink() or not p.is_dir():
-        if not p.is_symlink():
-            try:
-                os.chmod(p, os.lstat(p).st_mode | 0o200)
-            except OSError:
-                pass
         p.unlink()
         return
     try:
         os.chmod(p, os.lstat(p).st_mode | 0o700)
     except OSError:
         pass
-    for dirpath, dirnames, filenames in os.walk(p, topdown=True, followlinks=False):
+    for dirpath, dirnames, _ in os.walk(p, topdown=True, followlinks=False):
         dp = Path(dirpath)
         for dname in dirnames:
             sub = dp / dname
             if not os.path.islink(sub):
                 try:
                     os.chmod(sub, os.lstat(sub).st_mode | 0o700)
-                except OSError:
-                    pass
-        for fname in filenames:
-            fp = dp / fname
-            if not os.path.islink(fp):
-                try:
-                    os.chmod(fp, os.lstat(fp).st_mode | 0o200)
                 except OSError:
                     pass
     shutil.rmtree(p)
@@ -6467,7 +6476,8 @@ def _maybe_print_cow_reflink_tip(*, probe):
     cargo = MAIN_ROOT / "Cargo.toml"
     if cargo.is_symlink() or not cargo.is_file():
         return
-    if not (MAIN_ROOT / "target").is_dir():
+    target_dir = MAIN_ROOT / "target"
+    if target_dir.is_symlink() or not target_dir.is_dir():
         return
     is_cow = (_supports_cow_reflink(MAIN_ROOT, state_home())
               if probe else _same_cow_mount_readonly(MAIN_ROOT, state_home(), fstypes=("btrfs", "xfs")))
@@ -6506,6 +6516,17 @@ def _run_worktree_reflink_dirs(wt):
             print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — путь назначения уже существует",
                   file=sys.stderr, flush=True)
             continue
+        def _cleanup_failed_dst(dst_path, stop_parent):
+            _rmtree_writable(dst_path)
+            cur = dst_path.parent
+            while cur != wt and cur != stop_parent and cur != cur.parent:
+                try:
+                    cur.rmdir()
+                except OSError:
+                    break
+                cur = cur.parent
+
+        existing_parent = _nearest_existing_ancestor(dst.parent)
         dst.parent.mkdir(parents=True, exist_ok=True)
         try:
             proc = subprocess.Popen(
@@ -6514,7 +6535,7 @@ def _run_worktree_reflink_dirs(wt):
                 start_new_session=True,
             )
         except FileNotFoundError:
-            _rmtree_writable(dst)
+            _cleanup_failed_dst(dst, existing_parent)
             print(f"worktree_reflink_dirs: CoW reflink недоступен для {rel}, пропущено",
                   file=sys.stderr, flush=True)
             continue
@@ -6535,7 +6556,7 @@ def _run_worktree_reflink_dirs(wt):
                 f"worktree_reflink_dirs ({rel}) прерван ({type(exc).__name__}: {exc})"
             ) from exc
         if rc != 0:
-            _rmtree_writable(dst)
+            _cleanup_failed_dst(dst, existing_parent)
             print(f"worktree_reflink_dirs: CoW reflink недоступен для {rel}, пропущено",
                   file=sys.stderr, flush=True)
             continue
@@ -6584,7 +6605,12 @@ def _run_worktree_setup(wt, wt_name, *, check_dirty=False):
     if has_cmd or check_dirty:
         dirty_wt = git("status", "--porcelain").strip()
         if dirty_wt:
-            src_label = "worktree_setup_cmd" if has_cmd else "worktree_reflink_dirs"
+            if has_cmd and check_dirty:
+                src_label = "worktree_reflink_dirs/worktree_setup_cmd"
+            elif has_cmd:
+                src_label = "worktree_setup_cmd"
+            else:
+                src_label = "worktree_reflink_dirs"
             raise _WorktreeSetupError(
                 f"{src_label} оставил незакоммиченные или неигнорируемые файлы в новом worktree",
                 dirty_wt,
@@ -6592,7 +6618,7 @@ def _run_worktree_setup(wt, wt_name, *, check_dirty=False):
 
 
 @contextlib.contextmanager
-def _enter_run_worktree(args, *, continue_ctx=None):
+def _enter_run_worktree(args, *, continue_ctx=None, setup_timing=None):
     """Глубокий контекст входа в целевой worktree для run():
     - при --continue или без --worktree: при необходимости переключается в целевой worktree, проверяет
       CHECK_CMD (и HEAD/base для --continue) и захватывает _acquire_run_locks();
@@ -6810,8 +6836,12 @@ def _enter_run_worktree(args, *, continue_ctx=None):
                 if not CHECK_CMD:
                     usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
                 _maybe_print_cow_reflink_tip(probe=True)
+                t_setup = time.monotonic()
                 did_reflink = _run_worktree_reflink_dirs(wt)
+                has_setup_cmd = bool(WORKTREE_SETUP_CMD.strip())
                 _run_worktree_setup(wt, wt_name, check_dirty=did_reflink)
+                if (did_reflink or has_setup_cmd) and setup_timing is not None:
+                    setup_timing["worktree_setup"] = time.monotonic() - t_setup
             except BaseException as exc:
                 for s in (signal.SIGTERM, signal.SIGHUP):
                     signal.signal(s, signal.SIG_IGN)
@@ -6901,7 +6931,8 @@ def run(args):
     # Fail-fast до создания/входа в --worktree (предупреждения по отсутствующим путям конфига — один раз внутри).
     resolve_extra_read_paths(EXTRA_READ_PATHS, cli_read_paths, warn=False)
 
-    with _enter_run_worktree(args, continue_ctx=continue_ctx) as (locks, early_code):
+    setup_timing = {}
+    with _enter_run_worktree(args, continue_ctx=continue_ctx, setup_timing=setup_timing) as (locks, early_code):
         if early_code is not None:
             return early_code
         extra_read_paths = resolve_extra_read_paths(EXTRA_READ_PATHS, cli_read_paths)
@@ -6932,6 +6963,10 @@ def run(args):
             RUN.update(fresh_run(), review_only=bool(args.review_only),
                        args={"scope": args.scope, "unlock": args.unlock, "base": args.base,
                              "rounds": args.rounds, "read_paths": list(cli_read_paths)})
+            if "worktree_setup" in setup_timing:
+                setup_s = setup_timing["worktree_setup"]
+                RUN["timings"]["worktree_setup"] = round(setup_s, 1)
+                RUN["started"] -= setup_s
             old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
             try:
                 write(out_dir, "task.md", task)
@@ -8375,6 +8410,14 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
             result["checks_log"] = "checks-commit.log"
             result["checks_reused_from"] = None
             result["checks_load"] = list(result.get("checks_load") or []) + list(RUN.get("checks_load") or [])
+            run_timings = RUN.get("timings") or {}
+            if "checks" in run_timings or "checks_wait" in run_timings:
+                timings = dict(result.get("timings") or {})
+                if "checks" in run_timings:
+                    timings["checks_commit"] = run_timings["checks"]
+                if "checks_wait" in run_timings:
+                    timings["checks_commit_wait"] = run_timings["checks_wait"]
+                result["timings"] = timings
         try:
             atomic_write_json(res_path, result)
         except Stop as e:
@@ -8689,16 +8732,40 @@ def stats(args):
     total_tokens, executor_tokens, review_tokens, legacy_tokens = token_breakdown(rows)
     print(f"токены output: {total_tokens} — исполнитель {executor_tokens}, ревьюер {review_tokens}, "
           f"до разделения {legacy_tokens}")
-    timed_rows = [r for r in rows if r.get("timings")]
+    def _is_num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    timed_pairs = []
+    for r in rows:
+        t_raw = r.get("timings")
+        t = dict(t_raw) if isinstance(t_raw, dict) else {}
+        if r.get("worktree") and isinstance(r.get("run_dir"), str) and r["run_dir"]:
+            res_p = Path(r["run_dir"]) / "result.json"
+            if not res_p.is_symlink():
+                try:
+                    res_data = json.loads(_read_text_nofollow(res_p))
+                except (OSError, ValueError):
+                    res_data = None
+                if isinstance(res_data, dict) and isinstance(res_data.get("timings"), dict):
+                    rt = res_data["timings"]
+                    for k in ("checks_commit", "checks_commit_wait"):
+                        if _is_num(rt.get(k)):
+                            t[k] = rt[k]
+        if t:
+            timed_pairs.append((r, t))
+    timed_rows = [r for r, _ in timed_pairs]
     if not timed_rows:
         print("длительностей шагов в ledger нет (запуски старой версии)")
     else:
         print(f"время шагов, мин (запусков с данными: {len(timed_rows)}):")
-        names = {"total": "всего", "impl": "ход исполнителя", "fix": "исправление проверок", "checks": "проверки",
+        names = {"total": "всего", "worktree_setup": "подготовка worktree",
+                 "impl": "ход исполнителя", "fix": "исправление проверок", "checks": "проверки",
                  "checks_wait": "ожидание очереди проверок",
+                 "checks_commit": "проверки при коммите",
+                 "checks_commit_wait": "ожидание checks-commit",
                  "review": "ревью", "respond": "ответ на ревью", "validate": "валидация"}
         for kind, name in names.items():
-            vals = [r["timings"][kind] / 60 for r in timed_rows if kind in r["timings"]]
+            vals = [t[kind] / 60 for _, t in timed_pairs if kind in t and _is_num(t[kind])]
             if vals:
                 print(f"  {name:26} запусков {len(vals):3}  медиана {statistics.median(vals):5.1f}  "
                       f"сумма {sum(vals) / 60:5.1f} ч")

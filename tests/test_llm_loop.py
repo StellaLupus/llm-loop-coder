@@ -14364,3 +14364,370 @@ def test_cow_reflink_tip_in_config_and_run_worktree(dl, repo, tmp_path, monkeypa
     assert dl.run(ns(worktree="pkt-tip-nocow", task="t2")) == dl.EXIT_PASS
     assert 'worktree_reflink_dirs = ["target"]' not in capsys.readouterr().err
 
+
+# ---------- 1.2 serialize_checks = "global" ----------
+
+def test_serialize_checks_global_config_env_queue_and_symlink(dl, repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+    monkeypatch.delenv("LLM_LOOP_SERIALIZE_CHECKS", raising=False)
+
+    # 1) TOML: true, false, "global" валидны; строки "true"/"false"/"1"/"0"/"bad" и int -> код 64
+    for raw_toml, expected in (
+        ("true", True),
+        ("false", False),
+        ('"global"', "global"),
+    ):
+        (repo / ".llm-loop.toml").write_text(f'check_cmd = "true"\nserialize_checks = {raw_toml}\n')
+        cfg = dl.load_config()
+        assert cfg["serialize_checks"] is expected or cfg["serialize_checks"] == expected
+
+    # config_cmd при "global": текст и --json
+    dl.apply_config(dl.load_config(), discover_mcp=False)
+    assert dl.SERIALIZE_CHECKS == "global"
+    assert dl.config_cmd(types.SimpleNamespace(as_json=False)) == 0
+    assert "serialize_checks: global" in capsys.readouterr().out
+    assert dl.config_cmd(types.SimpleNamespace(as_json=True)) == 0
+    assert json.loads(capsys.readouterr().out)["serialize_checks"] == "global"
+
+    for bad_toml in ('"true"', '"false"', '"1"', '"0"', '"GLOBAL"', '"bad"', "1"):
+        (repo / ".llm-loop.toml").write_text(f'check_cmd = "true"\nserialize_checks = {bad_toml}\n')
+        with pytest.raises(SystemExit) as exc:
+            dl.load_config()
+        assert exc.value.code == dl.EXIT_USAGE, f"ожидался код 64 для TOML {bad_toml}"
+
+    # 2) env LLM_LOOP_SERIALIZE_CHECKS
+    (repo / ".llm-loop.toml").write_text('check_cmd = "true"\n')
+    for raw_env, expected in (
+        ("1", True),
+        ("true", True),
+        (" True ", True),
+        ("0", False),
+        ("false", False),
+        (" FALSE ", False),
+        ("global", "global"),
+        (" Global ", "global"),
+    ):
+        monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", raw_env)
+        cfg = dl.load_config()
+        assert cfg["serialize_checks"] is expected or cfg["serialize_checks"] == expected
+
+    for bad_env in ("bad", "", "2", "yes"):
+        monkeypatch.setenv("LLM_LOOP_SERIALIZE_CHECKS", bad_env)
+        with pytest.raises(SystemExit) as exc:
+            dl.load_config()
+        assert exc.value.code == dl.EXIT_USAGE, f"ожидался код 64 для env {bad_env!r}"
+    monkeypatch.delenv("LLM_LOOP_SERIALIZE_CHECKS", raising=False)
+
+    # 3) Ожидание очереди на общем state_home() / "checks.lock" с записью checks_wait без расхода CHECK_TIMEOUT
+    global_home = tmp_path.parent / f"{tmp_path.name}-global-lock-home"
+    monkeypatch.setenv("LLM_LOOP_HOME", str(global_home))
+    monkeypatch.setattr(dl, "SERIALIZE_CHECKS", "global")
+    monkeypatch.setattr(dl, "CHECK_CMD", "true")
+
+    out1 = dl.RUNS / "chk-glob-1"
+    out1.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    rc1, _ = dl.checks_once(out1, "checks-0")
+    assert rc1 == 0
+    global_lock = global_home / "checks.lock"
+    assert global_lock.is_file()
+    assert "checks_wait" not in dl.RUN["timings"]
+
+    holder = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, json, os, sys, time\n"
+            "p = sys.argv[1]\n"
+            "fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "os.ftruncate(fd, 0)\n"
+            "os.write(fd, json.dumps({'pid': os.getpid(), 'worktree': '/other-repo', 'run_dir': '/r', 'tag': 'checks-0'}).encode())\n"
+            "print('HELD', flush=True)\n"
+            "time.sleep(0.5)\n"
+            "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "os.close(fd)\n"
+        ), str(global_lock)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert holder.stdout.readline().strip() == "HELD"
+    try:
+        out2 = dl.RUNS / "chk-glob-2"
+        out2.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+        monkeypatch.setattr(dl, "CHECK_TIMEOUT", 0.4)
+        rc2, _ = dl.checks_once(out2, "checks-1")
+        assert rc2 == 0
+        assert dl.RUN["timings"].get("checks_wait", 0.0) >= 0.3
+        assert dl.RUN["checks_load"][-1]["s"] < 0.4
+    finally:
+        holder.wait(timeout=5)
+
+    # 4) Симлинк на state_home() / "checks.lock" -> EXIT_SAFETY (3)
+    target_file = tmp_path / "symlink-target.lock"
+    target_file.write_text("x")
+    global_lock.unlink()
+    global_lock.symlink_to(target_file)
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    with pytest.raises(dl.Stop) as exc_sym:
+        dl.checks_once(out2, "checks-2")
+    assert exc_sym.value.code == dl.EXIT_SAFETY
+
+
+# ---------- 1.3 timings.worktree_setup, timings.checks_commit / checks_commit_wait, stats() ----------
+
+def test_worktree_setup_timing_recorded_only_when_setup_runs(dl, repo, tmp_path, monkeypatch):
+    (repo / ".gitignore").write_text(GITIGNORE + "target/\n.env.test\n")
+    sh(repo, "git", "add", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "ignore setup artifacts")
+    (repo / "target").mkdir()
+    (repo / "target" / "a.o").write_text("obj\n")
+
+    real_popen = dl.subprocess.Popen
+
+    def slow_reflink_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            shutil.copytree(Path(cmd[3]), Path(cmd[4]))
+            return real_popen([dl.sys.executable, "-c", "import time; time.sleep(0.15)"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", slow_reflink_popen)
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["target"])
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "python3 -c 'import time; time.sleep(0.15)' && echo ok > .env.test")
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"{tag}\n"), lambda tag: APPROVE)
+
+    # 1) Новый слот с reflink + setup_cmd -> timings.worktree_setup в result.json и ledger.jsonl, total >= worktree_setup
+    assert dl.run(ns(worktree="pkt-t-setup", task="with setup")) == dl.EXIT_PASS
+    wt_runs = sorted((dl.RUNS / "wt" / "pkt-t-setup").glob("2*"))
+    res_with = json.loads((wt_runs[-1] / "result.json").read_text())
+    ledger_with = json.loads((dl.RUNS / "wt" / "pkt-t-setup" / "ledger.jsonl").read_text().splitlines()[-1])
+    assert "worktree_setup" in res_with["timings"]
+    assert res_with["timings"]["worktree_setup"] >= 0.2
+    assert res_with["timings"]["total"] >= res_with["timings"]["worktree_setup"]
+    assert ledger_with["timings"]["worktree_setup"] == res_with["timings"]["worktree_setup"]
+    assert ledger_with["timings"]["total"] >= ledger_with["timings"]["worktree_setup"]
+
+    # 2) Переиспользование слота (--allow-dirty) -> worktree_setup отсутствует
+    assert dl.run(ns(worktree="pkt-t-setup", task="reuse", allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    wt_runs2 = sorted((dl.RUNS / "wt" / "pkt-t-setup").glob("2*"))
+    res_reuse = json.loads((wt_runs2[-1] / "result.json").read_text())
+    assert "worktree_setup" not in res_reuse["timings"]
+
+    # 3) Новый слот без reflink и без worktree_setup_cmd -> worktree_setup отсутствует
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", [])
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "")
+    assert dl.run(ns(worktree="pkt-t-empty", task="no setup")) == dl.EXIT_PASS
+    wt_empty = sorted((dl.RUNS / "wt" / "pkt-t-empty").glob("2*"))
+    res_empty = json.loads((wt_empty[-1] / "result.json").read_text())
+    ledger_empty = json.loads((dl.RUNS / "wt" / "pkt-t-empty" / "ledger.jsonl").read_text().splitlines()[-1])
+    assert "worktree_setup" not in res_empty["timings"]
+    assert "worktree_setup" not in ledger_empty["timings"]
+
+
+def test_commit_managed_worktree_records_checks_commit_timings_without_mutating_ledger(dl, repo, tmp_path, monkeypatch):
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("wt change\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-c-time", task="wt task")) == dl.EXIT_PASS
+
+    # Сдвигаем HEAD основного репо на неконфликтующий файл -> commit обязан прогнать checks-commit
+    (repo / "other.txt").write_text("main advance\n")
+    sh(repo, "git", "add", "other.txt")
+    sh(repo, "git", "commit", "-qm", "advance main")
+
+    wt_slot_journal = dl.RUNS / "wt" / "pkt-c-time"
+    ledger_path = wt_slot_journal / "ledger.jsonl"
+    ledger_before = ledger_path.read_bytes()
+    run_dir = sorted(wt_slot_journal.glob("2*"))[-1]
+
+    # Держим checks.lock 0.35с, чтобы зафиксировать и checks_commit, и checks_commit_wait
+    checks_lock = dl.git_common_dir(repo) / "llm-loop-checks.lock"
+    holder = subprocess.Popen(
+        [dl.sys.executable, "-c", (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "print('HELD', flush=True)\n"
+            "time.sleep(0.35)\n"
+            "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+            "os.close(fd)\n"
+        ), str(checks_lock)],
+        stdout=subprocess.PIPE, text=True,
+    )
+    assert holder.stdout.readline().strip() == "HELD"
+    try:
+        monkeypatch.setattr(dl, "SERIALIZE_CHECKS", True)
+        monkeypatch.setattr(dl, "CHECK_CMD", "python3 -c 'import time; time.sleep(0.1)'")
+        assert dl.commit(commit_args(run="pkt-c-time", message="land pkt-c-time")) == 0
+    finally:
+        holder.wait(timeout=5)
+
+    res = json.loads((run_dir / "result.json").read_text())
+    assert "checks_commit" in res["timings"]
+    assert res["timings"]["checks_commit"] >= 0.0
+    assert "checks_commit_wait" in res["timings"]
+    assert res["timings"]["checks_commit_wait"] >= 0.2
+    # Append-only ledger.jsonl не должен модифицироваться при коммите
+    assert ledger_path.read_bytes() == ledger_before
+
+
+def test_stats_reads_worktree_setup_and_checks_commit_timings_safely(dl, repo, tmp_path, capsys):
+    wt_good_dir = dl.RUNS / "wt" / "pkt-1" / "20260301-100000-pkt-1"
+    wt_good_dir.mkdir(parents=True)
+    (wt_good_dir / "result.json").write_text(json.dumps({
+        "timings": {"total": 120.0, "worktree_setup": 30.0, "checks": 18.0,
+                    "checks_commit": 24.0, "checks_commit_wait": 12.0},
+    }))
+
+    wt_bad_json_dir = dl.RUNS / "wt" / "pkt-2" / "20260301-100100-pkt-2"
+    wt_bad_json_dir.mkdir(parents=True)
+    (wt_bad_json_dir / "result.json").write_text("{broken json")
+
+    wt_sym_dir = dl.RUNS / "wt" / "pkt-3" / "20260301-100200-pkt-3"
+    wt_sym_dir.mkdir(parents=True)
+    evil_res = tmp_path / "evil-result.json"
+    evil_res.write_text(json.dumps({"timings": {"checks_commit": 9999.0, "checks_commit_wait": 9999.0}}))
+    (wt_sym_dir / "result.json").symlink_to(evil_res)
+
+    wt_bool_dir = dl.RUNS / "wt" / "pkt-4" / "20260301-100300-pkt-4"
+    wt_bool_dir.mkdir(parents=True)
+    (wt_bool_dir / "result.json").write_text(json.dumps({
+        "timings": {"checks_commit": True, "checks_commit_wait": False},
+    }))
+
+    wt_missing_dir = dl.RUNS / "wt" / "pkt-5" / "20260301-100400-pkt-5"
+
+    rows = [
+        {"ts": "2026-03-01T10:00:00", "task": "t1", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/1", "run_dir": str(wt_good_dir),
+         "timings": {"total": 120.0, "worktree_setup": 30.0, "checks": 18.0}},
+        {"ts": "2026-03-01T10:01:00", "task": "t2", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/2", "run_dir": str(wt_bad_json_dir),
+         "timings": {"total": 60.0}},
+        {"ts": "2026-03-01T10:02:00", "task": "t3", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/3", "run_dir": str(wt_sym_dir),
+         "timings": {"total": 60.0}},
+        {"ts": "2026-03-01T10:03:00", "task": "t4", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/4", "run_dir": str(wt_bool_dir),
+         "timings": {"total": 60.0}},
+        {"ts": "2026-03-01T10:04:00", "task": "t5", "status": "PASS", "reason": "ok", "cost_usd": 0.1,
+         "worktree": "/wt/5", "run_dir": str(wt_missing_dir),
+         "timings": {"total": 60.0}},
+    ]
+    dl.RUNS.mkdir(parents=True, exist_ok=True)
+    (dl.RUNS / "ledger.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    assert dl.stats(types.SimpleNamespace(since=None)) == 0
+    out = capsys.readouterr().out
+    assert "подготовка worktree" in out
+    assert "проверки при коммите" in out
+    assert "ожидание checks-commit" in out
+    # Значение из симлинка (9999 с = 166.6 мин) не должно попасть в статистику: медиана должна быть по 1 запуску (0.4 мин)
+    for line in out.splitlines():
+        if "проверки при коммите" in line:
+            assert "запусков   1" in line and "0.4" in line
+        if "ожидание checks-commit" in line:
+            assert "запусков   1" in line and "0.2" in line
+
+
+# ---------- F1–F6 ревью-хвосты Пакета 1 ----------
+
+def test_package1_review_followups_f1_to_f6(dl, repo, tmp_path, monkeypatch, capsys):
+    ext_root = tmp_path.parent / f"{tmp_path.name}-f1-f6-ext"
+    ext_root.mkdir(exist_ok=True)
+
+    # F1: _rmtree_writable не меняет права внешнего hardlink-файла (chmod только для каталогов)
+    ext_hl = ext_root / "hardlink-orig.txt"
+    ext_hl.write_text("immutable\n")
+    ext_hl.chmod(0o400)
+    tree = ext_root / "hl-tree"
+    sub = tree / "ro-dir"
+    sub.mkdir(parents=True)
+    os.link(ext_hl, sub / "linked.txt")
+    sub.chmod(0o500)
+    tree.chmod(0o500)
+    try:
+        dl._rmtree_writable(tree)
+        assert not tree.exists()
+        assert (ext_hl.stat().st_mode & 0o777) == 0o400
+    finally:
+        ext_hl.chmod(0o600)
+
+    # F3: _remove_managed_worktree удаляет слот с read-only подкаталогом и симлинком на внешний read-only файл
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("ok\n"), lambda tag: APPROVE)
+    assert dl.run(ns(worktree="pkt-rm-ro", task="t")) == dl.EXIT_PASS
+    slot_dir = dl.worktrees_root() / "pkt-rm-ro"
+    wt = slot_dir / repo.name
+    outside_ro = ext_root / "f3-outside-ro.txt"
+    outside_ro.write_text("keep\n")
+    outside_ro.chmod(0o400)
+    ro_sub = wt / "ro-sub"
+    ro_sub.mkdir()
+    (ro_sub / "ro.txt").write_text("x\n")
+    (ro_sub / "ro.txt").chmod(0o400)
+    (ro_sub / "ext-link").symlink_to(outside_ro)
+    ro_sub.chmod(0o500)
+    try:
+        dl._remove_managed_worktree(slot_dir, wt)
+        assert not wt.exists() and not slot_dir.exists()
+        assert (outside_ro.stat().st_mode & 0o777) == 0o400
+    finally:
+        outside_ro.chmod(0o600)
+
+    # F2: _maybe_print_cow_reflink_tip игнорирует target-симлинк
+    capsys.readouterr()
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+    ext_target = ext_root / "ext-target"
+    ext_target.mkdir()
+    (repo / "target").symlink_to(ext_target)
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", [])
+    monkeypatch.setattr(dl, "_same_cow_mount_readonly", lambda *a, **kw: True)
+    dl._maybe_print_cow_reflink_tip(probe=False)
+    assert capsys.readouterr().err == ""
+    (repo / "target").unlink()
+
+    # F4: _run_worktree_reflink_dirs при сбое cp / FileNotFoundError подчищает пустые вновь созданные родители до wt
+    (repo / ".gitignore").write_text(GITIGNORE + "sub/nested/cache/\n")
+    sh(repo, "git", "add", ".gitignore", "Cargo.toml")
+    sh(repo, "git", "commit", "-qm", "ignore nested cache")
+    (repo / "sub" / "nested" / "cache").mkdir(parents=True)
+    (repo / "sub" / "nested" / "cache" / "f.bin").write_text("x\n")
+
+    fake_wt = ext_root / "f4-wt"
+    fake_wt.mkdir()
+    real_popen = dl.subprocess.Popen
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["sub/nested/cache"])
+
+    def fail_rc_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            Path(cmd[4]).mkdir(parents=True, exist_ok=True)
+            return real_popen([dl.sys.executable, "-c", "import sys; sys.exit(1)"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", fail_rc_popen)
+    assert dl._run_worktree_reflink_dirs(fake_wt) is False
+    assert not (fake_wt / "sub").exists()
+    assert fake_wt.exists()
+
+    def missing_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            raise FileNotFoundError("cp")
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", missing_cp_popen)
+    assert dl._run_worktree_reflink_dirs(fake_wt) is False
+    assert not (fake_wt / "sub").exists()
+    assert fake_wt.exists()
+    monkeypatch.setattr(dl.subprocess, "Popen", real_popen)
+
+    # F5: load_config нормализует target/. и sub/./cache через Path(rel).as_posix()
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\nworktree_reflink_dirs = ["target/.", "sub/./cache", "./out/"]\n'
+    )
+    assert dl.load_config()["worktree_reflink_dirs"] == ["target", "sub/cache", "out"]
+
+    # F6: _run_worktree_setup при has_cmd and check_dirty указывает "worktree_reflink_dirs/worktree_setup_cmd"
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "echo dirty > stray-f6.txt")
+    with pytest.raises(dl._WorktreeSetupError) as exc_f6:
+        dl._run_worktree_setup(repo, "pkt-f6", check_dirty=True)
+    assert "worktree_reflink_dirs/worktree_setup_cmd" in exc_f6.value.reason
+    (repo / "stray-f6.txt").unlink(missing_ok=True)
+
+
