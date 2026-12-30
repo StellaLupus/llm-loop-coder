@@ -103,7 +103,7 @@ forbidden_extra = ["openspec/specs/*"]
 | `forbidden`, `forbidden_extra` | манифесты, lock-файлы, Makefile, Dockerfile, CI, `migrations/*` | Пути, которые нельзя менять без `--unlock` |
 | `forbidden_ignore` | `["**/vendor/**", "**/third_party/**"]` | Исключения из `anywhere`-матчинга `forbidden` (шаблоны без `/` вроде `Dockerfile`/`Makefile`) на всех трёх транспортах и в `check_scope()`; путевые правила (`/` в шаблоне) и `protected` сохраняются |
 | `protected`, `protected_extra` | `.env*`, `.claude`, `.agents`, `.mcp.json`, `.git/hooks`, `.git/info`, `.git/config`, `opencode.json[c]`, `.opencode`, `.llm-loop.toml` | Пути под контролем SHA-256 до/после хода; отслеживаемые шаблоны (`.env.example`, `*.sample` и др.) не защищаются |
-| `extra_read_paths` | `[]` | Дополнительные read-only пути вне репозитория для исполнителя (например `../project-plans/openspec`, env `LLM_LOOP_EXTRA_READ_PATHS`, CLI-флаг `--read-path <путь>`). Пробрасываются строго на чтение во все 3 транспорта исполнителя; отсутствующий `--read-path` завершает запуск с кодом `64`, а отсутствующая запись из конфига `extra_read_paths` пропускается с предупреждением в `stderr`; не-шаблонные `.env*`, `.git` и защищённые пути отклоняются с кодом `64` |
+| `extra_read_paths` | `[]` | Дополнительные пути вне репозитория (например внешние OpenSpec Stores, `references`, `../project-plans/openspec`; env `LLM_LOOP_EXTRA_READ_PATHS`, CLI-флаг `--read-path <путь>`). В `llm-loop run` пробрасываются строго **на чтение** во все 3 транспорта исполнителя; в `llm-loop epic` также пробрасываются в интерактивную сессию оркестратора (одиночные файлы и симлинки расширяются до `.parent` с fail-closed проверкой всей записи, при этом во всех интерактивных транспортах оркестратора — `claude` `--add-dir`, `opencode` `external_directory` без `edit`-deny, `agy` `allowNonWorkspaceAccess: true` — проброшенные каталоги открыты на **чтение и запись без вложенных `<dir>/.git`/`.env*` deny-правил**, в отличие от read-only `llm-loop run`). Отсутствующий `--read-path` завершает запуск с кодом `64`, отсутствующая запись из конфига `extra_read_paths` пропускается с предупреждением в `stderr`; не-шаблонные `.env*`, `.git`, `/`, `~` и защищённые пути отклоняются с кодом `64` |
 | `executor_deny` | `execute`, `opencode_worktree_*`, `opencode_session_*` | Инструменты `opencode`, запрещённые исполнителю |
 | `executor_mcp_allow` | `[]` | Строгий белый список MCP-серверов исполнителя для всех трёх клиентов (по умолчанию запрещены все) |
 | `agy_sandbox` | `false` | ОС-песочница для исполнителя `agy` (`--sandbox`, `enableTerminalSandbox: true`, `proceed-in-sandbox` без `command(*)`); разовое отключение: `LLM_LOOP_AGY_SANDBOX=0` |
@@ -208,8 +208,12 @@ flowchart LR
 llm-loop epic "прогони пункты 3.1–3.5 из docs/plan.md"
 ```
 
-Команда открывает интерактивную сессию выбранного клиента (`epic_transport` или `--transport`) в корне репозитория со skill `llm-loop-epic` и доступом к журналу (`--add-dir` у `claude`, `external_directory` у `opencode`, `allowNonWorkspaceAccess` у `agy`).
+Команда открывает интерактивную сессию выбранного клиента (`epic_transport` или `--transport`) в корне репозитория со skill `llm-loop-epic`, доступом к журналу (`--add-dir` у `claude`, `external_directory` у `opencode`, `allowNonWorkspaceAccess` у `agy`) и пробросом каталогов из `extra_read_paths` (например внешних OpenSpec Stores и `references`).
 
+- **Проброс `extra_read_paths` в `llm-loop epic`:**
+  - До создания `RUNS` и ветвления по транспорту выполняются fail-closed валидация (код `64` на `.git`, не-шаблонные `.env*`, `/`, `~` и защищённые пути; отсутствующие записи из конфига пропускаются с предупреждением в `stderr`) и сбор каталогов: пути внутри `ROOT` пропускаются тихо, а одиночные файлы и симлинки расширяются до `.parent` (если любой производный `.parent` нарушает инварианты, вся запись отклоняется fail-closed с предупреждением в `stderr`).
+  - В `claude` каждый каталог передаётся как `--add-dir=<dir>`, в `opencode` — обе записи `<dir>` и `<dir>/**` в `permission.external_directory`, в `agy` используется существующий `allowNonWorkspaceAccess: true` (без `--add-dir`).
+  - В отличие от read-only `llm-loop run`, во всех интерактивных транспортах оркестратора (`claude` `--add-dir`, `opencode` `external_directory` без `edit`-deny, `agy` `allowNonWorkspaceAccess: true`) проброшенные каталоги открываются на **чтение и запись без вложенных `<dir>/.git`/`.env*` deny-правил**.
 - **Автосжатие контекста:**
   - `claude` — выставляются порог `epic_compact_window` (`300k`) и `--settings '{"autoCompactEnabled": true}'` только для этой сессии (без порога контекст за эпик дорастает до ~500 тыс. токенов);
   - `opencode` — включается `compaction.auto` в `OPENCODE_CONFIG_CONTENT`;
@@ -223,8 +227,9 @@ llm-loop epic "прогони пункты 3.1–3.5 из docs/plan.md"
 
 | Клиент | Необходимые разрешения | Пояснение |
 |---|---|---|
-| **Claude Code** | `Bash(llm-loop:*)`, `Bash(git commit:*)`, `Bash(git push origin <префикс>/*)` | Для PR также `Bash(gh pr create:*)`, `Bash(gh pr edit:*)`, `Bash(gh pr list:*)`. Из обычной сессии (не `llm-loop epic`) добавьте `Read(~/.local/state/llm-loop/**)`. |
-| **Antigravity CLI (`agy`)** | `command(llm-loop)`, `command(git commit)`, `command(git push)`, `command(gh pr)` + `BypassSandbox: true` | В `agy 1.6.1` устаревшее `unsandboxed(...)` заменено на `command(...)` вместе с `BypassSandbox: true`; терминальная песочница `agy` монтирует домашние каталоги read-only и режет сеть, чтение `git status`/`diff`/`log` остаётся в песочнице. |
+| **Claude Code** | `Bash(llm-loop:*)`, `Bash(openspec:*)`, `Bash(git commit:*)`, `Bash(git push origin <префикс>/*)` | Для PR также `Bash(gh pr create:*)`, `Bash(gh pr edit:*)`, `Bash(gh pr list:*)`. Из обычной сессии (не `llm-loop epic`) добавьте `Read(~/.local/state/llm-loop/**)`. |
+| **OpenCode** | `permission.bash` (включая `llm-loop`, `openspec`, `git commit`, `git push`, `gh pr`/`glab`) и `external_directory` | В `llm-loop epic` доступ к журналу и каталогам `extra_read_paths` передаётся через `OPENCODE_CONFIG_CONTENT["permission"]["external_directory"]` автоматически; из обычной сессии добавьте правила в конфиг OpenCode вручную. |
+| **Antigravity CLI (`agy`)** | `command(llm-loop)`, `command(openspec)`, `command(git commit)`, `command(git push)`, `command(gh pr)` + `BypassSandbox: true` | В `agy 1.6.1` устаревшее `unsandboxed(...)` заменено на `command(...)` вместе с `BypassSandbox: true`; терминальная песочница `agy` монтирует домашние каталоги read-only и режет сеть (поэтому `openspec` с OpenSpec Stores и глобальным конфигом вне workspace тоже требует `BypassSandbox: true`), чтение `git status`/`diff`/`log` остаётся в песочнице. |
 
 ---
 

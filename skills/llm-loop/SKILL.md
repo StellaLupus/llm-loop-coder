@@ -21,16 +21,18 @@ description: Отправить одну задачу исполнителю (Op
 ## Запуск
 
 1. Сформулируй задачу для исполнителя самодостаточно (он стартует без контекста): что сделать (один пункт
-   или пакет из 2–4 связанных пунктов OpenSpec с выборочными чекбоксами `sourcePath:line`), какие
+   или пакет из 2–4 связанных пунктов OpenSpec с выборочными чекбоксами `<relpath>:<line>`, переведёнными из
+   абсолютных путей `trackingFiles`), какие
    файлы и документы читать, критерии готовности, чего не делать. Запиши в файл в scratchpad
    (образец — `docs/task-template.md` в репозитории llm-loop-coder).
 2. Дерево должно быть чистым (иначе код 3). Запусти в фоне (цикл идёт десятки минут):
    `llm-loop -C <repo> run -f <файл> [--rounds 2] [--scope 'GLOB'] [--read-path <путь>] [--unlock 'GLOB']`
    (для задания из файла можно использовать `-f` или `--task-file`).
    Glob-маски в `--scope` и `--unlock` всегда оборачивай в одинарные кавычки (`--scope 'dir/**'`), чтобы shell
-   не разворачивал их до передачи в CLI. Для чтения внешних read-only спецификаций или `*-plans/tasks.md`
+   не разворачивал их до передачи в CLI. Для чтения внешних read-only спецификаций, OpenSpec Stores (включая
+   dedicated checkout `openspec/.local/<id>`), `references[]` (`entry.root`) или `*-plans/tasks.md`
    вне репозитория используй `--read-path <путь>` (повторяемый флаг) или `extra_read_paths` в `.llm-loop.toml`
-   (в `--scope` внешние файлы не добавляй и отмечать в них чекбоксы исполнителю не поручай).
+   (в `--scope` внешние `trackingFiles` не добавляй и отмечать в них чекбоксы исполнителю не поручай).
    В сессии Antigravity запускай **все** вызовы `llm-loop` с `BypassSandbox: true`, для фоновых запусков задавай
    `WaitMsBeforeAsync: 500` и `NotificationTimeoutSeconds: 2700` (для `run` пакетов) / `1800` (для `--review-only`
    гейтов), и **не** используй редиректы (`>`, `2>&1`, `2>/dev/null`), командные подстановки (`$(...)`) и
@@ -163,8 +165,9 @@ description: Отправить одну задачу исполнителю (Op
     переиспользует финальный гейт). Ручные пользовательские worktree коммитятся строго локально внутри себя.
 - **Песочница `agy`.** В сессии Antigravity терминальная песочница монтирует домашние каталоги read-only
   (`EROFS`) и режет сеть. Запускай все вызовы `llm-loop` (включая `llm-loop run --worktree <name>`,
-  `llm-loop worktree`, `llm-loop commit`), `git commit/push` и `gh pr` вне песочницы (`BypassSandbox: true`
-  или правила `command(llm-loop)`, `command(git commit)`, `command(git push)`, `command(gh pr)`); чтение
+  `llm-loop worktree`, `llm-loop commit`), `openspec` (для OpenSpec Stores и глобального конфига OpenSpec
+  вне workspace), `git commit/push` и `gh pr` вне песочницы (`BypassSandbox: true`
+  или правила `command(llm-loop)`, `command(openspec)`, `command(git commit)`, `command(git push)`, `command(gh pr)`); чтение
   `git status/diff/log` можно оставить в песочнице.
 - Защищённые пути (`.env*`, `.claude`, `.agents`, `.mcp.json`, `.git/hooks`, `.git/info`, `opencode.json`, `.opencode`, `.llm-loop.toml`, сам инструмент, глобальные настройки
   и skills всех трёх клиентов) сверяются по sha256 до и после хода исполнителя; нарушение — код 3.
