@@ -14543,8 +14543,8 @@ def test_init_autodetects_cargo_reflink_on_btrfs_without_creating_home_dirs(dl, 
     def multi_subvol_stat(path, *a, **kw):
         st = real_stat(path, *a, **kw)
         try:
-            p = Path(path).resolve()
-        except OSError:
+            p = Path(os.path.realpath(os.fspath(path)))
+        except (OSError, TypeError):
             return st
         if p == repo_res:
             vals = list(st)
