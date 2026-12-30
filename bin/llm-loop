@@ -2275,7 +2275,7 @@ _PYTEST_REJECT_PREFIXES = (
 _CARGO_REJECT_FLAGS = frozenset({
     "-p", "--package", "--test", "--tests", "--no-run", "--lib", "--bin", "--bins",
     "--doc", "--example", "--examples", "--bench", "--benches", "-E", "--filter-expr", "--exclude",
-    "--help", "-h", "--version", "-V", "--list",
+    "--help", "-h", "--version", "-V", "--list", "--fix",
 })
 _CARGO_REJECT_PREFIXES = (
     "-p", "-E", "--package=", "--test=", "--bin=", "--example=", "--bench=", "--filter-expr=", "--exclude=",
@@ -2288,6 +2288,8 @@ _CARGO_VALUE_FLAGS = frozenset({
 _CARGO_AFTER_DD_VALUE_FLAGS = frozenset({"--test-threads", "--color", "--format", "--logfile"})
 _CARGO_AFTER_DD_REJECT_FLAGS = frozenset({"--ignored", "--list", "--exact", "--help", "-h", "--skip"})
 _CARGO_AFTER_DD_REJECT_PREFIXES = ("--skip=",)
+_ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"})
+_TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
 
 
 def _unwrap_shell_c(cmd):
@@ -2339,26 +2341,70 @@ def _check_cmd_parts(check_cmd):
     return parts
 
 
+def _strip_cmd_prefixes(tokens):
+    """Циклически снимает ведущие обёртки VAR=VAL, env и timeout."""
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base == "env":
+            i += 1
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in _ENV_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            continue
+        if base == "timeout":
+            i += 1
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in _TIMEOUT_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if i < n:
+                i += 1  # позиционный аргумент <duration>
+            continue
+        break
+    return tokens[i:]
+
+
 def _is_full_pytest_seg(seg):
     """Истина, если сегмент запускает pytest целиком: без позиционного пути и без селекторов/фильтрующих флагов."""
     try:
         tokens = shlex.split(seg)
     except ValueError:
         tokens = seg.split()
-    i = 0
-    while i < len(tokens) and re.fullmatch(r"[A-Za-z_]\w*=.*", tokens[i]):
-        i += 1
-    if i >= len(tokens):
+    tokens = _strip_cmd_prefixes(tokens)
+    if not tokens:
         return False
     # Определяем позицию pytest: `pytest`, `.venv/bin/pytest`, `python -m pytest`, `uv run pytest`, `poetry run pytest`
     args = None
-    base = os.path.basename(tokens[i])
+    base = os.path.basename(tokens[0])
     if base == "pytest":
-        args = tokens[i + 1:]
-    elif base.startswith("python") and i + 2 < len(tokens) and tokens[i + 1] == "-m" and tokens[i + 2] == "pytest":
-        args = tokens[i + 3:]
-    elif base in ("uv", "poetry") and i + 2 < len(tokens) and tokens[i + 1] == "run" and os.path.basename(tokens[i + 2]) == "pytest":
-        args = tokens[i + 3:]
+        args = tokens[1:]
+    elif base.startswith("python") and len(tokens) >= 3 and tokens[1] == "-m" and tokens[2] == "pytest":
+        args = tokens[3:]
+    elif base in ("uv", "poetry") and len(tokens) >= 3 and tokens[1] == "run" and os.path.basename(tokens[2]) == "pytest":
+        args = tokens[3:]
     if args is None:
         return False
     j = 0
@@ -2386,23 +2432,24 @@ def _is_full_pytest_seg(seg):
 
 
 def _is_full_cargo_seg(seg):
-    """Истина, если сегмент запускает `cargo test --workspace` или `cargo nextest run --workspace` без сужения."""
+    """Истина, если сегмент запускает `cargo test`, `cargo nextest run` или `cargo clippy` без сужения."""
     try:
         tokens = shlex.split(seg)
     except ValueError:
         tokens = seg.split()
-    i = 0
-    while i < len(tokens) and re.fullmatch(r"[A-Za-z_]\w*=.*", tokens[i]):
-        i += 1
-    if i >= len(tokens) or os.path.basename(tokens[i]) != "cargo":
+    tokens = _strip_cmd_prefixes(tokens)
+    if not tokens or os.path.basename(tokens[0]) != "cargo":
         return False
-    if i + 1 < len(tokens) and tokens[i + 1] == "test":
-        args = tokens[i + 2:]
-    elif i + 2 < len(tokens) and tokens[i + 1] == "nextest" and tokens[i + 2] == "run":
-        args = tokens[i + 3:]
+    is_clippy = False
+    if len(tokens) >= 2 and tokens[1] == "test":
+        args = tokens[2:]
+    elif len(tokens) >= 3 and tokens[1] == "nextest" and tokens[2] == "run":
+        args = tokens[3:]
+    elif len(tokens) >= 2 and tokens[1] == "clippy":
+        is_clippy = True
+        args = tokens[2:]
     else:
         return False
-    has_ws = False
     after_dd = False
     j = 0
     while j < len(args):
@@ -2424,11 +2471,9 @@ def _is_full_cargo_seg(seg):
             j += 1
             continue
         if tok == "--":
+            if is_clippy:
+                break
             after_dd = True
-            j += 1
-            continue
-        if tok == "--workspace":
-            has_ws = True
             j += 1
             continue
         if tok in _CARGO_REJECT_FLAGS or tok.startswith(_CARGO_REJECT_PREFIXES):
@@ -2439,7 +2484,7 @@ def _is_full_cargo_seg(seg):
         if not tok.startswith("-"):
             return False
         j += 1
-    return has_ws
+    return True
 
 
 def is_full_check(command):
@@ -2450,17 +2495,11 @@ def is_full_check(command):
     cands = (command,) if cmd_unwrapped == command else (command, cmd_unwrapped)
     if any(re.search(r"(?:^|[\s;&|(])" + re.escape(p) + r"\s*(?:$|[|;&>)]|2>)", c) for p in parts for c in cands):
         return True
-    has_cargo = bool(re.search(r"\bcargo\s+(?:test|nextest)\b", CHECK_CMD))
-    has_pytest = bool(re.search(r"\bpytest\b", CHECK_CMD))
-    if not (has_cargo or has_pytest):
-        return False
     for seg in re.split(r"(?:&&|\|\||[;|\n])", cmd_unwrapped):
         s = seg.strip()
         if not s:
             continue
-        if has_cargo and _is_full_cargo_seg(s):
-            return True
-        if has_pytest and _is_full_pytest_seg(s):
+        if _is_full_cargo_seg(s) or _is_full_pytest_seg(s):
             return True
     return False
 
@@ -5070,6 +5109,59 @@ def _extract_tool_actions(raw_p, transport):
     return read_calls, git_diff_calls
 
 
+def _parse_new_text_files_in_patch(lines, root_resolved):
+    """Возвращает {resolved_path: (header_start, content_start, file_lines, no_newline_line)}
+    для обычных текстовых новых файлов (`new file mode 100xxx`) в патче (1-based номера строк)."""
+    new_files = {}
+    n = len(lines)
+    i = 0
+    while i < n:
+        if not lines[i].startswith("diff --git "):
+            i += 1
+            continue
+        header_start = i + 1
+        i += 1
+        is_new_regular = False
+        is_binary = False
+        rel = None
+        while i < n and not lines[i].startswith("diff --git "):
+            line = lines[i]
+            if re.fullmatch(r"new file mode 100\d{3}", line):
+                is_new_regular = True
+                i += 1
+                continue
+            if line.startswith("Binary files ") or line == "GIT binary patch":
+                is_binary = True
+                i += 1
+                continue
+            if line.startswith("+++ b/") and rel is None:
+                rel = line[6:].rstrip("\t")
+                i += 1
+                continue
+            m = re.match(r"^@@ -0,0 \+1(?:,(\d+))? @@", line)
+            if m:
+                raw_count = int(m.group(1)) if m.group(1) is not None else 1
+                content_start = i + 2
+                file_lines = min(raw_count, max(0, n - (content_start - 1)))
+                i = min(n, i + 1 + file_lines)
+                no_newline_line = None
+                if i < n and lines[i].startswith("\\ No newline at end of file"):
+                    no_newline_line = i + 1
+                    i += 1
+                if is_new_regular and not is_binary and rel and file_lines > 0:
+                    cand = root_resolved / rel
+                    try:
+                        if not cand.is_symlink():
+                            resolved = cand.resolve()
+                            if resolved.is_relative_to(root_resolved) and resolved == cand:
+                                new_files[resolved] = (header_start, content_start, file_lines, no_newline_line)
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+                break
+            i += 1
+    return new_files
+
+
 def compute_read_coverage(raw_path, patch_path, transport):
     """Фактическое покрытие чтения patch_path и число контекстных файлов внутри ROOT по сырому логу ревьюера
     (принимает один путь либо список путей, например с догонами `<tag>-recover-N.raw.json` у agy).
@@ -5082,9 +5174,10 @@ def compute_read_coverage(raw_path, patch_path, transport):
     if not raw_paths or not patch_p.is_file():
         return None
     try:
-        patch_lines = len(_read_text_nofollow(patch_p, errors="replace").splitlines())
+        patch_lines_list = _read_text_nofollow(patch_p, errors="replace").splitlines()
     except OSError:
         return None
+    patch_lines = len(patch_lines_list)
     if patch_lines == 0:
         return None
     read_calls, git_diff_calls, has_any = [], 0, False
@@ -5101,6 +5194,7 @@ def compute_read_coverage(raw_path, patch_path, transport):
     patch_resolved = patch_p.resolve()
     out_dir_resolved = patch_resolved.parent
     root_resolved = ROOT.resolve()
+    new_files = _parse_new_text_files_in_patch(patch_lines_list, root_resolved)
     intervals = []
     context_files = set()
 
@@ -5116,6 +5210,13 @@ def compute_read_coverage(raw_path, patch_path, transport):
             s, e = max(1, start), min(patch_lines, end)
             if s <= e:
                 intervals.append((s, e))
+        elif resolved in new_files:
+            header_start, content_start, file_lines, no_newline_line = new_files[resolved]
+            fs, fe = max(1, start), min(file_lines, end)
+            if fs <= fe:
+                ps = header_start if fs == 1 else content_start + fs - 1
+                pe = no_newline_line if (no_newline_line is not None and fe >= file_lines) else content_start + fe - 1
+                intervals.append((ps, pe))
         elif resolved.is_relative_to(root_resolved) and not resolved.is_relative_to(out_dir_resolved):
             context_files.add(resolved)
 

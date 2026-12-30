@@ -7528,9 +7528,11 @@ def test_pipeline_read_coverage_dual_retry_and_after(dl, repo, monkeypatch, caps
     # 2. Dual: сторона A 50% (git_diff=0, 1 ctx), сторона B 0% (git_diff=2, 3 ctx) -> warning для A, агрегация A + max(ctx)=3
     for i in range(3):
         (repo / f"c{i}.txt").write_text("c\n")
-    sh(repo, "git", "add", "-A")
+    sh(repo, "git", "add", "c0.txt", "c1.txt", "c2.txt")
+    sh(repo, "git", "commit", "-qm", "add context files")
+    base = sh(repo, "git", "rev-parse", "HEAD").strip()
+    sh(repo, "git", "add", "big.txt")
     sh(repo, "git", "commit", "-qm", "commit big")
-    base = sh(repo, "git", "rev-parse", "HEAD~1").strip()
 
     monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "dual")
     monkeypatch.setattr(dl, "REVIEW_MODELS", ["claude:m1", "agy:m2"])
@@ -7938,6 +7940,40 @@ def test_is_full_check_compound_shell_short_commands_and_pytest_selectors(dl, mo
     assert not dl.is_full_check("exit 1")
     monkeypatch.setattr(dl, "CHECK_CMD", "make ci")
     assert dl.is_full_check("bash -c 'make ci'")
+
+
+def test_is_full_check_wrappers_check_sh_clippy_and_single_package_cargo(dl, monkeypatch):
+    # Wrapper check_cmd (bash scripts/check.sh / ./scripts/check.sh) не содержит буквальных cargo/pytest
+    for wrapper in ("bash scripts/check.sh", "./scripts/check.sh"):
+        monkeypatch.setattr(dl, "CHECK_CMD", wrapper)
+        assert dl.is_full_check("timeout -s KILL 120 cargo clippy --all-targets -- -D warnings")
+        assert dl.is_full_check("timeout -s KILL 120 RUST_BACKTRACE=1 cargo clippy -- -D warnings")
+        assert dl.is_full_check("timeout --kill-after=10 --signal=TERM 60 cargo clippy --workspace --all-targets -- -D warnings")
+        assert dl.is_full_check("RUST_BACKTRACE=1 cargo test --locked")
+        assert dl.is_full_check("env -u FOO -C . cargo nextest run")
+        assert dl.is_full_check("env --unset=FOO --chdir=. -i -- RUST_LOG=info cargo test")
+        assert dl.is_full_check("env -S 'FOO=1' timeout -k 5 30 pytest -q")
+        assert dl.is_full_check("pytest -q")
+        assert dl.is_full_check("cargo test")
+        assert dl.is_full_check("cargo nextest run")
+        assert dl.is_full_check("cargo test -- --nocapture")
+        assert dl.is_full_check("cargo clippy")
+
+        # Точечные и модифицирующие команды не засчитываются
+        assert not dl.is_full_check("cargo clippy -p my-crate --all-targets -- -D warnings")
+        assert not dl.is_full_check("cargo clippy --package=my-crate -- -D warnings")
+        assert not dl.is_full_check("cargo clippy --lib -- -D warnings")
+        assert not dl.is_full_check("cargo clippy --bin app -- -D warnings")
+        assert not dl.is_full_check("cargo clippy --fix")
+        assert not dl.is_full_check("cargo clippy --fix --allow-dirty")
+        assert not dl.is_full_check("cargo test -p ads-flow test_bar")
+        assert not dl.is_full_check("cargo test my_test_name")
+        assert not dl.is_full_check("cargo test -- my_test_name")
+        assert not dl.is_full_check("cargo nextest run my_test_name")
+        assert not dl.is_full_check("pytest tests/test_one.py -k foo")
+        assert not dl.is_full_check("timeout -s KILL 120 cargo clippy -p my-crate -- -D warnings")
+        assert not dl.is_full_check("env -u FOO cargo test my_test_name")
+        assert not dl.is_full_check("timeout -s KILL 120 pytest tests/test_one.py")
 
 
 def test_forbidden_ignore_all_three_transports_and_check_scope(dl, repo, monkeypatch):
@@ -8375,6 +8411,121 @@ def test_compute_read_coverage_merges_agy_recovery_logs(dl, repo, tmp_path, monk
     assert dl.RUN["review_sides"][0]["read_coverage"]["ratio"] == 1.0
     assert dl.RUN["verdicts"][0]["read_coverage"]["ratio"] == 1.0
     assert not any("предупреждение:" in m for m in logged)
+
+
+def test_compute_read_coverage_new_text_files_from_root(dl, repo, tmp_path, monkeypatch):
+    # Существующий контекстный файл и цель для симлинка
+    ctx_file = repo / "ctx.py"
+    ctx_file.write_text("CTX = 1\n")
+    dl.git("add", "ctx.py")
+    dl.git("commit", "-m", "add ctx")
+
+    # 4 новых текстовых файла (100644), 1 пустой, 1 бинарный, 1 новый симлинк (120000)
+    f_a = repo / "src" / "new_a.py"
+    f_a.parent.mkdir(parents=True, exist_ok=True)
+    f_a.write_text("".join(f"a_line_{i}\n" for i in range(1, 121)))
+
+    f_one = repo / "docs" / "one line.txt"
+    f_one.parent.mkdir(parents=True, exist_ok=True)
+    f_one.write_text("only one line\n")
+
+    f_no_nl = repo / "src" / "no_nl.py"
+    f_no_nl.write_text("\n".join(f"n_line_{i}" for i in range(1, 51)))  # без хвостового \n
+
+    f_space = repo / "src" / "with space" / "new_b.py"
+    f_space.parent.mkdir(parents=True, exist_ok=True)
+    f_space.write_text("".join(f"b_line_{i}\n" for i in range(1, 121)))
+
+    f_empty = repo / "zzz_empty.txt"
+    f_empty.write_text("")
+    f_bin = repo / "zzz_bin.dat"
+    f_bin.write_bytes(b"\x00\x01\x02\x03\xff\xfe")
+    f_link = repo / "zzz_link.txt"
+    f_link.symlink_to("ctx.py")
+
+    dl.git("add", ".")
+    patch_text = dl.git("diff", "--cached")
+    assert "new file mode 100644" in patch_text
+    assert "@@ -0,0 +1 @@" in patch_text
+    assert "\\ No newline at end of file" in patch_text
+    assert "Binary files" in patch_text
+    assert "new file mode 120000" in patch_text
+    assert "+++ b/docs/one line.txt" in patch_text
+
+    run_dir = tmp_path / "run-new-files"
+    run_dir.mkdir()
+    patch_p = run_dir / "delta-0.patch"
+    patch_p.write_text(patch_text)
+    patch_lines = len(patch_text.splitlines())
+
+    # 1. agy: читает первые 100 строк delta-0.patch + все 4 новых текстовых файла целиком + ctx.py
+    agy_raw = run_dir / "review-1.raw.json"
+    agy_events = [
+        {"event": "step_update", "step_update": {"step_index": 1, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(patch_p), "StartLine": 1, "EndLine": 100}}}},
+        {"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(f_a), "StartLine": 1, "EndLine": 200}}}},
+        {"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(f_one), "StartLine": 1, "EndLine": 50}}}},
+        {"event": "step_update", "step_update": {"step_index": 4, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(f_no_nl), "StartLine": 1, "EndLine": 100}}}},
+        {"event": "step_update", "step_update": {"step_index": 5, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(f_space), "StartLine": 1, "EndLine": 200}}}},
+        {"event": "step_update", "step_update": {"step_index": 6, "step_type": "tool", "state": "DONE",
+         "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(ctx_file), "StartLine": 1, "EndLine": 10}}}},
+    ]
+    agy_raw.write_text("\n".join(json.dumps(e) for e in agy_events) + "\n")
+    cov_agy = dl.compute_read_coverage(agy_raw, patch_p, "agy")
+    assert cov_agy["patch_lines"] == patch_lines
+    assert cov_agy["context_reads"] == 1  # только ctx.py, не 4 новых файла
+    assert cov_agy["ratio"] >= 0.95
+
+    # _record_read_coverage не выводит ложного предупреждения при COVERAGE: full
+    monkeypatch.setattr(dl, "REVIEW_TRANSPORT", "agy")
+    monkeypatch.setattr(dl, "RUN", dl.fresh_run())
+    dl.RUN["verdicts"] = [{"round": 1, "verdict": "APPROVE", "coverage": "full"}]
+    logged = []
+    monkeypatch.setattr(dl, "log", logged.append)
+    dl._record_read_coverage(run_dir, patch_p, gap=False)
+    assert dl.RUN["verdicts"][0]["read_coverage"]["ratio"] >= 0.95
+    assert dl.RUN["verdicts"][0]["read_coverage"]["context_reads"] == 1
+    assert not any("предупреждение:" in m for m in logged)
+
+    # 2. claude: читает только 4 новых текстовых файла целиком + симлинк zzz_link.txt (который не засчитывается как патч)
+    # Ожидаем точное покрытие: 6 заголовочных строк на каждый файл + строки контента + 1 строка "\ No newline"
+    expected_4_files_lines = (6 + 120) + (6 + 1) + (6 + 50 + 1) + (6 + 120)
+    claude_raw = run_dir / "c.raw.json"
+    claude_events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "1", "name": "Read", "input": {"file_path": str(f_a)}},
+            {"type": "tool_use", "id": "2", "name": "Read", "input": {"file_path": str(f_one)}},
+            {"type": "tool_use", "id": "3", "name": "Read", "input": {"file_path": str(f_no_nl)}},
+            {"type": "tool_use", "id": "4", "name": "Read", "input": {"file_path": str(f_space)}},
+            {"type": "tool_use", "id": "5", "name": "Read", "input": {"file_path": str(f_link)}},
+        ]}},
+    ]
+    claude_raw.write_text("\n".join(json.dumps(e) for e in claude_events) + "\n")
+    cov_claude = dl.compute_read_coverage(claude_raw, patch_p, "claude")
+    assert cov_claude["read_lines"] == expected_4_files_lines
+    assert cov_claude["context_reads"] == 1  # zzz_link.txt -> ctx.py, новые файлы не в context_reads
+
+    # 3. opencode: частичные чтения (без заголовков при offset>1, с заголовками при offset=1, с \ No newline только при EOF)
+    oc_raw = run_dir / "o.jsonl"
+    oc_events = [
+        # Середина f_a (строки 10..20 = 11 строк, без заголовков)
+        {"part": {"id": "p1", "type": "tool", "tool": "read",
+                  "state": {"input": {"filePath": "src/new_a.py", "offset": 10, "limit": 11}}}},
+        # Начало f_no_nl (строки 1..10 = 6 заголовочных + 10 строк, без \ No newline)
+        {"part": {"id": "p2", "type": "tool", "tool": "read",
+                  "state": {"input": {"filePath": "src/no_nl.py", "offset": 1, "limit": 10}}}},
+        # Конец f_no_nl (строки 45..50 = 6 строк + 1 строка \ No newline)
+        {"part": {"id": "p3", "type": "tool", "tool": "read",
+                  "state": {"input": {"filePath": "src/no_nl.py", "offset": 45, "limit": 10}}}},
+    ]
+    oc_raw.write_text("\n".join(json.dumps(e) for e in oc_events) + "\n")
+    cov_oc = dl.compute_read_coverage(oc_raw, patch_p, "opencode")
+    assert cov_oc["read_lines"] == 11 + (6 + 10) + (6 + 1)
+    assert cov_oc["context_reads"] == 0
 
 
 # ---------- параллельные worktree: поджурнал RUNS/wt, RW-замки, serialize_checks ----------
