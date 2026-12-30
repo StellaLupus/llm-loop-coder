@@ -2117,7 +2117,7 @@ def load_config():
         if not rel or not rel.strip() or rel == ".":
             usage(f"worktree_reflink_dirs: некорректный путь {raw!r}")
         parts = Path(rel).parts
-        if not parts or ".." in parts or parts[0] == ".git":
+        if not parts or ".." in parts or ".git" in parts:
             usage(f"worktree_reflink_dirs: путь {raw!r} запрещён (нельзя '.', '..' и '.git')")
         norm = Path(rel).as_posix()
         if not norm or norm == ".":
@@ -2294,6 +2294,104 @@ _ENV_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-s
 _TIMEOUT_VALUE_FLAGS = frozenset({"-k", "--kill-after", "-s", "--signal"})
 
 
+def _strip_cmd_prefixes(tokens):
+    """Циклически снимает ведущие обёртки VAR=VAL, env и timeout."""
+    tokens = list(tokens)
+    i = 0
+    n = len(tokens)
+    split_depth = 0
+    while i < n:
+        tok = tokens[i]
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", tok):
+            i += 1
+            continue
+        base = os.path.basename(tok)
+        if base == "env":
+            i += 1
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in ("-C", "--chdir"):
+                    if i + 1 >= n or not tokens[i + 1] or Path(tokens[i + 1]).as_posix() != ".":
+                        return []
+                    i += 2
+                    continue
+                if t.startswith("--chdir="):
+                    val = t.split("=", 1)[1]
+                    if not val or Path(val).as_posix() != ".":
+                        return []
+                    i += 1
+                    continue
+                if t.startswith("-C") and len(t) > 2:
+                    if Path(t[2:]).as_posix() != ".":
+                        return []
+                    i += 1
+                    continue
+                m_c = re.fullmatch(r"-[iv0]+C(.*)", t)
+                if m_c:
+                    val = m_c.group(1)
+                    if val:
+                        if Path(val).as_posix() != ".":
+                            return []
+                        i += 1
+                    else:
+                        if i + 1 >= n or not tokens[i + 1] or Path(tokens[i + 1]).as_posix() != ".":
+                            return []
+                        i += 2
+                    continue
+                if t in ("-S", "--split-string") or t.startswith("--split-string=") or (t.startswith("-S") and len(t) > 2):
+                    if t in ("-S", "--split-string"):
+                        if i + 1 >= n:
+                            return []
+                        raw_s = tokens[i + 1]
+                        next_i = i + 2
+                    elif t.startswith("--split-string="):
+                        raw_s = t.split("=", 1)[1]
+                        next_i = i + 1
+                    else:
+                        raw_s = t[2:]
+                        next_i = i + 1
+                    if split_depth >= 4:
+                        return []
+                    split_depth += 1
+                    try:
+                        expanded = shlex.split(raw_s)
+                    except ValueError:
+                        expanded = raw_s.split()
+                    tokens = tokens[:i] + expanded + tokens[next_i:]
+                    n = len(tokens)
+                    continue
+                if t in _ENV_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            continue
+        if base == "timeout":
+            i += 1
+            while i < n:
+                t = tokens[i]
+                if t == "--":
+                    i += 1
+                    break
+                if t in _TIMEOUT_VALUE_FLAGS:
+                    i += 2
+                    continue
+                if t.startswith("-"):
+                    i += 1
+                    continue
+                break
+            if i < n:
+                i += 1  # позиционный аргумент <duration>
+            continue
+        break
+    return tokens[i:]
+
+
 def _unwrap_shell_c(cmd):
     """Снимает внешнюю обёртку ровно одного вызова `sh -c '...'` / `bash -c '...'`."""
     s = (cmd or "").strip()
@@ -2303,12 +2401,12 @@ def _unwrap_shell_c(cmd):
         tokens = shlex.split(s)
     except ValueError:
         return s
-    idx = 1 if len(tokens) == 4 and os.path.basename(tokens[0]) == "env" else 0
-    if len(tokens) - idx != 3:
+    tokens = _strip_cmd_prefixes(tokens)
+    if len(tokens) != 3:
         return s
-    sh_name = os.path.basename(tokens[idx])
-    if sh_name in ("sh", "bash", "dash", "zsh", "ksh") and re.fullmatch(r"-[a-zA-Z]*c", tokens[idx + 1]):
-        return tokens[idx + 2].strip()
+    sh_name = os.path.basename(tokens[0])
+    if sh_name in ("sh", "bash", "dash", "zsh", "ksh") and re.fullmatch(r"-[a-zA-Z]*c", tokens[1]):
+        return tokens[2].strip()
     return s
 
 
@@ -2341,68 +2439,6 @@ def _check_cmd_parts(check_cmd):
             continue
         parts.add(s)
     return parts
-
-
-def _strip_cmd_prefixes(tokens):
-    """Циклически снимает ведущие обёртки VAR=VAL, env и timeout."""
-    i = 0
-    n = len(tokens)
-    while i < n:
-        tok = tokens[i]
-        if re.fullmatch(r"[A-Za-z_]\w*=.*", tok):
-            i += 1
-            continue
-        base = os.path.basename(tok)
-        if base == "env":
-            i += 1
-            while i < n:
-                t = tokens[i]
-                if t == "--":
-                    i += 1
-                    break
-                if t in ("-C", "--chdir"):
-                    if i + 1 >= n or Path(tokens[i + 1]).as_posix() != ".":
-                        return []
-                    i += 2
-                    continue
-                if t.startswith("--chdir="):
-                    val = t.split("=", 1)[1]
-                    if not val or Path(val).as_posix() != ".":
-                        return []
-                    i += 1
-                    continue
-                if t.startswith("-C") and len(t) > 2:
-                    if Path(t[2:]).as_posix() != ".":
-                        return []
-                    i += 1
-                    continue
-                if t in _ENV_VALUE_FLAGS:
-                    i += 2
-                    continue
-                if t.startswith("-"):
-                    i += 1
-                    continue
-                break
-            continue
-        if base == "timeout":
-            i += 1
-            while i < n:
-                t = tokens[i]
-                if t == "--":
-                    i += 1
-                    break
-                if t in _TIMEOUT_VALUE_FLAGS:
-                    i += 2
-                    continue
-                if t.startswith("-"):
-                    i += 1
-                    continue
-                break
-            if i < n:
-                i += 1  # позиционный аргумент <duration>
-            continue
-        break
-    return tokens[i:]
 
 
 def _is_full_pytest_seg(seg):
@@ -5164,10 +5200,22 @@ def _parse_new_text_files_in_patch(lines, root_resolved):
                 continue
             m = re.match(r"^@@ -0,0 \+1(?:,(\d+))? @@", line)
             if m:
-                raw_count = int(m.group(1)) if m.group(1) is not None else 1
+                cnt_s = m.group(1)
+                if cnt_s is not None and len(cnt_s) > 9:
+                    i += 1
+                    break
+                try:
+                    raw_count = int(cnt_s) if cnt_s is not None else 1
+                except ValueError:
+                    i += 1
+                    break
                 content_start = i + 2
-                file_lines = min(raw_count, max(0, n - (content_start - 1)))
-                i = min(n, i + 1 + file_lines)
+                k = i + 1
+                limit = min(n, k + raw_count)
+                while k < limit and lines[k].startswith("+"):
+                    k += 1
+                file_lines = k - (i + 1)
+                i = k
                 no_newline_line = None
                 if i < n and lines[i].startswith("\\ No newline at end of file"):
                     no_newline_line = i + 1
@@ -5177,7 +5225,7 @@ def _parse_new_text_files_in_patch(lines, root_resolved):
                     try:
                         if not cand.is_symlink():
                             resolved = cand.resolve()
-                            if resolved.is_relative_to(root_resolved) and resolved == cand:
+                            if resolved.is_relative_to(root_resolved) and resolved == cand and resolved != root_resolved:
                                 new_files[resolved] = (header_start, content_start, file_lines, no_newline_line)
                     except (OSError, ValueError, RuntimeError):
                         pass
@@ -6145,10 +6193,21 @@ def _open_flock(path, *, shared=False, blocking=False, create=True):
         flags = os.O_RDONLY | (os.O_CREAT if create else 0) | base_flags
     else:
         flags = os.O_RDWR | (os.O_CREAT if create else 0) | base_flags
+    dir_flags = (os.O_RDONLY
+                 | getattr(os, "O_DIRECTORY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0))
     try:
-        fd = os.open(str(path), flags, 0o600)
+        dir_fd = os.open(str(path.parent), dir_flags)
     except OSError as e:
-        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно открыть файл замка {path} ({e.strerror or e})")
+        raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно открыть каталог замка {path.parent} ({e.strerror or e})")
+    try:
+        try:
+            fd = os.open(path.name, flags, 0o600, dir_fd=dir_fd)
+        except OSError as e:
+            raise Stop(EXIT_SAFETY, f"SAFETY: не удалось безопасно открыть файл замка {path} ({e.strerror or e})")
+    finally:
+        os.close(dir_fd)
     try:
         is_reg = stat.S_ISREG(os.fstat(fd).st_mode)
     except OSError as e:
@@ -6352,27 +6411,56 @@ def _slot_next_cmd(name, status=None, *, review_only=False, committed=False, fro
     return f"llm-loop worktree rm {name}"
 
 
-def _rmtree_writable(path):
+def _rmtree_writable(path, refuse_root_symlink=False):
     """Удаляет дерево, включая read-only файлы/каталоги; chmod выполняется только для не-симлинковых каталогов."""
     p = Path(path)
-    if not p.exists() and not p.is_symlink():
+    try:
+        root_st = os.lstat(p)
+    except FileNotFoundError:
         return
-    if p.is_symlink() or not p.is_dir():
+    if stat.S_ISLNK(root_st.st_mode):
+        if refuse_root_symlink:
+            raise OSError(errno.ELOOP, "путь является симлинком", str(p))
         p.unlink()
         return
-    try:
-        os.chmod(p, os.lstat(p).st_mode | 0o700)
-    except OSError:
-        pass
-    for dirpath, dirnames, _ in os.walk(p, topdown=True, followlinks=False):
-        dp = Path(dirpath)
+    if not stat.S_ISDIR(root_st.st_mode):
+        p.unlink()
+        return
+
+    open_flags = (os.O_RDONLY
+                  | getattr(os, "O_DIRECTORY", 0)
+                  | getattr(os, "O_NOFOLLOW", 0)
+                  | getattr(os, "O_CLOEXEC", 0))
+
+    def _chmod_dir_nofollow(name, dir_fd=None, *, raise_eloop=False):
+        try:
+            fd = os.open(name, open_flags, dir_fd=dir_fd)
+        except PermissionError:
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+                if raise_eloop and stat.S_ISLNK(st.st_mode):
+                    raise OSError(errno.ELOOP, "путь является симлинком", str(name))
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(name, stat.S_IMODE(st.st_mode) | 0o700, dir_fd=dir_fd)
+            except OSError as e:
+                if raise_eloop and e.errno == errno.ELOOP:
+                    raise
+            return
+        except OSError as e:
+            if raise_eloop and e.errno == errno.ELOOP:
+                raise
+            return
+        try:
+            os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | 0o700)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    _chmod_dir_nofollow(str(p), raise_eloop=refuse_root_symlink)
+    for _, dirnames, _, dirfd in os.fwalk(p, topdown=True, follow_symlinks=False):
         for dname in dirnames:
-            sub = dp / dname
-            if not os.path.islink(sub):
-                try:
-                    os.chmod(sub, os.lstat(sub).st_mode | 0o700)
-                except OSError:
-                    pass
+            _chmod_dir_nofollow(dname, dir_fd=dirfd)
     shutil.rmtree(p)
 
 
@@ -6403,7 +6491,7 @@ def _remove_managed_worktree(slot_dir, wt, wt_meta_locked=False):
             raise Stop(EXIT_SAFETY, f"SAFETY: путь {wt} является симлинком")
         if wt.exists():
             try:
-                _rmtree_writable(wt)
+                _rmtree_writable(wt, refuse_root_symlink=True)
             except OSError as e:
                 raise Stop(EXIT_SAFETY, f"SAFETY: не удалось удалить worktree {wt} ({e.strerror or e})")
         if slot_dir.is_symlink():
@@ -6532,6 +6620,8 @@ def _mountinfo_for_path(path):
         if len(lfields) < 5 or len(rfields) < 2:
             continue
         mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), lfields[4])
+        if not mp:
+            continue
         if mp == "/" or target == mp or target.startswith(mp.rstrip("/") + "/"):
             cand = (len(mp), idx, rfields[0], rfields[1])
             if best is None or (cand[0], cand[1]) > (best[0], best[1]):
@@ -6581,11 +6671,12 @@ def _supports_cow_reflink(src_dir, target_dir):
         os.close(fd)
         tmp_path = Path(tmp_name)
         res = subprocess.run(
-            ["cp", "--reflink=always", str(cargo), str(tmp_path)],
+            ["cp", "--reflink=always", "--", str(cargo), str(tmp_path)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=10,
         )
         return res.returncode == 0
-    except (OSError, FileNotFoundError):
+    except (OSError, FileNotFoundError, subprocess.TimeoutExpired):
         return False
     finally:
         if tmp_path is not None:
@@ -6656,7 +6747,7 @@ def _run_worktree_reflink_dirs(wt):
         dst.parent.mkdir(parents=True, exist_ok=True)
         try:
             proc = subprocess.Popen(
-                ["cp", "-a", "--reflink=always", str(src), str(dst)],
+                ["cp", "-a", "-T", "--reflink=always", "--", str(src), str(dst)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
@@ -6965,7 +7056,7 @@ def _enter_run_worktree(args, *, continue_ctx=None, setup_timing=None):
                 t_setup = time.monotonic()
                 did_reflink = _run_worktree_reflink_dirs(wt)
                 has_setup_cmd = bool(WORKTREE_SETUP_CMD.strip())
-                _run_worktree_setup(wt, wt_name, check_dirty=did_reflink)
+                _run_worktree_setup(wt, wt_name, check_dirty=did_reflink or bool(WORKTREE_REFLINK_DIRS))
                 if (did_reflink or has_setup_cmd) and setup_timing is not None:
                     setup_timing["worktree_setup"] = time.monotonic() - t_setup
             except BaseException as exc:
@@ -8829,7 +8920,7 @@ def cost_breakdown(rows):
 def _fmt_tok(n):
     """Человекочитаемое форматирование числа токенов: 1.2M, 340.0K, 850."""
     n = int(n or 0)
-    if n >= 1_000_000:
+    if n >= 999_950:
         return f"{n / 1_000_000:.1f}M"
     if n >= 1_000:
         return f"{n / 1_000:.1f}K"
@@ -8866,8 +8957,12 @@ def _fmt_tok_group(t):
 
 
 def _transport_summary(rows):
-    impl_c = collections.Counter(r.get("impl_transport") for r in rows if r.get("impl_transport"))
-    rev_c = collections.Counter(r.get("review_transport") for r in rows if r.get("review_transport"))
+    impl_c = collections.Counter(
+        r["impl_transport"] for r in rows if isinstance(r.get("impl_transport"), str) and r["impl_transport"]
+    )
+    rev_c = collections.Counter(
+        r["review_transport"] for r in rows if isinstance(r.get("review_transport"), str) and r["review_transport"]
+    )
     parts = []
     if impl_c:
         parts.append("исполнитель " + ", ".join(f"{k} {v}" for k, v in sorted(impl_c.items())))
@@ -8929,8 +9024,18 @@ def stats(args):
           f"до разделения {legacy_tokens}")
     _print_token_and_transport_summary(rows)
 
-    def _is_num(v):
-        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    def _is_nonneg_num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+
+    runs_is_sym = RUNS.is_symlink()
+    runs_bases = [] if runs_is_sym else [RUNS]
+    if not runs_is_sym:
+        try:
+            runs_res = RUNS.resolve()
+            if runs_res not in runs_bases:
+                runs_bases.append(runs_res)
+        except (OSError, RuntimeError):
+            pass
 
     timed_pairs = []
     for r in rows:
@@ -8938,25 +9043,34 @@ def stats(args):
         if (r.get("status") == "SAFETY"
                 and isinstance(t_raw, dict)
                 and set(t_raw) == {"total"}
-                and _is_num(t_raw.get("total"))
+                and _is_nonneg_num(t_raw.get("total"))
                 and t_raw["total"] <= 2.0):
             continue
         t = dict(t_raw) if isinstance(t_raw, dict) else {}
-        if r.get("worktree") and isinstance(r.get("run_dir"), str) and r["run_dir"]:
-            res_p = Path(r["run_dir"]) / "result.json"
-            if (".." not in res_p.parts
-                    and res_p.is_relative_to(RUNS)
-                    and _check_no_symlink_components(res_p, stop_at=RUNS) is None):
-                try:
-                    res_data = json.loads(_read_text_nofollow(res_p))
-                except (OSError, ValueError):
-                    res_data = None
-                if isinstance(res_data, dict) and isinstance(res_data.get("timings"), dict):
-                    rt = res_data["timings"]
-                    for k in ("checks_commit", "checks_commit_wait"):
-                        if _is_num(rt.get(k)):
-                            t[k] = rt[k]
-        if any(_is_num(v) for v in t.values()):
+        if (r.get("worktree")
+                and isinstance(r.get("run_dir"), str)
+                and r["run_dir"]
+                and not runs_is_sym
+                and "\x00" not in r["run_dir"]):
+            try:
+                res_p = Path(r["run_dir"]) / "result.json"
+                if ".." not in res_p.parts:
+                    base = next((b for b in runs_bases if res_p.is_relative_to(b)), None)
+                    if (base is not None
+                            and res_p.parent != base
+                            and _check_no_symlink_components(res_p, stop_at=base) is None):
+                        res_data = json.loads(_read_text_nofollow(res_p, max_bytes=1024 * 1024))
+                        if isinstance(res_data, dict):
+                            rd = res_data.get("run_dir")
+                            valid_rd = rd is None or rd in (str(res_p.parent), str(res_p.parent.resolve()))
+                            if valid_rd and isinstance(res_data.get("timings"), dict):
+                                rt = res_data["timings"]
+                                for k in ("checks_commit", "checks_commit_wait"):
+                                    if _is_nonneg_num(rt.get(k)):
+                                        t[k] = rt[k]
+            except (OSError, ValueError, RuntimeError):
+                pass
+        if any(_is_nonneg_num(v) for v in t.values()):
             timed_pairs.append((r, t))
     timed_rows = [r for r, _ in timed_pairs]
     if not timed_rows:
@@ -8970,7 +9084,7 @@ def stats(args):
                  "checks_commit_wait": "ожидание checks-commit",
                  "review": "ревью", "respond": "ответ на ревью", "validate": "валидация"}
         for kind, name in names.items():
-            vals = [t[kind] / 60 for _, t in timed_pairs if kind in t and _is_num(t[kind])]
+            vals = [t[kind] / 60 for _, t in timed_pairs if kind in t and _is_nonneg_num(t[kind])]
             if vals:
                 print(f"  {name:26} запусков {len(vals):3}  медиана {statistics.median(vals):5.1f}  "
                       f"сумма {sum(vals) / 60:5.1f} ч")
@@ -8991,11 +9105,11 @@ def stats(args):
                   f"прогонов, где машина ждала больше 20% времени: {len(slow)}")
     wt_count = sum(1 for r in rows if r.get("worktree"))
     if wt_count:
-        wt_setup_n = sum(1 for _, t in timed_pairs if "worktree_setup" in t and _is_num(t["worktree_setup"]))
-        wt_cc_n = sum(1 for _, t in timed_pairs if "checks_commit" in t and _is_num(t["checks_commit"]))
+        wt_setup_n = sum(1 for _, t in timed_pairs if "worktree_setup" in t and _is_nonneg_num(t["worktree_setup"]))
+        wt_cc_n = sum(1 for _, t in timed_pairs if "checks_commit" in t and _is_nonneg_num(t["checks_commit"]))
         print(f"worktree: запусков {wt_count} (worktree_setup: {wt_setup_n}, checks_commit: {wt_cc_n})")
     rec_vals = [int(r["recover_count"]) for r in rows
-                if _is_num(r.get("recover_count")) and r["recover_count"] > 0]
+                if _is_nonneg_num(r.get("recover_count")) and r["recover_count"] > 0]
     if rec_vals:
         print(f"восстановительных догонов (recover_count): {sum(rec_vals)} в {len(rec_vals)} запусках")
     models = collections.defaultdict(list)
@@ -9006,7 +9120,8 @@ def stats(args):
         print("исполнитель по моделям (запуски, где модель записана):")
         for name, rs in sorted(models.items(), key=lambda kv: -len(kv[1])):
             ok = [r for r in rs if r["status"] == "PASS"]
-            impl = [(r.get("timings") or {})["impl"] / 60 for r in ok if (r.get("timings") or {}).get("impl")]
+            impl = [(r.get("timings") or {})["impl"] / 60 for r in ok
+                    if _is_nonneg_num((r.get("timings") or {}).get("impl")) and (r.get("timings") or {})["impl"] > 0]
             print(f"  {name}: запусков {len(rs)} ({by_status(rs)}), PASS с раундом ответа на ревью "
                   f"{sum(1 for r in ok if r.get('rounds'))} из {len(ok)}, ход в PASS: медиана "
                   f"{statistics.median(impl) if impl else 0:.1f} мин, ходов исправления проверок "
@@ -9019,7 +9134,8 @@ def stats(args):
     if reviewers:
         print("ревью по моделям (запуски, дошедшие до ревью):")
         for name, rs in sorted(reviewers.items(), key=lambda kv: -len(kv[1])):
-            rev_t = [(r.get("timings") or {})["review"] / 60 for r in rs if (r.get("timings") or {}).get("review")]
+            rev_t = [(r.get("timings") or {})["review"] / 60 for r in rs
+                     if _is_nonneg_num((r.get("timings") or {}).get("review")) and (r.get("timings") or {})["review"] > 0]
             med_s = f", ревью: медиана {statistics.median(rev_t):.1f} мин" if rev_t else ""
             print(f"  {name}: запусков {len(rs)} ({by_status(rs)}){med_s}")
     sc = collections.Counter(r.get("short_circuit") for r in rows if r.get("short_circuit"))
@@ -9027,9 +9143,9 @@ def stats(args):
         print("ранние остановки (short_circuit): " + ", ".join(f"{k} {v}" for k, v in sorted(sc.items())))
     covs = [r["read_coverage"] for r in rows if isinstance(r.get("read_coverage"), dict)]
     if covs:
-        valid_covs = [c for c in covs if _is_num(c.get("ratio")) or _is_num(c.get("context_reads"))]
-        ratios = [c["ratio"] for c in valid_covs if _is_num(c.get("ratio"))]
-        ctx_reads = [c["context_reads"] for c in valid_covs if _is_num(c.get("context_reads"))]
+        valid_covs = [c for c in covs if _is_nonneg_num(c.get("ratio")) or _is_nonneg_num(c.get("context_reads"))]
+        ratios = [c["ratio"] for c in valid_covs if _is_nonneg_num(c.get("ratio"))]
+        ctx_reads = [c["context_reads"] for c in valid_covs if _is_nonneg_num(c.get("context_reads"))]
         cov_parts = []
         if ratios:
             cov_parts.append(f"медиана ratio {statistics.median(ratios):.2f}")
@@ -9070,7 +9186,19 @@ def leftovers(args):
     summary = bool(getattr(args, "summary", False))
     committed_only = bool(getattr(args, "committed_only", False))
     no_gates = bool(getattr(args, "no_gates", False))
-    dirs = [resolve_run_dir(r) for r in args.runs] if args.runs else iter_run_dirs(require_result=True)
+    if args.runs:
+        dirs = []
+        for r in args.runs:
+            _check_show_target_symlinks(r)
+            dirs.append(resolve_run_dir(r))
+    else:
+        dirs = iter_run_dirs(require_result=True)
+
+    def _scalar_ids(seq):
+        if not isinstance(seq, list):
+            return []
+        return [x for x in seq if isinstance(x, (str, int, float)) and not isinstance(x, bool)]
+
     shown = 0
     total_findings = 0
     for out_dir in dirs:
@@ -9078,25 +9206,39 @@ def leftovers(args):
             res = json.loads(_read_text_nofollow(out_dir / "result.json"))
         except (OSError, ValueError):
             usage(f"{out_dir}: нет result.json — это не каталог запуска")
+        if not isinstance(res, dict):
+            usage(f"{out_dir}: некорректный result.json (ожидался JSON-объект)")
+        acc_open = res.get("accepted_open")
+        open_findings = acc_open.get("open_findings") if isinstance(acc_open, dict) else None
         ids = list(dict.fromkeys([
-            *(res.get("leftover_findings") or []),
-            *((res.get("accepted_open") or {}).get("open_findings") or []),
+            *_scalar_ids(res.get("leftover_findings")),
+            *_scalar_ids(open_findings),
         ]))
-        if not ids or (args.since and res.get("ts", "") < args.since and not args.runs):
+        ts_val = res.get("ts") if isinstance(res.get("ts"), str) else ""
+        if not ids or (args.since and ts_val < args.since and not args.runs):
             continue
-        if committed_only and not res.get("commit"):
+        status_s = res.get("status", "?")
+        commit_val = res.get("commit") if isinstance(res.get("commit"), str) else ""
+        if committed_only and not commit_val:
             continue
         if no_gates and bool(res.get("review_only")):
             continue
         if summary:
-            commit_s = res["commit"][:9] if res.get("commit") else "uncommitted"
+            commit_s = commit_val[:9] if commit_val else "uncommitted"
             gate_s = "/gate" if bool(res.get("review_only")) else ""
             ids_s = ", ".join(str(x) for x in ids)
-            print(f"{out_dir.name} [{res['status']}/{commit_s}{gate_s}]: {len(ids)} шт. ({ids_s})")
+            print(f"{out_dir.name} [{status_s}/{commit_s}{gate_s}]: {len(ids)} шт. ({ids_s})")
             total_findings += len(ids)
             shown += 1
             continue
-        answers = {f["id"]: f for r in res.get("responses", []) for f in r["findings"]}
+        raw_resps = res.get("responses")
+        answers = {
+            f["id"]: f
+            for r in (raw_resps if isinstance(raw_resps, list) else [])
+            if isinstance(r, dict)
+            for f in (r.get("findings") if isinstance(r.get("findings"), list) else [])
+            if isinstance(f, dict) and "id" in f
+        }
         # Сначала последняя валидация: в ней находка описана по состоянию после ответа исполнителя.
         # Per-side артефакты dual (-a/-b/-fmt) исключаем: merged несёт сквозную нумерацию, стороны — свою.
         sources = sorted((f for f in out_dir.glob("validate-*.md")
@@ -9108,8 +9250,8 @@ def leftovers(args):
                     texts.append(_read_text_nofollow(f))
                 except OSError:
                     pass
-        commit = f", коммит {res['commit'][:9]}" if res.get("commit") else ""
-        print(f"## {out_dir.name} — {res.get('task', '')} ({res['status']}{commit})\n")
+        commit = f", коммит {commit_val[:9]}" if commit_val else ""
+        print(f"## {out_dir.name} — {res.get('task', '')} ({status_s}{commit})\n")
         for fid in ids:
             if isinstance(fid, str) and re.fullmatch(r"[A-Z]{1,3}\d+", fid):
                 body = next((t for t in (finding_text(x, fid) for x in texts) if t), "(текста в ревью не нашлось)")
