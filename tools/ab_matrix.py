@@ -168,7 +168,8 @@ def parse_model_spec(spec):
 
 def clean_child_env(wt, strip_llm_loop=False, git_guard=None):
     """Чистое окружение дочерних процессов без сессионных переменных клиентов/оркестратора.
-    При strip_llm_loop=True снимает унаследованные LLM_LOOP_*; при git_guard ставит обёртку git первой в PATH."""
+    При strip_llm_loop=True снимает унаследованные LLM_LOOP_*; при git_guard ставит обёртку git первой в PATH
+    и выставляет stateless-контракт роли ревьюера (LLM_LOOP_RUN=1, LLM_LOOP_ROLE=reviewer)."""
     drop_prefixes = ("ANTHROPIC_", "ANTIGRAVITY_", "CLAUDE_CODE_")
     if strip_llm_loop:
         drop_prefixes = drop_prefixes + ("LLM_LOOP_",)
@@ -178,6 +179,10 @@ def clean_child_env(wt, strip_llm_loop=False, git_guard=None):
         "OPENCODE_CONFIG_CONTENT",
         "TOKEN_PLAN_API_KEY",
         "LLM_LOOP_EPIC_AUTOCOMPACT",
+        "LLM_LOOP_RUN",
+        "LLM_LOOP_ROLE",
+        "LLM_LOOP_UNLOCK",
+        "LLM_LOOP_TURN",
     }
     env = {
         k: v for k, v in os.environ.items()
@@ -185,6 +190,8 @@ def clean_child_env(wt, strip_llm_loop=False, git_guard=None):
     }
     env["PWD"] = str(wt)
     if git_guard is not None:
+        env["LLM_LOOP_RUN"] = "1"
+        env["LLM_LOOP_ROLE"] = "reviewer"
         env["PATH"] = str(git_guard) + os.pathsep + env.get("PATH", "")
     return env
 

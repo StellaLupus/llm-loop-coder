@@ -456,15 +456,22 @@ def main_repo_root():
     return common.parent if common.name == ".git" else common
 
 
+def _forbid_inside_turn(subcmd):
+    """Запрещает мутирующие подкоманды llm-loop изнутри активного хода исполнителя или ревьюера."""
+    if os.environ.get(TURN_MARK):
+        die(EXIT_SAFETY, f"SAFETY: llm-loop {subcmd} запрещён внутри активного хода ({TURN_MARK})")
+
+
 def child_env(**extra):
     """Окружение дочерних процессов. cwd=ROOT меняет каталог, но не переменную PWD, а opencode берёт рабочий
     каталог именно из неё: запущенный из другого каталога (скрипт, оболочка в основном репозитории) llm-loop
     отправлял исполнителя править не тот репозиторий — на переигровке в worktree он читал и правил бы основной.
-    Сессионные переменные любого родительского оркестратора снимаются всегда: ANTIGRAVITY_* (адрес language
-    server и CSRF-токен Antigravity), все CLAUDE_CODE_* без исключений (включая OAuth-токен и произвольные
-    будущие переменные), CLAUDECODE, метка автосжатия эпика и наследуемые OPENCODE_CONFIG*/профиль Token Plan.
-    Иначе исполнитель получил бы локальные адреса и токены оркестратора, а вложенный ревьюер — конфиг
-    родительской сессии opencode.
+    Сессионные переменные любого родительского оркестратора и stateless-контракт ролей снимаются всегда:
+    ANTIGRAVITY_* (адрес language server и CSRF-токен Antigravity), все CLAUDE_CODE_* без исключений (включая
+    OAuth-токен и произвольные будущие переменные), CLAUDECODE, метка автосжатия эпика, наследуемые
+    OPENCODE_CONFIG*/профиль Token Plan, а также LLM_LOOP_RUN/LLM_LOOP_ROLE/LLM_LOOP_UNLOCK/LLM_LOOP_TURN
+    (поэтому check_cmd и worktree_setup_cmd получают чистое окружение; ходы исполнителя и ревьюера задают
+    свои значения через extra в executor_child_env()/reviewer_child_env()).
     С epic_endpoint профиль эндпоинта оркестратора снимается: ревьюер обязан остаться Claude на подписке
     пользователя (независимость семейства и учёт расходов), исполнитель и проверки тоже не наследуют профиль.
     Снятие срабатывает и по факту профиля в окружении (ANTHROPIC_BASE_URL эндпоинта Token Plan), даже если
@@ -472,7 +479,8 @@ def child_env(**extra):
     профиль оркестратора ревьюеру."""
     slug = worktree_slug()
     env = {**os.environ, "PWD": str(ROOT)}
-    env.pop("LLM_LOOP_MAIN_ROOT", None)
+    for key in ("LLM_LOOP_MAIN_ROOT", "LLM_LOOP_RUN", "LLM_LOOP_ROLE", "LLM_LOOP_UNLOCK", TURN_MARK):
+        env.pop(key, None)
     if slug is not None:
         env["GIT_OPTIONAL_LOCKS"] = "0"
         env["LLM_LOOP_WORKTREE"] = managed_worktree_name() or slug
@@ -524,26 +532,50 @@ def git_guard_dir():
             "if args == ['--version']:\n"
             "    os.execv(REAL, [REAL, '--version'])\n"
             "SAFE_GLOBAL = {'--no-pager', '--no-optional-locks', '--literal-pathspecs', '--no-replace-objects'}\n"
+            "SAFE_C = {\n"
+            "    ('core.fsmonitor', 'false'), ('core.quotepath', 'false'),\n"
+            "    ('diff.relative', 'false'), ('log.showsignature', 'false'),\n"
+            "    ('core.pager', 'cat'), ('color.ui', 'false'), ('color.ui', 'never'),\n"
+            "}\n"
+            "def check_c(kv):\n"
+            "    if '=' not in kv:\n"
+            "        deny(f'запрещённая опция -c: {kv}')\n"
+            "    k, v = kv.split('=', 1)\n"
+            "    kl = k.lower()\n"
+            "    vl = v if kl == 'core.pager' else v.lower()\n"
+            "    if (kl, vl) not in SAFE_C:\n"
+            "        deny(f'запрещённый глобальный флаг: -c {kv}')\n"
             "i = 0\n"
+            "global_flags = []\n"
             "while i < len(args) and args[i].startswith('-'):\n"
             "    a = args[i]\n"
             "    if a in SAFE_GLOBAL:\n"
+            "        if a != '--no-pager':\n"
+            "            global_flags.append(a)\n"
             "        i += 1\n"
             "    elif a == '--version':\n"
             "        os.execv(REAL, [REAL, '--version'])\n"
             "    elif a == '-C':\n"
             "        if i + 1 >= len(args):\n"
             "            deny('после -C нужен каталог')\n"
+            "        global_flags.extend(('-C', args[i + 1]))\n"
             "        i += 2\n"
             "    elif a.startswith('-C') and len(a) > 2:\n"
+            "        global_flags.append(a)\n"
             "        i += 1\n"
+            "    elif a == '-c':\n"
+            "        if i + 1 >= len(args):\n"
+            "            deny('после -c нужна пара key=value')\n"
+            "        check_c(args[i + 1])\n"
+            "        global_flags.extend(('-c', args[i + 1]))\n"
+            "        i += 2\n"
             "    else:\n"
             "        deny(f'запрещённый глобальный флаг: {a}')\n"
             "if i >= len(args):\n"
             "    deny('нужна подкоманда')\n"
             "sub, rest = args[i], args[i + 1:]\n"
-            "ALLOWED = {'diff', 'log', 'show', 'status', 'grep', 'rev-parse', 'rev-list', 'ls-files', 'cat-file',\n"
-            "           'for-each-ref', 'show-ref'}\n"
+            "ALLOWED = {'diff', 'log', 'show', 'status', 'grep', 'rev-parse', 'rev-list', 'ls-files',\n"
+            "           'ls-tree', 'merge-base', 'cat-file', 'for-each-ref', 'show-ref'}\n"
             "if sub not in ALLOWED:\n"
             "    if sub == 'remote':\n"
             "        if not (not rest or rest == ['-v'] or rest[:1] == ['get-url']):\n"
@@ -554,6 +586,20 @@ def git_guard_dir():
             "    elif sub == 'branch':\n"
             "        if rest != ['--show-current']:\n"
             "            deny('branch разрешён только --show-current')\n"
+            "    elif sub == 'symbolic-ref':\n"
+            "        sym_flags = {'-q', '--quiet', '--short', '--no-recurse'}\n"
+            "        pos, after_dd = [], False\n"
+            "        for a in rest:\n"
+            "            if not after_dd and a == '--':\n"
+            "                after_dd = True\n"
+            "                continue\n"
+            "            if not after_dd and a.startswith('-'):\n"
+            "                if a not in sym_flags:\n"
+            "                    deny(f'symbolic-ref: запрещённая опция: {a}')\n"
+            "            else:\n"
+            "                pos.append(a)\n"
+            "        if len(pos) != 1:\n"
+            "            deny('symbolic-ref разрешён только для чтения одного ref')\n"
             "    else:\n"
             "        deny(f'запрещённая подкоманда git: {sub}')\n"
             "opts = rest[:rest.index('--')] if '--' in rest else rest\n"
@@ -602,8 +648,7 @@ def git_guard_dir():
             "hardening = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', '-c', 'core.pager=cat',\n"
             "             '-c', 'gpg.program=/bin/false', '-c', 'gpg.ssh.program=/bin/false',\n"
             "             '-c', 'gpg.x509.program=/bin/false', '-c', 'gpg.openpgp.program=/bin/false']\n"
-            "global_flags = [a for a in args[:i] if a != '--no-pager']\n"
-            "os.execv(REAL, [REAL, '--no-pager', *hardening, *global_flags, *exec_args])\n")
+            "os.execv(REAL, [REAL, '--no-pager', *global_flags, *hardening, *exec_args])\n")
         script.chmod(0o755)
         real_rg = shutil.which("rg")
         if real_rg:
@@ -655,9 +700,19 @@ def git_guard_dir():
     return _GIT_GUARD_DIR
 
 
+def executor_child_env(mark, unlock=()):
+    """Окружение хода исполнителя: child_env плюс метка хода и stateless-контракт роли/unlock для хуков."""
+    extra = {TURN_MARK: mark, "LLM_LOOP_RUN": "1", "LLM_LOOP_ROLE": "executor"}
+    unlock_list = [u for u in (unlock or ()) if isinstance(u, str) and u]
+    if unlock_list:
+        extra["LLM_LOOP_UNLOCK"] = json.dumps(unlock_list, ensure_ascii=False)
+    return child_env(**extra)
+
+
 def reviewer_child_env(**extra):
-    """Окружение ревьюера: child_env плюс read-only обёртка git в начале PATH."""
-    env = child_env(**extra)
+    """Окружение ревьюера: child_env плюс роль reviewer, LLM_LOOP_RUN=1 и read-only обёртка git в начале PATH."""
+    env = child_env(LLM_LOOP_RUN="1", LLM_LOOP_ROLE="reviewer", **extra)
+    env.pop("LLM_LOOP_UNLOCK", None)
     guard = git_guard_dir()
     if guard is not None:
         env["PATH"] = str(guard) + os.pathsep + env.get("PATH", "")
@@ -667,11 +722,13 @@ def reviewer_child_env(**extra):
 def epic_child_env(**extra):
     """Окружение запускаемой сессии оркестратора. В отличие от child_env() не снимает Claude auth/routing
     (CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_USE_BEDROCK/VERTEX, ANTHROPIC_*): это сама сессия пользователя,
-    а не подчинённый процесс конвейера. Снимаются только вложенные сессионные конфиги и маркеры клиентов."""
+    а не подчинённый процесс конвейера. Снимаются вложенные сессионные конфиги, маркеры клиентов и
+    переменные активного хода (LLM_LOOP_RUN, LLM_LOOP_UNLOCK, LLM_LOOP_TURN); выставляется LLM_LOOP_ROLE=epic."""
     env = {**os.environ, "PWD": str(ROOT)}
-    env.pop("LLM_LOOP_WORKTREE", None)
-    env.pop("LLM_LOOP_MAIN_ROOT", None)
-    env.pop("GIT_OPTIONAL_LOCKS", None)
+    for key in ("LLM_LOOP_WORKTREE", "LLM_LOOP_MAIN_ROOT", "GIT_OPTIONAL_LOCKS",
+                "LLM_LOOP_RUN", "LLM_LOOP_UNLOCK", TURN_MARK):
+        env.pop(key, None)
+    env["LLM_LOOP_ROLE"] = "epic"
     env.update(extra)
     for key in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
                 EPIC_COMPACT_MARK, "CLAUDECODE"):
@@ -3861,10 +3918,10 @@ def _set_executor_session(out_dir, transport, sid):
     return True
 
 
-def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout, shells, on_event):
+def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout, shells, on_event, unlock=()):
     """Общий запуск потокового CLI-исполнителя: stdin-поток, дренаж stderr, таймер, пульс и зачистка."""
     mark = uuid.uuid4().hex
-    env = child_env(**{TURN_MARK: mark})
+    env = executor_child_env(mark, unlock=unlock)
 
     def on_line(line, timed_out):
         line_s = line.strip()
@@ -3884,8 +3941,11 @@ def _stream_ndjson_turn(cmd, stdin_text, out_dir, tag, agent, kind, turn_timeout
     )
 
 
+EXECUTOR_UNLOCK = ()
+
+
 def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None, timeout=None, executor=True,
-             sink=None):
+             sink=None, unlock=None):
     """Один ход opencode. Возвращает (session_id, финальный текст). Сырой поток — в <tag>.jsonl.
     executor=False — ход ревьюера: свой конфиг и таймаут, всегда --standalone (в общем сервисе запретов нет),
     сессия и метрики исполнителя не записываются, сессия создаётся архивной. sink — приёмник метрик стороны
@@ -3895,7 +3955,8 @@ def opencode(prompt, out_dir, tag, model, session=None, title=None, config=None,
     mark = uuid.uuid4().hex
     if sink is not None:
         sink["mark"] = mark  # review_dual гасит стороны по метке при KeyboardInterrupt
-    cmd, env = ["opencode", "run"], (child_env(**{TURN_MARK: mark}) if executor
+    eff_unlock = EXECUTOR_UNLOCK if unlock is None else unlock
+    cmd, env = ["opencode", "run"], (executor_child_env(mark, unlock=eff_unlock) if executor
                                       else reviewer_child_env(**{TURN_MARK: mark}))
     if not SHARED_SERVICE or not executor:
         cmd.append("--standalone")
@@ -4158,7 +4219,7 @@ def _exec_agy_once(prompt, out_dir, run_tag, outer_tag, model="", session=None, 
         return True
 
     rc, stderr_text, is_timed_out = _stream_ndjson_turn(
-        cmd, payload, out_dir, run_tag, "agy", kind, turn_timeout, shells, on_event
+        cmd, payload, out_dir, run_tag, "agy", kind, turn_timeout, shells, on_event, unlock=unlock
     )
     sid, got_init, result = state["sid"], state["got_init"], state["result"]
     if is_timed_out:
@@ -4356,7 +4417,7 @@ def exec_claude(prompt, out_dir, tag, model="", session=None, unlock=(), extra_r
             extra_read_paths=extra_read_paths,
         )
         rc, stderr_text, is_timed_out = _stream_ndjson_turn(
-            cmd, prompt, out_dir, tag, "claude", kind, turn_timeout, shells, on_event
+            cmd, prompt, out_dir, tag, "claude", kind, turn_timeout, shells, on_event, unlock=unlock
         )
 
     sid, got_init, result = state["sid"], state["got_init"], state["result"]
@@ -4415,11 +4476,16 @@ def turn(prompt, out_dir, tag, model, session=None, title=None, unlock=None, ext
 
     def invoke(p, t, s, ttl=None):
         if transport == "opencode":
-            global EXECUTOR_CONFIG
+            global EXECUTOR_CONFIG, EXECUTOR_UNLOCK
             EXECUTOR_CONFIG = executor_config(PROTECTED, EXECUTOR_MCP, EXECUTOR_DENY, FORBIDDEN,
                                               resolved_unlock, FORBIDDEN_IGNORE, out_dir=out_dir,
                                               extra_read_paths=extra_read_paths)
-            return opencode(p, out_dir, t, resolved_model, session=s, title=ttl)
+            prev_unlock = EXECUTOR_UNLOCK
+            EXECUTOR_UNLOCK = tuple(resolved_unlock)
+            try:
+                return opencode(p, out_dir, t, resolved_model, session=s, title=ttl)
+            finally:
+                EXECUTOR_UNLOCK = prev_unlock
         if transport == "agy":
             return exec_agy(p, out_dir, t, resolved_model, session=s, unlock=resolved_unlock, **extra_kw)
         if transport == "claude":
@@ -7196,6 +7262,7 @@ def _enter_run_worktree(args, *, continue_ctx=None, setup_timing=None):
 
 
 def run(args):
+    _forbid_inside_turn("run")
     _validate_worktree_placement()
     wt_name = getattr(args, "worktree", None)
     if wt_name is not None and (args.cont or args.review_only):
@@ -7381,6 +7448,7 @@ def worktree_list(args):
 
 
 def worktree_rm(args):
+    _forbid_inside_turn("worktree rm")
     _validate_worktree_placement()
     target = args.target
     wt_root = worktrees_root()
@@ -8840,6 +8908,7 @@ def _commit_managed_worktree(args, out_dir, res_path, result, wt_name, wt_str):
 
 
 def commit(args):
+    _forbid_inside_turn("commit")
     _validate_worktree_placement()
     if args.accept_open and not args.reason:
         usage("--accept-open требует --reason (решение арбитра попадёт в result.json)")
@@ -8950,6 +9019,7 @@ def migrate(args):
     """Перенос запусков и ledger.jsonl из .llm-loop/ проекта в журнал вне проекта. Записки оркестратора
     (epic*.md, pr*.md) остаются на месте. run_dir внутри result.json и ledger переписывается: commit и
     --continue сверяют его с каталогом запуска."""
+    _forbid_inside_turn("migrate")
     if not LEGACY_RUNS.is_dir():
         print(f"{LEGACY_RUNS} нет: переносить нечего")
         return 0
@@ -9770,6 +9840,7 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
 
 
 def init(args):
+    _forbid_inside_turn("init")
     if CONFIG_FILE.exists():
         usage(f"{CONFIG_FILE.name} уже есть")
     cmd = args.check_cmd or detect_check_cmd()
@@ -9855,6 +9926,7 @@ def epic(args):
     С epic_endpoint="token-plan" сессия идёт на модели Alibaba Token Plan через официальный Anthropic-эндпоинт
     (профиль — только этой сессии, child_env() снимает его с дочерних процессов: ревьюер остаётся Claude).
     Профиль Token Plan допустим только для claude."""
+    _forbid_inside_turn("epic")
     transport = args.transport if args.transport is not None else EPIC_TRANSPORT
     if transport not in EPIC_TRANSPORTS:
         usage(f"epic_transport/--transport: допустимы {', '.join(EPIC_TRANSPORTS)}")
@@ -10069,8 +10141,7 @@ def _prune_old_releases(releases_dir, keep):
 
 def update(args):
     """Проверка и установка обновления llm-loop из GitHub Releases (с проверкой SHA-256 и атомарным current)."""
-    if os.environ.get(TURN_MARK):
-        die(EXIT_SAFETY, "SAFETY: llm-loop update запрещён внутри хода исполнителя")
+    _forbid_inside_turn("update")
     target_tag = _normalize_release_tag(args.target_version) if args.target_version else None
     tool_root = Path(__file__).resolve().parent.parent
     if (tool_root / ".git").exists():

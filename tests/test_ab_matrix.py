@@ -52,11 +52,25 @@ def test_clean_child_env_strips_session_vars_and_adds_git_guard(tmp_path, monkey
     monkeypatch.setenv("CLAUDECODE", "1")
     monkeypatch.setenv("OPENCODE_CONFIG_CONTENT", "{}")
     monkeypatch.setenv("LLM_LOOP_IMPL_MODEL", "leak")
+    monkeypatch.setenv("LLM_LOOP_RUN", "1")
+    monkeypatch.setenv("LLM_LOOP_ROLE", "epic")
+    monkeypatch.setenv("LLM_LOOP_UNLOCK", '["Makefile"]')
+    monkeypatch.setenv("LLM_LOOP_TURN", "stale-turn")
 
+    # Без git_guard и без strip_llm_loop (warmup): контрактные переменные роли/unlock/turn всё равно очищены
+    warmup_env = ab.clean_child_env(tmp_path)
+    for k in ("ANTIGRAVITY_CSRF_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE",
+              "OPENCODE_CONFIG_CONTENT", "LLM_LOOP_RUN", "LLM_LOOP_ROLE",
+              "LLM_LOOP_UNLOCK", "LLM_LOOP_TURN"):
+        assert k not in warmup_env, k
+
+    # С git_guard (read-only ревьюер/судья): выставляется роль reviewer без unlock/turn
     env = ab.clean_child_env(tmp_path, strip_llm_loop=True, git_guard=tmp_path / "guard")
     for k in ("ANTIGRAVITY_CSRF_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDECODE",
-              "OPENCODE_CONFIG_CONTENT", "LLM_LOOP_IMPL_MODEL"):
-        assert k not in env
+              "OPENCODE_CONFIG_CONTENT", "LLM_LOOP_IMPL_MODEL", "LLM_LOOP_UNLOCK", "LLM_LOOP_TURN"):
+        assert k not in env, k
+    assert env["LLM_LOOP_RUN"] == "1"
+    assert env["LLM_LOOP_ROLE"] == "reviewer"
     assert env["PATH"].startswith(str(tmp_path / "guard") + os.pathsep)
 
 
