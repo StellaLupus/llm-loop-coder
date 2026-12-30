@@ -13990,3 +13990,377 @@ def test_run_ndjson_stream_early_cancel_closes_pipes(dl, repo, tmp_path, monkeyp
     assert proc.stdin.closed
     assert proc.stdout.closed
     assert proc.stderr.closed
+
+
+# ---------- 1.1 worktree_reflink_dirs, _rmtree_writable, init autodetect, CoW tip ----------
+
+def test_worktree_reflink_dirs_config_validation_and_env(dl, repo, monkeypatch, capsys):
+    assert dl.DEFAULTS["worktree_reflink_dirs"] == []
+    assert "WORKTREE_REFLINK_DIRS" in dl._CONFIG_GLOBALS
+    monkeypatch.setattr(dl, "GLOBAL_CONFIG", repo / "missing-global.toml")
+
+    # Валидные пути, нормализация хвостового '/', валидность 'foo..bar' и несуществующих/симлинковых путей в load_config
+    (repo / "link_dir").symlink_to(repo / "nonexistent_target")
+    (repo / ".llm-loop.toml").write_text(
+        'check_cmd = "true"\n'
+        'worktree_reflink_dirs = ["target/", "foo..bar", "sub/cache///", "link_dir", "missing_dir"]\n'
+    )
+    cfg = dl.load_config()
+    assert cfg["worktree_reflink_dirs"] == ["target", "foo..bar", "sub/cache", "link_dir", "missing_dir"]
+    dl.apply_config(cfg, discover_mcp=False)
+    assert dl.WORKTREE_REFLINK_DIRS == ["target", "foo..bar", "sub/cache", "link_dir", "missing_dir"]
+
+    # Вывод в config_cmd (текст и --json)
+    assert dl.config_cmd(types.SimpleNamespace(as_json=False)) == 0
+    txt_out = capsys.readouterr().out
+    assert "worktree_reflink_dirs: target, foo..bar, sub/cache, link_dir, missing_dir" in txt_out
+
+    assert dl.config_cmd(types.SimpleNamespace(as_json=True)) == 0
+    json_data = json.loads(capsys.readouterr().out)
+    assert json_data["worktree_reflink_dirs"] == ["target", "foo..bar", "sub/cache", "link_dir", "missing_dir"]
+
+    # Переопределение через LLM_LOOP_WORKTREE_REFLINK_DIRS (CSV и JSON)
+    monkeypatch.setenv("LLM_LOOP_WORKTREE_REFLINK_DIRS", "target/, foo..bar")
+    assert dl.load_config()["worktree_reflink_dirs"] == ["target", "foo..bar"]
+    monkeypatch.setenv("LLM_LOOP_WORKTREE_REFLINK_DIRS", '["build/", "out/cache/"]')
+    assert dl.load_config()["worktree_reflink_dirs"] == ["build", "out/cache"]
+    monkeypatch.delenv("LLM_LOOP_WORKTREE_REFLINK_DIRS")
+
+    # Невалидные пути -> код 64
+    for bad in ("", "   ", "/", "/tmp/x", "../escape", "a/../b", "a/..", r"a\b", ".", "./", ".git", ".git/objects", "a\x00b"):
+        (repo / ".llm-loop.toml").write_text(
+            f'check_cmd = "true"\nworktree_reflink_dirs = {json.dumps([bad])}\n'
+        )
+        with pytest.raises(SystemExit) as exc:
+            dl.load_config()
+        assert exc.value.code == dl.EXIT_USAGE, f"ожидался код 64 для {bad!r}"
+
+
+def test_rmtree_writable_removes_readonly_without_chmod_on_symlink_target(dl, tmp_path):
+    outside_file = tmp_path / "outside-ro.txt"
+    outside_file.write_text("secret\n")
+    outside_file.chmod(0o400)
+    outside_dir = tmp_path / "outside-ro-dir"
+    outside_dir.mkdir()
+    outside_dir.chmod(0o500)
+
+    tree = tmp_path / "tree"
+    sub = tree / "ro-sub"
+    sub.mkdir(parents=True)
+    ro_file = sub / "ro.txt"
+    ro_file.write_text("data\n")
+    ro_file.chmod(0o400)
+    (sub / "link-file").symlink_to(outside_file)
+    (sub / "link-dir").symlink_to(outside_dir)
+    sub.chmod(0o500)
+    tree.chmod(0o500)
+
+    try:
+        dl._rmtree_writable(tree)
+        assert not tree.exists()
+        assert outside_file.exists()
+        assert (outside_file.stat().st_mode & 0o777) == 0o400
+        assert outside_dir.exists()
+        assert (outside_dir.stat().st_mode & 0o777) == 0o500
+    finally:
+        outside_file.chmod(0o600)
+        outside_dir.chmod(0o700)
+
+
+def test_worktree_reflink_dirs_clone_and_reuse_skip(dl, repo, tmp_path, monkeypatch):
+    (repo / ".gitignore").write_text(GITIGNORE + "target/\n")
+    sh(repo, "git", "add", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "ignore target")
+    (repo / "target").mkdir()
+    (repo / "target" / "artifact.bin").write_text("compiled\n")
+
+    cp_calls = []
+    real_popen = dl.subprocess.Popen
+
+    def fake_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            cp_calls.append(list(cmd))
+            src_p, dst_p = Path(cmd[3]), Path(cmd[4])
+            shutil.copytree(src_p, dst_p)
+            return real_popen([dl.sys.executable, "-c", "pass"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["target"])
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text(f"{tag}\n"), lambda tag: APPROVE)
+
+    assert dl.run(ns(worktree="pkt-reflink", task="t1")) == dl.EXIT_PASS
+    assert len(cp_calls) == 1
+    wt = dl.worktrees_root() / "pkt-reflink" / repo.name
+    assert (wt / "target" / "artifact.bin").read_text() == "compiled\n"
+
+    # Переиспользование слота с --allow-dirty и --skip-impl пропускает reflink
+    assert dl.run(ns(worktree="pkt-reflink", task="t2", allow_dirty=True, base="HEAD")) == dl.EXIT_PASS
+    assert dl.run(ns(worktree="pkt-reflink", task="t3", skip_impl=True, base="HEAD")) == dl.EXIT_PASS
+    assert len(cp_calls) == 1
+
+
+def test_worktree_reflink_dirs_skips_symlinks_existing_dst_and_unignored(dl, repo, tmp_path, monkeypatch, capsys):
+    (repo / ".gitignore").write_text(GITIGNORE + "sym_src\nmissing_src/\nexisting_dst/\n")
+    (repo / "tracked_dir").mkdir()
+    (repo / "tracked_dir" / "f.txt").write_text("tracked\n")
+    (repo / "existing_dst").mkdir()
+    (repo / "existing_dst" / "keep.txt").write_text("k\n")
+    sh(repo, "git", "add", ".gitignore", "tracked_dir/f.txt")
+    sh(repo, "git", "commit", "-qm", "setup skip cases")
+
+    real_dir = tmp_path.parent / f"{tmp_path.name}-real-outside"
+    real_dir.mkdir(exist_ok=True)
+    (repo / "sym_src").symlink_to(real_dir)
+
+    cp_calls = []
+    real_popen = dl.subprocess.Popen
+
+    def spy_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            cp_calls.append(list(cmd))
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", spy_popen)
+    # tracked_dir не в .gitignore, sym_src — симлинк, missing_src — не существует
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["sym_src", "missing_src", "tracked_dir"])
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("ok\n"), lambda tag: APPROVE)
+
+    assert dl.run(ns(worktree="pkt-skips", task="t")) == dl.EXIT_PASS
+    err = capsys.readouterr().err
+    assert cp_calls == []
+    assert "sym_src" in err and "missing_src" in err and "tracked_dir" in err
+
+    # Существующий dst и симлинковый dst в wt тоже пропускаются с предупреждением в stderr
+    wt = dl.worktrees_root() / "pkt-skips" / repo.name
+    (wt / "existing_dst").mkdir()
+    (wt / "existing_dst" / "old.txt").write_text("old\n")
+    (repo / ".gitignore").write_text(GITIGNORE + "sym_src/\nmissing_src/\nexisting_dst/\nsym_dst/\n")
+    (repo / "sym_dst").mkdir()
+    (wt / "sym_dst").symlink_to(real_dir)
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["existing_dst", "sym_dst"])
+    assert dl._run_worktree_reflink_dirs(wt) is False
+    err2 = capsys.readouterr().err
+    assert cp_calls == []
+    assert "existing_dst" in err2 and "sym_dst" in err2
+    assert (wt / "existing_dst" / "old.txt").read_text() == "old\n"
+
+
+def test_worktree_reflink_dirs_failure_cleanup_timeout_sigterm_and_dirty_tree(dl, repo, tmp_path, monkeypatch, capsys):
+    (repo / ".gitignore").write_text(GITIGNORE + "target/\n")
+    sh(repo, "git", "add", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "ignore target")
+    (repo / "target").mkdir()
+    (repo / "target" / "a.o").write_text("obj\n")
+
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", ["target"])
+    monkeypatch.setattr(dl, "WORKTREE_SETUP_CMD", "")
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("ok\n"), lambda tag: APPROVE)
+    real_popen = dl.subprocess.Popen
+
+    # 1) rc != 0 -> очистка неполного read-only dst без chmod цели симлинка + заметка + продолжение
+    outside_ro = tmp_path.parent / f"{tmp_path.name}-outside-keep-ro.txt"
+    outside_ro.write_text("keep\n")
+    outside_ro.chmod(0o400)
+
+    def fail_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            dst_p = Path(cmd[4])
+            sub = dst_p / "ro"
+            sub.mkdir(parents=True)
+            f = sub / "part.o"
+            f.write_text("partial\n")
+            f.chmod(0o400)
+            (sub / "ext-link").symlink_to(outside_ro)
+            sub.chmod(0o500)
+            return real_popen([dl.sys.executable, "-c", "import sys; sys.exit(1)"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    try:
+        monkeypatch.setattr(dl.subprocess, "Popen", fail_cp_popen)
+        assert dl.run(ns(worktree="pkt-reflink-fail", task="t1")) == dl.EXIT_PASS
+        err = capsys.readouterr().err
+        assert "CoW reflink недоступен для target, пропущено" in err
+        wt_fail = dl.worktrees_root() / "pkt-reflink-fail" / repo.name
+        assert not (wt_fail / "target").exists()
+        assert (outside_ro.stat().st_mode & 0o777) == 0o400
+    finally:
+        outside_ro.chmod(0o600)
+
+    # 2) FileNotFoundError -> заметка + продолжение
+    def missing_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            raise FileNotFoundError("cp")
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", missing_cp_popen)
+    assert dl.run(ns(worktree="pkt-reflink-nocp", task="t2")) == dl.EXIT_PASS
+    assert "CoW reflink недоступен для target, пропущено" in capsys.readouterr().err
+
+    # 3) TimeoutExpired -> убийство группы, откат слота, EXIT_INFRA (2)
+    def slow_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            return real_popen([dl.sys.executable, "-c", "import time; time.sleep(10)"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 1)
+    monkeypatch.setattr(dl.subprocess, "Popen", slow_cp_popen)
+    assert dl.run(ns(worktree="pkt-reflink-timeout", task="t3")) == dl.EXIT_INFRA
+    assert not (dl.worktrees_root() / "pkt-reflink-timeout").exists()
+    assert not (dl.RUNS / "wt" / "pkt-reflink-timeout").exists()
+
+    # 4) SIGTERM -> откат слота, EXIT_INFRA (2), восстановление обработчика SIGTERM
+    prev_sigterm = dl.signal.getsignal(dl.signal.SIGTERM)
+    monkeypatch.setattr(dl, "CHECK_TIMEOUT", 10)
+
+    def sigterm_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            return real_popen(
+                [dl.sys.executable, "-c", f"import os, signal, time; os.kill({os.getpid()}, signal.SIGTERM); time.sleep(10)"],
+                *a, **kw,
+            )
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", sigterm_cp_popen)
+    assert dl.run(ns(worktree="pkt-reflink-sigterm", task="t4")) == dl.EXIT_INFRA
+    assert dl.signal.getsignal(dl.signal.SIGTERM) == prev_sigterm
+    assert not (dl.worktrees_root() / "pkt-reflink-sigterm").exists()
+
+    # 5) Загрязнение дерева после reflink при пустом worktree_setup_cmd -> откат слота, EXIT_INFRA (2)
+    def dirty_cp_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:3] == ["cp", "-a", "--reflink=always"]:
+            dst_p = Path(cmd[4])
+            dst_p.mkdir(parents=True, exist_ok=True)
+            (dst_p.parent / "untracked-by-reflink.txt").write_text("dirty\n")
+            return real_popen([dl.sys.executable, "-c", "pass"], *a, **kw)
+        return real_popen(cmd, *a, **kw)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", dirty_cp_popen)
+    assert dl.run(ns(worktree="pkt-reflink-dirty", task="t5")) == dl.EXIT_INFRA
+    assert "untracked-by-reflink.txt" in capsys.readouterr().err
+    assert not (dl.worktrees_root() / "pkt-reflink-dirty").exists()
+
+
+def test_init_autodetects_cargo_reflink_on_btrfs_without_creating_home_dirs(dl, repo, tmp_path, monkeypatch):
+    # CONFIG_TEMPLATE сохраняет {check_line} единственным плейсхолдером
+    rendered = dl.CONFIG_TEMPLATE.format(check_line='check_cmd = "cargo test"')
+    assert "# worktree_reflink_dirs = []" in rendered
+
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+    home_root = tmp_path.parent / f"{tmp_path.name}-home-root"
+    home_root.mkdir(exist_ok=True)
+    fake_home = home_root / "uncreated-home" / "nested" / "state"
+    monkeypatch.setenv("LLM_LOOP_HOME", str(fake_home))
+
+    real_run = dl.subprocess.run
+
+    def cp_ok_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:2] == ["cp", "--reflink=always"]:
+            return types.SimpleNamespace(returncode=0)
+        return real_run(cmd, *a, **kw)
+
+    def cp_fail_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd[:2] == ["cp", "--reflink=always"]:
+            return types.SimpleNamespace(returncode=1)
+        return real_run(cmd, *a, **kw)
+
+    # 1) Multi-subvolume Btrfs: разные st_dev, но /proc/self/mountinfo подтверждает общий btrfs-раздел; $HOME не создаётся
+    real_stat = dl.os.stat
+    repo_res = repo.resolve()
+    home_root_res = home_root.resolve()
+
+    def multi_subvol_stat(path, *a, **kw):
+        st = real_stat(path, *a, **kw)
+        try:
+            p = Path(path).resolve()
+        except OSError:
+            return st
+        if p == repo_res:
+            vals = list(st)
+            vals[2] = 101
+            return os.stat_result(vals)
+        if p == home_root_res:
+            vals = list(st)
+            vals[2] = 202
+            return os.stat_result(vals)
+        return st
+
+    mountinfo_btrfs = (
+        f"10 1 0:101 /@work {repo_res} rw - btrfs /dev/sda5 rw,subvol=/@work\n"
+        f"11 1 0:202 /@home {home_root_res} rw - btrfs /dev/sda5 rw,subvol=/@home\n"
+    )
+    monkeypatch.setattr(dl.os, "stat", multi_subvol_stat)
+    monkeypatch.setattr(dl, "_read_mountinfo", lambda: mountinfo_btrfs)
+    monkeypatch.setattr(dl.subprocess, "run", cp_ok_run)
+
+    assert dl.init(types.SimpleNamespace(check_cmd=None)) == 0
+    assert not (home_root / "uncreated-home").exists()
+    text = (repo / ".llm-loop.toml").read_text()
+    assert 'worktree_reflink_dirs = ["target"]' in text
+    assert dl.load_config()["worktree_reflink_dirs"] == ["target"]
+
+    # 2) Разные тома -> без автоактивации
+    (repo / ".llm-loop.toml").unlink()
+    mountinfo_diff = (
+        f"10 1 8:1 / {repo_res} rw - btrfs /dev/sda1 rw\n"
+        f"11 1 8:2 / {home_root_res} rw - btrfs /dev/sdb1 rw\n"
+    )
+    monkeypatch.setattr(dl, "_read_mountinfo", lambda: mountinfo_diff)
+    assert dl.init(types.SimpleNamespace(check_cmd=None)) == 0
+    assert not (home_root / "uncreated-home").exists()
+    assert "# worktree_reflink_dirs = []" in (repo / ".llm-loop.toml").read_text()
+
+    # 3) Один том, но cp --reflink=always возвращает ошибку (не-CoW ФС) -> без автоактивации
+    (repo / ".llm-loop.toml").unlink()
+    monkeypatch.setattr(dl.os, "stat", real_stat)
+    monkeypatch.setattr(dl.subprocess, "run", cp_fail_run)
+    assert dl.init(types.SimpleNamespace(check_cmd=None)) == 0
+    assert "# worktree_reflink_dirs = []" in (repo / ".llm-loop.toml").read_text()
+
+
+def test_cow_reflink_tip_in_config_and_run_worktree(dl, repo, tmp_path, monkeypatch, capsys):
+    (repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+    (repo / ".gitignore").write_text(GITIGNORE + "target/\n")
+    sh(repo, "git", "add", "Cargo.toml", ".gitignore")
+    sh(repo, "git", "commit", "-qm", "add cargo")
+    (repo / "target").mkdir()
+    monkeypatch.setattr(dl, "WORKTREE_REFLINK_DIRS", [])
+
+    repo_res = repo.resolve()
+    state_anc = dl._nearest_existing_ancestor(dl.state_home()).resolve()
+    mountinfo_btrfs = (
+        f"10 1 0:101 /@work {repo_res} rw - btrfs /dev/sda5 rw\n"
+        f"11 1 0:202 /@home {state_anc} rw - btrfs /dev/sda5 rw\n"
+    )
+    mountinfo_ext4 = (
+        f"10 1 8:1 / {repo_res} rw - ext4 /dev/sda1 rw\n"
+        f"11 1 8:1 / {state_anc} rw - ext4 /dev/sda1 rw\n"
+    )
+
+    # config на CoW -> подсказка в stderr
+    monkeypatch.setattr(dl, "_read_mountinfo", lambda: mountinfo_btrfs)
+    assert dl.config_cmd(types.SimpleNamespace(as_json=False)) == 0
+    out_btrfs = capsys.readouterr()
+    assert 'worktree_reflink_dirs = ["target"]' in out_btrfs.err
+
+    # config --json на CoW -> без подсказки
+    assert dl.config_cmd(types.SimpleNamespace(as_json=True)) == 0
+    out_json = capsys.readouterr()
+    assert out_json.err == ""
+    assert "worktree_reflink_dirs" in json.loads(out_json.out)
+
+    # config на ext4 -> без подсказки
+    monkeypatch.setattr(dl, "_read_mountinfo", lambda: mountinfo_ext4)
+    assert dl.config_cmd(types.SimpleNamespace(as_json=False)) == 0
+    assert capsys.readouterr().err == ""
+
+    # run --worktree: на CoW печатает подсказку в stderr, на не-CoW не печатает
+    stub(dl, monkeypatch, lambda tag: (dl.ROOT / "a.txt").write_text("ok\n"), lambda tag: APPROVE)
+    monkeypatch.setattr(dl, "_supports_cow_reflink", lambda src, dst: True)
+    assert dl.run(ns(worktree="pkt-tip-cow", task="t1")) == dl.EXIT_PASS
+    assert 'worktree_reflink_dirs = ["target"]' in capsys.readouterr().err
+
+    monkeypatch.setattr(dl, "_supports_cow_reflink", lambda src, dst: False)
+    assert dl.run(ns(worktree="pkt-tip-nocow", task="t2")) == dl.EXIT_PASS
+    assert 'worktree_reflink_dirs = ["target"]' not in capsys.readouterr().err
+

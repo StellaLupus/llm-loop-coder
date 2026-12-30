@@ -134,6 +134,8 @@ DEFAULTS = {
     "serialize_checks": True,
     # Команда инициализации окружения нового управляемого worktree (выполняется в <wt> при создании слота).
     "worktree_setup_cmd": "",
+    # Игнорируемые каталоги сборки для CoW reflink-клонирования в новый управляемый worktree (cp -a --reflink=always).
+    "worktree_reflink_dirs": [],
     # llm-loop epic: порог автосжатия контекста сессии оркестратора (CLAUDE_CODE_AUTO_COMPACT_WINDOW, 100k–1M;
     # пусто — не задавать) и её модель (пусто — модель claude по умолчанию).
     "epic_compact_window": "300k",
@@ -1907,7 +1909,7 @@ def _refresh_mcp_profiles(discover_mcp):
 def apply_config(cfg, discover_mcp=True):
     """Раскладывает настройки по глобальным переменным (их же подменяют тесты). discover_mcp — читать ли
     opencode.json: нужно только запуску, а битый конфиг не должен ломать init/commit/spent."""
-    global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, WORKTREE_SETUP_CMD, REVIEW_BUDGET_USD, REVIEW_SKILL
+    global IMPL_MODEL, ESCALATE_MODEL, REVIEW_MODEL, CHECK_CMD, WORKTREE_SETUP_CMD, WORKTREE_REFLINK_DIRS, REVIEW_BUDGET_USD, REVIEW_SKILL
     global RESPOND_SKILL, TURN_TIMEOUT, CLAUDE_TIMEOUT, CHECK_TIMEOUT, CHECK_FIX_TURNS, SHARED_SERVICE, IMPL_RULES
     global REUSE_GREEN_CHECKS, SERIALIZE_CHECKS, EPIC_COMPACT_WINDOW, EPIC_MODEL, CHECK_TIMEOUT_RETRIES, EPIC_ENDPOINT
     global FORBIDDEN, FORBIDDEN_IGNORE, PROTECTED, EXTRA_READ_PATHS, EXECUTOR_CONFIG, EXECUTOR_MCP, EXECUTOR_DENY, REVIEW_TRANSPORT, REVIEWER_CONFIG
@@ -1916,6 +1918,7 @@ def apply_config(cfg, discover_mcp=True):
     global DIFF_COLLAPSE, DIFF_COLLAPSE_MIN_BYTES
     IMPL_MODEL, REVIEW_MODEL, CHECK_CMD = cfg["impl_model"], cfg["review_model"], cfg["check_cmd"]
     WORKTREE_SETUP_CMD = cfg["worktree_setup_cmd"]
+    WORKTREE_REFLINK_DIRS = list(cfg["worktree_reflink_dirs"])
     ESCALATE_MODEL = cfg["escalate_model"].strip() or IMPL_MODEL
     REVIEW_BUDGET_USD = str(cfg["review_budget_usd"])
     IMPL_BUDGET_USD = float(cfg["impl_budget_usd"])
@@ -2032,7 +2035,7 @@ def load_config():
             cfg[key] = (env == "1") if isinstance(default, bool) else type(default)(env)
         except ValueError:
             usage(f"LLM_LOOP_{key.upper()}={env!r}: ожидается {type(default).__name__}")
-    for list_key in ("review_models", "gate_review_models", "extra_read_paths"):
+    for list_key in ("review_models", "gate_review_models", "extra_read_paths", "worktree_reflink_dirs"):
         env_name = "LLM_LOOP_" + list_key.upper()
         if env_name not in os.environ:
             continue
@@ -2090,13 +2093,26 @@ def load_config():
         if len(gspecs) not in (1, 2) or (len(gspecs) == 2 and gspecs[0] == gspecs[1]):
             usage("gate_review_models: 1 спецификация или ровно две различные спецификации транспорта "
                   "(claude[:модель], agy[:модель], opencode:провайдер/модель или провайдер/модель)")
+    reflink_norm = []
+    for raw in cfg["worktree_reflink_dirs"]:
+        if "\x00" in raw or "\\" in raw or raw.startswith("/"):
+            usage(f"worktree_reflink_dirs: некорректный путь {raw!r} "
+                  "(допустим только относительный путь без ведущего '/', '\\\\' и NUL)")
+        rel = raw.rstrip("/")
+        if not rel or not rel.strip() or rel == ".":
+            usage(f"worktree_reflink_dirs: некорректный путь {raw!r}")
+        parts = Path(rel).parts
+        if not parts or ".." in parts or parts[0] == ".git":
+            usage(f"worktree_reflink_dirs: путь {raw!r} запрещён (нельзя '.', '..' и '.git')")
+        reflink_norm.append(rel)
+    cfg["worktree_reflink_dirs"] = reflink_norm
     return cfg
 
 
 apply_config(DEFAULTS, discover_mcp=False)
 
 _CONFIG_GLOBALS = (
-    "IMPL_MODEL", "ESCALATE_MODEL", "REVIEW_MODEL", "CHECK_CMD", "WORKTREE_SETUP_CMD",
+    "IMPL_MODEL", "ESCALATE_MODEL", "REVIEW_MODEL", "CHECK_CMD", "WORKTREE_SETUP_CMD", "WORKTREE_REFLINK_DIRS",
     "REVIEW_BUDGET_USD", "IMPL_BUDGET_USD", "AGY_SANDBOX", "CLAUDE_SANDBOX",
     "REVIEW_SKILL", "RESPOND_SKILL", "TURN_TIMEOUT", "REVIEW_TIMEOUT", "CLAUDE_TIMEOUT",
     "CHECK_TIMEOUT", "CHECK_FIX_TURNS", "REUSE_GREEN_CHECKS", "SERIALIZE_CHECKS",
@@ -6189,6 +6205,42 @@ def _slot_next_cmd(name, status=None, *, review_only=False, committed=False, fro
     return f"llm-loop worktree rm {name}"
 
 
+def _rmtree_writable(path):
+    """Удаляет дерево, включая read-only файлы/каталоги; chmod выполняется только для не-симлинков."""
+    p = Path(path)
+    if not p.exists() and not p.is_symlink():
+        return
+    if p.is_symlink() or not p.is_dir():
+        if not p.is_symlink():
+            try:
+                os.chmod(p, os.lstat(p).st_mode | 0o200)
+            except OSError:
+                pass
+        p.unlink()
+        return
+    try:
+        os.chmod(p, os.lstat(p).st_mode | 0o700)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(p, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        for dname in dirnames:
+            sub = dp / dname
+            if not os.path.islink(sub):
+                try:
+                    os.chmod(sub, os.lstat(sub).st_mode | 0o700)
+                except OSError:
+                    pass
+        for fname in filenames:
+            fp = dp / fname
+            if not os.path.islink(fp):
+                try:
+                    os.chmod(fp, os.lstat(fp).st_mode | 0o200)
+                except OSError:
+                    pass
+    shutil.rmtree(p)
+
+
 def _remove_managed_worktree(slot_dir, wt, wt_meta_locked=False):
     """Безопасно удаляет управляемый слот под блокирующим LOCK_EX на <git-common-dir>/llm-loop-wt.lock."""
     slot_dir = Path(slot_dir)
@@ -6216,7 +6268,7 @@ def _remove_managed_worktree(slot_dir, wt, wt_meta_locked=False):
             raise Stop(EXIT_SAFETY, f"SAFETY: путь {wt} является симлинком")
         if wt.exists():
             try:
-                shutil.rmtree(wt)
+                _rmtree_writable(wt)
             except OSError as e:
                 raise Stop(EXIT_SAFETY, f"SAFETY: не удалось удалить worktree {wt} ({e.strerror or e})")
         if slot_dir.is_symlink():
@@ -6302,50 +6354,241 @@ def _read_tail_lines(fp, max_lines=40):
     return "\n".join(lines[-max_lines:])
 
 
-def _run_worktree_setup(wt, wt_name):
-    """Выполняет worktree_setup_cmd в новом управляемом worktree и проверяет чистоту дерева."""
-    if not WORKTREE_SETUP_CMD.strip():
-        return
-    log(f"worktree_setup_cmd: {WORKTREE_SETUP_CMD}")
-    t0 = time.monotonic()
-    setup_env = child_env(LLM_LOOP_MAIN_ROOT=str(MAIN_ROOT), LLM_LOOP_WORKTREE=wt_name)
-    with tempfile.TemporaryFile(mode="w+b") as tmp_f:
-        proc = subprocess.Popen(
-            WORKTREE_SETUP_CMD, shell=True, cwd=wt, env=setup_env,
-            stdin=subprocess.DEVNULL, stdout=tmp_f, stderr=subprocess.STDOUT,
-            start_new_session=True,
+_COW_REFLINK_TIP = (
+    'tip: для ускорения Rust worktree добавьте worktree_reflink_dirs = ["target"] '
+    'в .llm-loop.toml или ~/.config/llm-loop.toml'
+)
+
+
+def _nearest_existing_ancestor(path):
+    """Возвращает ближайшего существующего предка path (или сам path), не создавая каталогов."""
+    p = Path(path)
+    while not p.exists():
+        parent = p.parent
+        if parent == p:
+            return None
+        p = parent
+    return p
+
+
+def _read_mountinfo():
+    try:
+        return Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _mountinfo_for_path(path):
+    """Возвращает (fstype, mount_source) для path по /proc/self/mountinfo, либо None."""
+    text = _read_mountinfo()
+    if not text:
+        return None
+    try:
+        target = str(Path(path).resolve())
+    except (OSError, RuntimeError):
+        return None
+    best = None
+    for idx, line in enumerate(text.splitlines()):
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        lfields = left.split(" ")
+        rfields = right.split(" ")
+        if len(lfields) < 5 or len(rfields) < 2:
+            continue
+        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), lfields[4])
+        if mp == "/" or target == mp or target.startswith(mp.rstrip("/") + "/"):
+            cand = (len(mp), idx, rfields[0], rfields[1])
+            if best is None or (cand[0], cand[1]) > (best[0], best[1]):
+                best = cand
+    if best is None:
+        return None
+    return best[2], best[3]
+
+
+def _same_cow_mount_readonly(src_dir, target_dir, *, fstypes=("btrfs", "xfs")):
+    """Read-only проверка по /proc/self/mountinfo: оба пути лежат на одном CoW-устройстве."""
+    ancestor = _nearest_existing_ancestor(target_dir)
+    if ancestor is None:
+        return False
+    m_src = _mountinfo_for_path(src_dir)
+    m_dst = _mountinfo_for_path(ancestor)
+    if not m_src or not m_dst:
+        return False
+    fs_src, dev_src = m_src
+    fs_dst, dev_dst = m_dst
+    return bool(dev_src) and fs_src in fstypes and fs_src == fs_dst and dev_src == dev_dst
+
+
+def _supports_cow_reflink(src_dir, target_dir):
+    """Проверяет поддержку CoW reflink между src_dir и ближайшим существующим предком target_dir
+    без создания каталогов в $HOME (проба cp --reflink=always внутри git_common_dir())."""
+    src_dir = Path(src_dir)
+    cargo = src_dir / "Cargo.toml"
+    if cargo.is_symlink() or not cargo.is_file():
+        return False
+    ancestor = _nearest_existing_ancestor(target_dir)
+    if ancestor is None:
+        return False
+    try:
+        same_dev = os.stat(src_dir).st_dev == os.stat(ancestor).st_dev
+    except OSError:
+        return False
+    if not same_dev:
+        if not _same_cow_mount_readonly(src_dir, ancestor, fstypes=("btrfs",)):
+            return False
+    probe_dir = git_common_dir(src_dir)
+    if not probe_dir.is_dir():
+        return False
+    tmp_path = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".llm-loop-reflink-probe-", dir=str(probe_dir))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        res = subprocess.run(
+            ["cp", "--reflink=always", str(cargo), str(tmp_path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        return res.returncode == 0
+    except (OSError, FileNotFoundError):
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _maybe_print_cow_reflink_tip(*, probe):
+    """Печатает 1-строчную подсказку в stderr для Rust-репо с target/ на CoW ФС при пустом worktree_reflink_dirs."""
+    if WORKTREE_REFLINK_DIRS:
+        return
+    cargo = MAIN_ROOT / "Cargo.toml"
+    if cargo.is_symlink() or not cargo.is_file():
+        return
+    if not (MAIN_ROOT / "target").is_dir():
+        return
+    is_cow = (_supports_cow_reflink(MAIN_ROOT, state_home())
+              if probe else _same_cow_mount_readonly(MAIN_ROOT, state_home(), fstypes=("btrfs", "xfs")))
+    if is_cow:
+        print(_COW_REFLINK_TIP, file=sys.stderr, flush=True)
+
+
+def _run_worktree_reflink_dirs(wt):
+    """Клонирует игнорируемые каталоги из WORKTREE_REFLINK_DIRS через cp -a --reflink=always.
+    Возвращает True, если хотя бы один каталог был склонирован."""
+    did_reflink = False
+    for rel in WORKTREE_REFLINK_DIRS:
+        src = MAIN_ROOT / rel
+        dst = wt / rel
+        if _check_no_symlink_components(src, stop_at=MAIN_ROOT) is not None:
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — симлинк в пути источника",
+                  file=sys.stderr, flush=True)
+            continue
+        if not src.is_dir():
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — каталог не существует",
+                  file=sys.stderr, flush=True)
+            continue
+        ign = subprocess.run(
+            ["git", "-C", str(MAIN_ROOT), "check-ignore", "-q", "--", rel],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if ign.returncode != 0:
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — путь не в .gitignore",
+                  file=sys.stderr, flush=True)
+            continue
+        if _check_no_symlink_components(dst, stop_at=wt) is not None:
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — симлинк в пути назначения",
+                  file=sys.stderr, flush=True)
+            continue
+        if dst.exists() or dst.is_symlink():
+            print(f"llm-loop: worktree_reflink_dirs: пропуск {rel!r} — путь назначения уже существует",
+                  file=sys.stderr, flush=True)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
         try:
-            proc.wait(timeout=CHECK_TIMEOUT)
+            proc = subprocess.Popen(
+                ["cp", "-a", "--reflink=always", str(src), str(dst)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except FileNotFoundError:
+            _rmtree_writable(dst)
+            print(f"worktree_reflink_dirs: CoW reflink недоступен для {rel}, пропущено",
+                  file=sys.stderr, flush=True)
+            continue
+        try:
+            rc = proc.wait(timeout=CHECK_TIMEOUT)
         except subprocess.TimeoutExpired:
             kill_group(proc)
             proc.wait()
             _wait_pgid_stopped(proc.pid)
             raise _WorktreeSetupError(
-                f"worktree_setup_cmd не уложился в {CHECK_TIMEOUT} с (check_timeout)",
-                _read_tail_lines(tmp_f),
+                f"worktree_reflink_dirs ({rel}) не уложился в {CHECK_TIMEOUT} с (check_timeout)"
             )
         except BaseException as exc:
             kill_group(proc)
             proc.wait()
             _wait_pgid_stopped(proc.pid)
             raise _WorktreeSetupError(
-                f"worktree_setup_cmd прерван ({type(exc).__name__}: {exc})",
-                _read_tail_lines(tmp_f),
+                f"worktree_reflink_dirs ({rel}) прерван ({type(exc).__name__}: {exc})"
             ) from exc
-        elapsed = round(time.monotonic() - t0, 1)
-        log(f"worktree_setup_cmd завершён за {elapsed} с (код {proc.returncode})")
-        if proc.returncode != 0:
-            raise _WorktreeSetupError(
-                f"worktree_setup_cmd завершился с кодом {proc.returncode}",
-                _read_tail_lines(tmp_f),
+        if rc != 0:
+            _rmtree_writable(dst)
+            print(f"worktree_reflink_dirs: CoW reflink недоступен для {rel}, пропущено",
+                  file=sys.stderr, flush=True)
+            continue
+        did_reflink = True
+    return did_reflink
+
+
+def _run_worktree_setup(wt, wt_name, *, check_dirty=False):
+    """Выполняет worktree_setup_cmd в новом управляемом worktree и проверяет чистоту дерева."""
+    has_cmd = bool(WORKTREE_SETUP_CMD.strip())
+    if has_cmd:
+        log(f"worktree_setup_cmd: {WORKTREE_SETUP_CMD}")
+        t0 = time.monotonic()
+        setup_env = child_env(LLM_LOOP_MAIN_ROOT=str(MAIN_ROOT), LLM_LOOP_WORKTREE=wt_name)
+        with tempfile.TemporaryFile(mode="w+b") as tmp_f:
+            proc = subprocess.Popen(
+                WORKTREE_SETUP_CMD, shell=True, cwd=wt, env=setup_env,
+                stdin=subprocess.DEVNULL, stdout=tmp_f, stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
-    dirty_wt = git("status", "--porcelain").strip()
-    if dirty_wt:
-        raise _WorktreeSetupError(
-            "worktree_setup_cmd оставил незакоммиченные или неигнорируемые файлы в новом worktree",
-            dirty_wt,
-        )
+            try:
+                proc.wait(timeout=CHECK_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                kill_group(proc)
+                proc.wait()
+                _wait_pgid_stopped(proc.pid)
+                raise _WorktreeSetupError(
+                    f"worktree_setup_cmd не уложился в {CHECK_TIMEOUT} с (check_timeout)",
+                    _read_tail_lines(tmp_f),
+                )
+            except BaseException as exc:
+                kill_group(proc)
+                proc.wait()
+                _wait_pgid_stopped(proc.pid)
+                raise _WorktreeSetupError(
+                    f"worktree_setup_cmd прерван ({type(exc).__name__}: {exc})",
+                    _read_tail_lines(tmp_f),
+                ) from exc
+            elapsed = round(time.monotonic() - t0, 1)
+            log(f"worktree_setup_cmd завершён за {elapsed} с (код {proc.returncode})")
+            if proc.returncode != 0:
+                raise _WorktreeSetupError(
+                    f"worktree_setup_cmd завершился с кодом {proc.returncode}",
+                    _read_tail_lines(tmp_f),
+                )
+    if has_cmd or check_dirty:
+        dirty_wt = git("status", "--porcelain").strip()
+        if dirty_wt:
+            src_label = "worktree_setup_cmd" if has_cmd else "worktree_reflink_dirs"
+            raise _WorktreeSetupError(
+                f"{src_label} оставил незакоммиченные или неигнорируемые файлы в новом worktree",
+                dirty_wt,
+            )
 
 
 @contextlib.contextmanager
@@ -6566,7 +6809,9 @@ def _enter_run_worktree(args, *, continue_ctx=None):
                 stack.enter_context(in_worktree(wt, discover_mcp=True))
                 if not CHECK_CMD:
                     usage("не задана команда проверок: check_cmd в .llm-loop.toml (llm-loop init) или LLM_LOOP_CHECK_CMD")
-                _run_worktree_setup(wt, wt_name)
+                _maybe_print_cow_reflink_tip(probe=True)
+                did_reflink = _run_worktree_reflink_dirs(wt)
+                _run_worktree_setup(wt, wt_name, check_dirty=did_reflink)
             except BaseException as exc:
                 for s in (signal.SIGTERM, signal.SIGHUP):
                     signal.signal(s, signal.SIG_IGN)
@@ -8865,6 +9110,7 @@ def config_cmd(args):
         "gate_review_models": list(GATE_REVIEW_MODELS),
         "serialize_checks": SERIALIZE_CHECKS,
         "worktree_setup_cmd": WORKTREE_SETUP_CMD,
+        "worktree_reflink_dirs": list(WORKTREE_REFLINK_DIRS),
         "executor_mcp_allow": sorted(EXECUTOR_MCP_ALLOW),
         "agy_sandbox": AGY_SANDBOX,
         "claude_sandbox": CLAUDE_SANDBOX,
@@ -8886,6 +9132,7 @@ def config_cmd(args):
         else:
             val_s = str(v)
         print(f"{k}: {val_s}")
+    _maybe_print_cow_reflink_tip(probe=False)
     return 0
 
 
@@ -8951,6 +9198,8 @@ CONFIG_TEMPLATE = """# Настройки llm-loop для этого проек�
                                                    #   "cp \"$LLM_LOOP_MAIN_ROOT/.env.test\" .env.test" (если в .gitignore)
                                                    # Не делайте симлинки на editable .venv или node_modules из MAIN_ROOT —
                                                    # это ломает .pth/workspace-резолвинг и песочницы.
+# worktree_reflink_dirs = []                       # игнорируемые каталоги сборки для CoW-клонирования в новый --worktree
+                                                   # (cp -a --reflink=always; например ["target"] на Btrfs/XFS)
 # epic_transport = "claude"                        # клиент оркестратора: claude | opencode | agy
 # epic_compact_window = "300k"                     # порог автосжатия сессии llm-loop epic ("" — не задавать)
 # epic_model = ""                                  # модель сессии llm-loop epic (пусто — модель клиента по умолчанию)
@@ -8977,7 +9226,11 @@ def init(args):
     cmd = args.check_cmd or detect_check_cmd()
     check_line = f"check_cmd = {json.dumps(cmd)}" if cmd else \
         '# check_cmd = "..."   # не удалось угадать: укажите команду проверок'
-    CONFIG_FILE.write_text(CONFIG_TEMPLATE.format(check_line=check_line))
+    content = CONFIG_TEMPLATE.format(check_line=check_line)
+    cargo_toml = MAIN_ROOT / "Cargo.toml"
+    if cargo_toml.is_file() and not cargo_toml.is_symlink() and _supports_cow_reflink(MAIN_ROOT, state_home()):
+        content = content.replace("# worktree_reflink_dirs = []", 'worktree_reflink_dirs = ["target"]', 1)
+    CONFIG_FILE.write_text(content)
     ignored = subprocess.run(["git", "check-ignore", "-q", ".llm-loop/x"], cwd=ROOT).returncode == 0
     if not ignored:
         gi = ROOT / ".gitignore"
