@@ -123,7 +123,7 @@ fail-closed изоляция `executor_mcp_allow` (неразрешённые MC
   `git --version` >= `2.40` и `llm-loop -C <repo> worktree list` без зависших конфликтующих слотов.
 - Проверь активный конфиг проекта командой `llm-loop -C <repo> config` (в Antigravity — с `BypassSandbox: true`
   с самого первого вызова `llm-loop`!): убедись, что есть `.llm-loop.toml` с `check_cmd` (иначе `llm-loop -C <repo> init`),
-  сверь списки `forbidden` / `extra_read_paths` и обрати внимание на CoW-подсказку `worktree_reflink_dirs` в `stderr`
+  сверь списки `forbidden` / `extra_read_paths` (если в репозитории есть `.quality-gate.json`, сверь также его `protect.extra_globs` при планировании `--unlock`) и обрати внимание на CoW-подсказку `worktree_reflink_dirs` в `stderr`
   (для Rust-репозиториев на Btrfs/XFS ключ `worktree_reflink_dirs = ["target"]` кратно ускоряет worktree-волны).
   Также проверь, что `.llm-loop/` есть в `.gitignore` (записки `epic.md`, `pr.md`). Журнал запусков — вне проекта,
   его каталог печатает `llm-loop -C <repo> home` (`llm-loop epic` уже даёт сессии доступ к нему).

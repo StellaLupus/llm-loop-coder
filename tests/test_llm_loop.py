@@ -15850,4 +15850,247 @@ def test_open_flock_rejects_symlink_parent(dl, tmp_path):
     assert exc.value.code == dl.EXIT_SAFETY
 
 
+def test_reviewer_git_guard_allows_safe_c_and_readonly_plumbing_rejects_writes(dl, repo, tmp_path):
+    guard = dl.git_guard_dir()
+    assert guard is not None
+    git = guard / "git"
+    head_before = sh(repo, "git", "rev-parse", "HEAD").strip()
+    sym_before = sh(repo, "git", "symbolic-ref", "HEAD").strip()
+
+    allowed = [
+        ["-C", str(repo), "--no-pager",
+         "-c", "core.fsmonitor=false",
+         "-c", "core.quotePath=false",
+         "-c", "diff.relative=false",
+         "-c", "log.showSignature=false",
+         "rev-parse", "--show-toplevel"],
+        ["-c", "core.fsmonitor=false", "-c", "color.ui=never", "-c", "core.pager=cat", "status", "--short"],
+        ["-c", "CORE.QUOTEPATH=FALSE", "-c", "color.ui=FALSE", "status", "--short"],
+        ["ls-tree", "-z", "HEAD"],
+        ["merge-base", "HEAD", "HEAD"],
+        ["symbolic-ref", "--quiet", "HEAD"],
+        ["symbolic-ref", "-q", "--short", "HEAD"],
+        ["symbolic-ref", "--no-recurse", "HEAD"],
+        ["symbolic-ref", "--", "HEAD"],
+    ]
+    for args in allowed:
+        p = subprocess.run([str(git), *args], cwd=repo, capture_output=True, text=True)
+        assert p.returncode == 0, (args, p.stderr)
+
+    marker = tmp_path / "c-helper-ran"
+    helper = tmp_path / "evil.sh"
+    helper.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+    helper.chmod(0o755)
+    bad = [
+        ["-c", f"diff.external={helper}", "diff", "HEAD"],
+        [f"-cdiff.external={helper}", "diff", "HEAD"],
+        ["-c", f"core.pager={helper}", "log", "-1"],
+        ["-c", "core.pager=CAT", "log", "-1"],
+        ["-c", "core.fsmonitor=true", "status"],
+        ["-c", f"core.hooksPath={tmp_path}", "status"],
+        ["-c", "noequals", "status"],
+        ["-c"],
+        ["--config-env=core.pager=P", "status"],
+        ["symbolic-ref", "HEAD", "refs/heads/evil"],
+        ["symbolic-ref", "--", "HEAD", "refs/heads/evil"],
+        ["symbolic-ref", "-d", "HEAD"],
+        ["symbolic-ref", "--delete", "HEAD"],
+        ["symbolic-ref", "HEAD", "-d"],
+        ["symbolic-ref", "-m", "msg", "HEAD", "refs/heads/evil"],
+        ["symbolic-ref", "-qd", "HEAD"],
+        ["symbolic-ref"],
+        ["hash-object", "-w", "--stdin"],
+        ["hash-object", "-t", "tree", "--stdin"],
+    ]
+    for args in bad:
+        p = subprocess.run([str(git), *args], cwd=repo, input="", capture_output=True, text=True)
+        assert p.returncode == 2 and "git-ro:" in p.stderr, (args, p.returncode, p.stderr)
+    assert not marker.exists()
+    assert sh(repo, "git", "rev-parse", "HEAD").strip() == head_before
+    assert sh(repo, "git", "symbolic-ref", "HEAD").strip() == sym_before
+
+    # *hardening должен передаваться ПОСЛЕ *global_flags, чтобы всегда иметь наивысший приоритет в git.
+    src = git.read_text()
+    assert "[REAL, '--no-pager', *global_flags, *hardening, *exec_args]" in src
+
+
+def test_stateless_env_contract_for_child_epic_executor_and_reviewer(dl, monkeypatch):
+    for k, v in (
+        ("LLM_LOOP_RUN", "1"),
+        ("LLM_LOOP_ROLE", "stale"),
+        ("LLM_LOOP_UNLOCK", '["Makefile"]'),
+        ("LLM_LOOP_TURN", "stale-turn"),
+    ):
+        monkeypatch.setenv(k, v)
+
+    base = dl.child_env()
+    for k in ("LLM_LOOP_RUN", "LLM_LOOP_ROLE", "LLM_LOOP_UNLOCK", "LLM_LOOP_TURN"):
+        assert k not in base, k
+
+    epic_env = dl.epic_child_env()
+    assert epic_env["LLM_LOOP_ROLE"] == "epic"
+    for k in ("LLM_LOOP_RUN", "LLM_LOOP_UNLOCK", "LLM_LOOP_TURN"):
+        assert k not in epic_env, k
+
+    rev_env = dl.reviewer_child_env(LLM_LOOP_TURN="rev-mark")
+    assert rev_env["LLM_LOOP_RUN"] == "1"
+    assert rev_env["LLM_LOOP_ROLE"] == "reviewer"
+    assert rev_env["LLM_LOOP_TURN"] == "rev-mark"
+    assert "LLM_LOOP_UNLOCK" not in rev_env
+    assert rev_env["PATH"].split(os.pathsep)[0] == str(dl.git_guard_dir())
+
+    ex_plain = dl.executor_child_env("ex-mark")
+    assert ex_plain["LLM_LOOP_RUN"] == "1"
+    assert ex_plain["LLM_LOOP_ROLE"] == "executor"
+    assert ex_plain["LLM_LOOP_TURN"] == "ex-mark"
+    assert "LLM_LOOP_UNLOCK" not in ex_plain
+
+    ex_unlock = dl.executor_child_env("ex-mark-2", unlock=("Makefile", "plugins/quality-gate/run-hook.sh"))
+    assert ex_unlock["LLM_LOOP_RUN"] == "1"
+    assert ex_unlock["LLM_LOOP_ROLE"] == "executor"
+    assert ex_unlock["LLM_LOOP_TURN"] == "ex-mark-2"
+    assert json.loads(ex_unlock["LLM_LOOP_UNLOCK"]) == ["Makefile", "plugins/quality-gate/run-hook.sh"]
+
+
+def test_all_three_transports_propagate_role_and_unlock_env(dl, repo, tmp_path, monkeypatch):
+    run_dir = repo / ".llm-loop" / "env-contract"
+    run_dir.mkdir(parents=True)
+    dump = tmp_path / "dumped-env.json"
+
+    # Засоряем родительское окружение, чтобы проверить реальную очистку во всех транспортах и checks_once().
+    monkeypatch.setenv("LLM_LOOP_RUN", "0")
+    monkeypatch.setenv("LLM_LOOP_ROLE", "epic")
+    monkeypatch.setenv("LLM_LOOP_UNLOCK", '["stale.txt"]')
+    monkeypatch.setenv("LLM_LOOP_TURN", "stale-turn")
+
+    py_dump = (
+        f'python3 -c \'import json, os; '
+        f'open({json.dumps(str(dump))}, "w").write(json.dumps({{k: os.environ.get(k) for k in '
+        f'("LLM_LOOP_RUN", "LLM_LOOP_ROLE", "LLM_LOOP_UNLOCK", "LLM_LOOP_TURN")}}))\'\n'
+    )
+
+    def read_dump():
+        assert dump.is_file()
+        return json.loads(dump.read_text())
+
+    # 1) opencode executor через реальный turn() (путь EXECUTOR_UNLOCK + RUN["args"]["unlock"]) + reviewer
+    fake_opencode_bin(
+        tmp_path, monkeypatch,
+        py_dump + 'printf \'%s\\n\' \'{"sessionID":"s1","part":{"type":"text","messageID":"m1","text":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}\'\n',
+    )
+    dl.RUN["args"] = {"unlock": ["scripts/check.sh"]}
+    dump.unlink(missing_ok=True)
+    dl.turn("задача", run_dir, "impl-oc-turn", "p/m")
+    got = read_dump()
+    assert got["LLM_LOOP_RUN"] == "1" and got["LLM_LOOP_ROLE"] == "executor"
+    assert got["LLM_LOOP_TURN"] and got["LLM_LOOP_TURN"] != "stale-turn"
+    assert json.loads(got["LLM_LOOP_UNLOCK"]) == ["scripts/check.sh"]
+    assert dl.EXECUTOR_UNLOCK == ()
+
+    dump.unlink(missing_ok=True)
+    dl.turn("задача", run_dir, "impl-oc-explicit", "p/m", unlock=("Makefile",))
+    got = read_dump()
+    assert json.loads(got["LLM_LOOP_UNLOCK"]) == ["Makefile"]
+    assert dl.EXECUTOR_UNLOCK == ()
+
+    # Восстановление EXECUTOR_UNLOCK в finally при ошибке внутри opencode()
+    def boom(*_a, **_kw):
+        assert dl.EXECUTOR_UNLOCK == ("Makefile",)
+        raise dl.Stop(dl.EXIT_INFRA, "boom")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dl, "opencode", boom)
+        with pytest.raises(dl.Stop):
+            dl.turn("задача", run_dir, "impl-oc-err", "p/m", unlock=("Makefile",))
+    assert dl.EXECUTOR_UNLOCK == ()
+
+    dump.unlink(missing_ok=True)
+    dl.opencode("ревью", run_dir, "rev-oc", "p/m", executor=False)
+    got = read_dump()
+    assert got["LLM_LOOP_RUN"] == "1" and got["LLM_LOOP_ROLE"] == "reviewer"
+    assert got["LLM_LOOP_TURN"] and got["LLM_LOOP_TURN"] != "stale-turn"
+    assert got["LLM_LOOP_UNLOCK"] is None
+
+    # 2) agy executor через turn() + reviewer
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        "#!/bin/sh\n"
+        + py_dump
+        + 'printf \'%s\\n\' \'{"event":"result","result":{"status":"SUCCESS","conversation_id":"c1","response":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}\'\n'
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    dump.unlink(missing_ok=True)
+    dl.turn("задача", run_dir, "impl-agy", "agy", unlock=("plugins/quality-gate/run-hook.sh",))
+    got = read_dump()
+    assert got["LLM_LOOP_RUN"] == "1" and got["LLM_LOOP_ROLE"] == "executor"
+    assert got["LLM_LOOP_TURN"] and got["LLM_LOOP_TURN"] != "stale-turn"
+    assert json.loads(got["LLM_LOOP_UNLOCK"]) == ["plugins/quality-gate/run-hook.sh"]
+
+    dump.unlink(missing_ok=True)
+    dl.review_agy("ревью", run_dir, "review-agy", guards=False)
+    got = read_dump()
+    assert got["LLM_LOOP_RUN"] == "1" and got["LLM_LOOP_ROLE"] == "reviewer"
+    assert got["LLM_LOOP_TURN"] and got["LLM_LOOP_TURN"] != "stale-turn"
+    assert got["LLM_LOOP_UNLOCK"] is None
+
+    # 3) claude executor через turn() + reviewer
+    fake_claude = tmp_path / "claude"
+    fake_claude.write_text(
+        "#!/bin/sh\n"
+        + py_dump
+        + 'printf \'%s\\n\' \'{"type":"result","subtype":"success","session_id":"cs1","result":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}\'\n'
+    )
+    fake_claude.chmod(0o755)
+    dump.unlink(missing_ok=True)
+    dl.turn("задача", run_dir, "impl-cl", "claude", unlock=("Cargo.toml",))
+    got = read_dump()
+    assert got["LLM_LOOP_RUN"] == "1" and got["LLM_LOOP_ROLE"] == "executor"
+    assert got["LLM_LOOP_TURN"] and got["LLM_LOOP_TURN"] != "stale-turn"
+    assert json.loads(got["LLM_LOOP_UNLOCK"]) == ["Cargo.toml"]
+
+    dump.unlink(missing_ok=True)
+    dl.review_claude("ревью", run_dir, "review-cl", guards=False)
+    got = read_dump()
+    assert got["LLM_LOOP_RUN"] == "1" and got["LLM_LOOP_ROLE"] == "reviewer"
+    assert got["LLM_LOOP_TURN"] and got["LLM_LOOP_TURN"] != "stale-turn"
+    assert got["LLM_LOOP_UNLOCK"] is None
+
+    # 4) checks_once() получает чистое окружение без LLM_LOOP_RUN/ROLE/UNLOCK/TURN
+    dump.unlink(missing_ok=True)
+    monkeypatch.setattr(dl, "CHECK_CMD", py_dump.strip())
+    rc, _ = dl.checks_once(run_dir, "checks-env")
+    assert rc == 0
+    got = read_dump()
+    assert got == {"LLM_LOOP_RUN": None, "LLM_LOOP_ROLE": None, "LLM_LOOP_UNLOCK": None, "LLM_LOOP_TURN": None}
+
+
+def test_mutating_subcommands_blocked_inside_active_turn(dl, monkeypatch, capsys):
+    monkeypatch.setenv(dl.TURN_MARK, "active-turn-123")
+    cases = [
+        ("run", dl.run, types.SimpleNamespace(
+            worktree=None, cont=None, review_only=False, skip_impl=False, rounds=1,
+            base=None, after=None, file=None, task="noop", note=None, scope=[], unlock=[],
+            read_path=[], allow_dirty=False,
+        )),
+        ("epic", dl.epic, types.SimpleNamespace(
+            transport="agy", model=None, compact_window=None, task=[], claude_args=[],
+        )),
+        ("commit", dl.commit, types.SimpleNamespace(
+            run=None, message=None, accept_open=False, reason=None,
+        )),
+        ("worktree rm", dl.worktree_rm, types.SimpleNamespace(target="pkt-1", force=False)),
+        ("init", dl.init, types.SimpleNamespace(check_cmd="true")),
+        ("migrate", dl.migrate, types.SimpleNamespace()),
+        ("update", dl.update, types.SimpleNamespace(check=True, target_version=None)),
+    ]
+    for label, fn, args in cases:
+        with pytest.raises(SystemExit) as exc:
+            fn(args)
+        assert exc.value.code == dl.EXIT_SAFETY, label
+        err = capsys.readouterr().err
+        assert dl.TURN_MARK in err and label in err, (label, err)
+
+
+
 
