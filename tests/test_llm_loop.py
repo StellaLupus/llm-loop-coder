@@ -15976,7 +15976,7 @@ def test_all_three_transports_propagate_role_and_unlock_env(dl, repo, tmp_path, 
     # 1) opencode executor через реальный turn() (путь EXECUTOR_UNLOCK + RUN["args"]["unlock"]) + reviewer
     fake_opencode_bin(
         tmp_path, monkeypatch,
-        py_dump + 'echo \'{"sessionID":"s1","part":{"type":"text","messageID":"m1","text":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}\'\n',
+        py_dump + 'printf \'%s\\n\' \'{"sessionID":"s1","part":{"type":"text","messageID":"m1","text":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}\'\n',
     )
     dl.RUN["args"] = {"unlock": ["scripts/check.sh"]}
     dump.unlink(missing_ok=True)
@@ -16016,7 +16016,7 @@ def test_all_three_transports_propagate_role_and_unlock_env(dl, repo, tmp_path, 
     fake_agy.write_text(
         "#!/bin/sh\n"
         + py_dump
-        + 'echo \'{"event":"result","result":{"status":"SUCCESS","conversation_id":"c1","response":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}\'\n'
+        + 'printf \'%s\\n\' \'{"event":"result","result":{"status":"SUCCESS","conversation_id":"c1","response":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}}\'\n'
     )
     fake_agy.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
@@ -16039,7 +16039,7 @@ def test_all_three_transports_propagate_role_and_unlock_env(dl, repo, tmp_path, 
     fake_claude.write_text(
         "#!/bin/sh\n"
         + py_dump
-        + 'echo \'{"type":"result","subtype":"success","session_id":"cs1","result":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}\'\n'
+        + 'printf \'%s\\n\' \'{"type":"result","subtype":"success","session_id":"cs1","result":"ок\\nCOVERAGE: full\\nNONBLOCKING: none\\nVERDICT: APPROVE"}\'\n'
     )
     fake_claude.chmod(0o755)
     dump.unlink(missing_ok=True)
